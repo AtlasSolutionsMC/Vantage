@@ -4,7 +4,7 @@
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-yellow.svg)](LICENSE)
 
-**A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) — a Minecraft server built entirely in Rust.**
+**A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) - a Minecraft server built entirely in Rust.**
 
 </div>
 
