@@ -3303,6 +3303,13 @@ impl LivingEntity {
             .compare_exchange(false, true, Relaxed, Relaxed)
             .is_ok()
         {
+            if let Some(player) = dyn_self.get_player() {
+                player.keep_level_on_respawn.store(
+                    world.level_info.load().game_rules.keep_inventory
+                        || player.gamemode.load() == GameMode::Spectator,
+                    Relaxed,
+                );
+            }
             if let Some(mob) = dyn_self.get_mob() {
                 mob.on_die(cause.or(source));
             }
@@ -3391,7 +3398,7 @@ impl LivingEntity {
 
             // Award experience
             if perished
-                && params.killed_by_player.unwrap_or(false)
+                && (dyn_self.get_player().is_some() || params.killed_by_player.unwrap_or(false))
                 && world.level_info.load().game_rules.mob_drops
                 && dyn_self.should_drop_experience()
             {
@@ -3523,6 +3530,8 @@ impl LivingEntity {
             let death_message = Self::get_death_message(dyn_self, damage_type, source, cause);
             let mut final_death_message = death_message;
             if let Some(player) = dyn_self.get_player() {
+                // Use the rule captured when death began, including spectator retention.
+                let mut keep_inventory = player.keep_level_on_respawn.load(Relaxed);
                 if let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
                     && let Some(server) = world.server.upgrade()
                 {
@@ -3532,14 +3541,16 @@ impl LivingEntity {
                             final_death_message.clone(),
                             0,
                         );
+                    event.keep_inventory = keep_inventory;
                     event = server.plugin_manager.fire_blocking(&server, event);
                     if event.cancelled {
                         return;
                     }
                     final_death_message = event.death_message;
+                    keep_inventory = event.keep_inventory;
                 }
 
-                player.handle_killed(&final_death_message);
+                player.handle_killed_with_inventory_rule(&final_death_message, keep_inventory);
             }
 
             if show_death_messages && let Some(server) = world.server.upgrade() {

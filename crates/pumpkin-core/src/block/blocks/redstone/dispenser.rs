@@ -118,7 +118,6 @@ struct DispenseContext<'a> {
     world: &'a Arc<World>,
     position: &'a BlockPos,
     facing: Facing,
-    selected_slot: Option<usize>,
 }
 
 fn triangle<R: Rng>(rng: &mut R, min: f64, max: f64) -> f64 {
@@ -287,22 +286,42 @@ impl BlockBehaviour for DispenserBlock {
             };
 
             if let Some((slot_index, selected)) = dispenser.get_random_slot() {
-                let Some(mut item) = dispenser.take_selected(slot_index, &selected) else {
-                    return;
-                };
                 let props = DispenserLikeProperties::from_state_id(state.id);
                 let ctx = DispenseContext {
                     world: args.world,
                     position: args.position,
                     facing: props.facing,
-                    selected_slot: Some(slot_index),
                 };
-                Self::dispense(&ctx, dispenser, &mut item);
+                if !Self::allow_dispense(&ctx, &selected) {
+                    return;
+                }
+                // A callback may have replaced the block or changed the selected slot.
+                if !args
+                    .world
+                    .get_block_entity(args.position)
+                    .is_some_and(|current| Arc::ptr_eq(&block_entity, &current))
+                {
+                    return;
+                }
+                let Some(mut item) = dispenser.take_selected(slot_index, &selected) else {
+                    return;
+                };
+                Self::run_behaviors(&ctx, dispenser, &mut item);
+                if !args
+                    .world
+                    .get_block_entity(args.position)
+                    .is_some_and(|current| Arc::ptr_eq(&block_entity, &current))
+                {
+                    if !item.is_empty() {
+                        args.world.drop_stack(args.position, item);
+                    }
+                    return;
+                }
                 let remaining = dispenser.restore_selected(slot_index, item);
                 if !remaining.is_empty() {
                     let remaining = HopperBlockEntity::add_item(None, dispenser, remaining, None);
                     if !remaining.is_empty() {
-                        args.world.drop_stack(args.position, remaining);
+                        Self::eject_item(&ctx, remaining);
                     }
                 }
             } else {
@@ -342,7 +361,7 @@ impl From<bool> for DispenseResult {
 }
 
 impl DispenserBlock {
-    fn dispense(ctx: &DispenseContext<'_>, dispenser: &DispenserBlockEntity, item: &mut ItemStack) {
+    fn allow_dispense(ctx: &DispenseContext<'_>, item: &ItemStack) -> bool {
         let mut event = crate::plugin::api::events::block::block_dispense::BlockDispenseEvent::new(
             *ctx.position,
             item.item.registry_key.to_string(),
@@ -353,10 +372,9 @@ impl DispenserBlock {
         if event.cancelled {
             ctx.world
                 .sync_world_event(WorldEvent::SoundDispenserFail, *ctx.position, 0);
-            return;
+            return false;
         }
-
-        Self::run_behaviors(ctx, dispenser, item);
+        true
     }
 
     fn run_behaviors(
@@ -408,7 +426,7 @@ impl DispenserBlock {
                 }
             }
             DispenseBehaviorKind::ConvertToMud => {
-                (is_water_bottle(item) && Self::dispense_water_bottle(ctx, dispenser, item)).into()
+                (is_water_bottle(item) && Self::dispense_water_bottle(ctx, item)).into()
             }
             DispenseBehaviorKind::DropItem => {
                 Self::drop_item(ctx, item);
@@ -426,12 +444,8 @@ impl DispenserBlock {
                 DispenseResult::Success
             }
             DispenseBehaviorKind::SpawnTnt => Self::dispense_tnt(ctx, item).into(),
-            DispenseBehaviorKind::FillBucket => {
-                Self::dispense_empty_bucket(ctx, dispenser, item).into()
-            }
-            DispenseBehaviorKind::EmptyBucket => {
-                Self::dispense_filled_bucket(ctx, dispenser, item).into()
-            }
+            DispenseBehaviorKind::FillBucket => Self::dispense_empty_bucket(ctx, item).into(),
+            DispenseBehaviorKind::EmptyBucket => Self::dispense_filled_bucket(ctx, item).into(),
             DispenseBehaviorKind::Ignite => Self::dispense_flint_and_steel(ctx, item).into(),
             DispenseBehaviorKind::GrowPlant => Self::dispense_bone_meal(ctx, item).into(),
             DispenseBehaviorKind::BrushArmadillo => Self::dispense_brush(ctx, item).into(),
@@ -444,9 +458,7 @@ impl DispenserBlock {
                 .into()
             }
             DispenseBehaviorKind::Shear => Self::dispense_shears(ctx, item).into(),
-            DispenseBehaviorKind::FillBottle => {
-                Self::dispense_glass_bottle(ctx, dispenser, item).into()
-            }
+            DispenseBehaviorKind::FillBottle => Self::dispense_glass_bottle(ctx, item).into(),
             DispenseBehaviorKind::SpawnGolemFromCarvedPumpkin => {
                 Self::dispense_mob_head(ctx, item, &Block::CARVED_PUMPKIN).into()
             }
@@ -914,50 +926,17 @@ impl DispenserBlock {
         ctx.world.spawn_entity(Arc::new(rocket));
     }
 
-    fn dispense_empty_bucket(
-        ctx: &DispenseContext<'_>,
-        dispenser: &DispenserBlockEntity,
-        item: &mut ItemStack,
-    ) -> bool {
+    fn dispense_empty_bucket(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
         let front = Self::target_position(ctx);
         let Some(filled) = try_pickup_fluid_at(ctx.world, front) else {
             return false;
         };
 
-        Self::consume_with_remainder(ctx, dispenser, item, ItemStack::new(1, filled));
+        *item = ItemStack::new(1, filled);
         true
     }
 
-    /// Places `stack` into the first empty slot, returning it back if every slot is occupied.
-    /// The slot currently being dispensed from still holds its pre-dispense stack, so it is
-    /// never considered free.
-    fn add_to_first_free_slot(
-        dispenser: &DispenserBlockEntity,
-        stack: ItemStack,
-        selected_slot: Option<usize>,
-    ) -> Option<ItemStack> {
-        let mut items = dispenser
-            .items
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (index, slot) in items.iter_mut().enumerate() {
-            if Some(index) == selected_slot {
-                continue;
-            }
-            if slot.is_empty() {
-                *slot = stack;
-                dispenser.mark_dirty();
-                return None;
-            }
-        }
-        Some(stack)
-    }
-
-    fn dispense_filled_bucket(
-        ctx: &DispenseContext<'_>,
-        dispenser: &DispenserBlockEntity,
-        item: &mut ItemStack,
-    ) -> bool {
+    fn dispense_filled_bucket(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
         if !dispense_filled_bucket_at(
             ctx.world,
             *ctx.position,
@@ -966,7 +945,7 @@ impl DispenserBlock {
         ) {
             return false;
         }
-        Self::consume_with_remainder(ctx, dispenser, item, ItemStack::new(1, &Item::BUCKET));
+        *item = ItemStack::new(1, &Item::BUCKET);
         true
     }
 
@@ -1223,11 +1202,7 @@ impl DispenserBlock {
         false
     }
 
-    fn dispense_glass_bottle(
-        ctx: &DispenseContext<'_>,
-        dispenser: &DispenserBlockEntity,
-        item: &mut ItemStack,
-    ) -> bool {
+    fn dispense_glass_bottle(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
         const FULL_HONEY_LEVEL: u8 = 5;
 
         let target = Self::target_position(ctx);
@@ -1242,18 +1217,13 @@ impl DispenserBlock {
             props.honey_level = 0;
             ctx.world
                 .set_block_state(&target, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
-            Self::consume_with_remainder(
-                ctx,
-                dispenser,
-                item,
-                ItemStack::new(1, &Item::HONEY_BOTTLE),
-            );
+            *item = ItemStack::new(1, &Item::HONEY_BOTTLE);
             return true;
         }
 
         let fluid = ctx.world.get_fluid(&target);
         if fluid.matches_type(&Fluid::WATER) {
-            Self::consume_with_remainder(ctx, dispenser, item, water_bottle());
+            *item = water_bottle();
             return true;
         }
 
@@ -1274,11 +1244,7 @@ impl DispenserBlock {
         );
     }
 
-    fn dispense_water_bottle(
-        ctx: &DispenseContext<'_>,
-        dispenser: &DispenserBlockEntity,
-        item: &mut ItemStack,
-    ) -> bool {
+    fn dispense_water_bottle(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
         let target = Self::target_position(ctx);
         if !ctx
             .world
@@ -1302,7 +1268,7 @@ impl DispenserBlock {
         ctx.world
             .set_block_state(&target, Block::MUD.default_state.id, BlockFlags::NOTIFY_ALL);
 
-        Self::consume_with_remainder(ctx, dispenser, item, ItemStack::new(1, &Item::GLASS_BOTTLE));
+        *item = ItemStack::new(1, &Item::GLASS_BOTTLE);
         true
     }
 
@@ -1493,22 +1459,6 @@ impl DispenserBlock {
         false
     }
 
-    fn consume_with_remainder(
-        ctx: &DispenseContext<'_>,
-        dispenser: &DispenserBlockEntity,
-        item: &mut ItemStack,
-        remainder: ItemStack,
-    ) {
-        item.decrement(1);
-        if item.is_empty() {
-            *item = remainder;
-        } else if let Some(rest) =
-            Self::add_to_first_free_slot(dispenser, remainder, ctx.selected_slot)
-        {
-            Self::eject_item(ctx, rest);
-        }
-    }
-
     fn drop_at(world: &Arc<World>, position: Vector3<f64>, stack: ItemStack) {
         let entity = Entity::new(world.clone(), position, &EntityType::ITEM);
         world.spawn_entity(Arc::new(ItemEntity::new(entity, stack)));
@@ -1555,6 +1505,7 @@ mod tests {
     use crate::entity::passive::snow_golem::SnowGolemEntity;
     use crate::entity::shearable::Shearable;
     use pumpkin_data::data_component_impl::SulfurCubeContentImpl;
+    use pumpkin_world::chunk::ChunkData;
 
     #[tokio::test]
     async fn dispenser_cuts_leash_connections_before_shearing_the_pumpkin()
@@ -1596,7 +1547,6 @@ mod tests {
             world: &world,
             position: &position,
             facing: Facing::East,
-            selected_slot: None,
         };
         let mut shears = ItemStack::new(1, &Item::SHEARS);
         DispenserBlock::dispense_shears(&ctx, &mut shears);
@@ -1629,24 +1579,71 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn place_dispenser(
+        world: &Arc<World>,
+        pos: BlockPos,
+        facing: Facing,
+    ) -> Arc<DispenserBlockEntity> {
+        let chunk_pos = pos.chunk_position();
+        world
+            .level
+            .loaded_chunks
+            .entry(chunk_pos)
+            .or_insert_with(|| ChunkData::empty_sync(chunk_pos.x, chunk_pos.y));
+        let mut props = DispenserLikeProperties::default(&Block::DISPENSER);
+        props.facing = facing;
+        world.set_block_state(
+            &pos,
+            props.to_state_id(&Block::DISPENSER),
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        let dispenser = Arc::new(DispenserBlockEntity::new(pos));
+        world.add_block_entity(dispenser.clone());
+        dispenser
+    }
+
     fn fire_dispenser(
         world: &Arc<World>,
         pos: BlockPos,
         facing: Facing,
         stack: ItemStack,
     ) -> ItemStack {
-        let dispenser = DispenserBlockEntity::new(pos);
+        let dispenser = place_dispenser(world, pos, facing);
         dispenser.set_stack(0, stack);
-        let mut dispensed = dispenser.get_stack(0);
-        let ctx = DispenseContext {
+        DispenserBlock.on_scheduled_tick(OnScheduledTickArgs {
             world,
             position: &pos,
-            facing,
-            selected_slot: Some(0),
-        };
-        DispenserBlock::dispense(&ctx, &dispenser, &mut dispensed);
-        dispenser.set_stack(0, dispensed);
+            block: &Block::DISPENSER,
+        });
         dispenser.get_stack(0)
+    }
+
+    #[tokio::test]
+    async fn dispenser_returns_filled_bucket_without_hiding_remaining_buckets() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let pos = BlockPos::new(4, 64, 4);
+        let dispenser = place_dispenser(&world, pos, Facing::South);
+        dispenser.set_stack(0, ItemStack::new(2, &Item::BUCKET));
+        world.set_block_state(
+            &pos.south(),
+            Block::WATER.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+
+        DispenserBlock.on_scheduled_tick(OnScheduledTickArgs {
+            world: &world,
+            position: &pos,
+            block: &Block::DISPENSER,
+        });
+
+        assert_eq!(dispenser.get_stack(0).item.id, Item::BUCKET.id);
+        assert_eq!(dispenser.get_stack(0).item_count, 1);
+        assert_eq!(dispenser.get_stack(1).item.id, Item::WATER_BUCKET.id);
+        assert_eq!(dispenser.get_stack(1).item_count, 1);
+        assert_eq!(world.get_block(&pos.south()), &Block::AIR);
+        world.level.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

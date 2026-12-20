@@ -104,9 +104,9 @@ use pumpkin_data::{
     world::{RAW, WorldEvent},
 };
 use pumpkin_data::{BlockDirection, BlockState, HorizontalFacingExt, translation};
+use pumpkin_inventory::Inventory;
 use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 use pumpkin_inventory::screen_handler::InventoryPlayer;
-use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
 use pumpkin_protocol::bedrock::client::set_actor_data::{
     CCreakingPropertySchema, CSetActorData, PropertySyncData,
@@ -5496,7 +5496,7 @@ impl World {
             .map_or_else(|| self.clone(), |s| s.find_respawn_dimension());
 
         // Copy spawn info from default world level_info to avoid holding lock across await
-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
+        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch) = {
             let info = default_world.level_info.load();
             (
                 info.spawn_x,
@@ -5504,7 +5504,6 @@ impl World {
                 info.spawn_z,
                 info.spawn_yaw,
                 info.spawn_pitch,
-                info.game_rules.keep_inventory,
             )
         };
 
@@ -5732,9 +5731,10 @@ impl World {
 
         // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
         player.set_client_loaded(false);
-        if !keep_inventory {
+        // Death already handled inventory drops or retention in the source world.
+        // Clearing here would also erase items added after death by plugins.
+        if !alive && !player.keep_level_on_respawn.swap(false, Ordering::Relaxed) {
             player.set_experience(0, 0.0, 0);
-            player.inventory.clear();
         }
 
         player.get_entity().set_pos(position);
