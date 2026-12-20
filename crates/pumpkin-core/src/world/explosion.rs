@@ -390,6 +390,7 @@ pub struct Explosion<'a> {
     large_particle: Particle,
     sound: Sound,
     from_wind_charge: bool,
+    fire: bool,
 }
 
 impl<'a> Explosion<'a> {
@@ -409,6 +410,7 @@ impl<'a> Explosion<'a> {
             large_particle: Particle::ExplosionEmitter,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
+            fire: false,
         }
     }
 
@@ -521,6 +523,12 @@ impl<'a> Explosion<'a> {
     #[must_use]
     pub const fn from_wind_charge(mut self) -> Self {
         self.from_wind_charge = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fire(mut self, fire: bool) -> Self {
+        self.fire = fire;
         self
     }
 
@@ -646,19 +654,17 @@ impl<'a> Explosion<'a> {
                             self.explosion_cell(world, blocks, calc, block_pos)
                         });
 
-                        if !matches!(cell.resistance, RayResistance::Empty) {
-                            if let RayResistance::Resists(resistance) = cell.resistance {
-                                h -= (resistance + 0.3) * 0.3;
-                            }
+                        if let RayResistance::Resists(resistance) = cell.resistance {
+                            h -= (resistance + 0.3) * 0.3;
+                        }
 
-                            if h > 0.0
-                                && !cell.added
-                                && !cell.protects_rail
-                                && calc.should_block_explode(self, world, &block_pos, cell.block, h)
-                            {
-                                positions.insert(block_pos);
-                                cell.added = true;
-                            }
+                        if h > 0.0
+                            && !cell.added
+                            && !cell.protects_rail
+                            && calc.should_block_explode(self, world, &block_pos, cell.block, h)
+                        {
+                            positions.insert(block_pos);
+                            cell.added = true;
                         }
 
                         pos_x += dir_x * 0.3;
@@ -949,18 +955,14 @@ impl<'a> Explosion<'a> {
         &self,
         world: &Arc<World>,
         blocks: Vec<BlockPos>,
-    ) -> Option<Vec<BlockPos>> {
+    ) -> Option<(Vec<BlockPos>, f32)> {
         let Some(source) = self.source else {
-            return Some(blocks);
+            return Some((blocks, self.default_yield()));
         };
         let Some(server) = world.server.upgrade() else {
-            return Some(blocks);
+            return Some((blocks, self.default_yield()));
         };
-        let yield_rate = if self.power > 0.0 {
-            1.0 / self.power
-        } else {
-            1.0
-        };
+        let yield_rate = self.default_yield();
         let event = server.plugin_manager.fire_blocking(
             &server,
             crate::plugin::api::events::entity::entity_explode::EntityExplodeEvent::new(
@@ -971,23 +973,19 @@ impl<'a> Explosion<'a> {
                 blocks,
             ),
         );
-        (!event.cancelled).then_some(event.affected_blocks)
+        (!event.cancelled).then_some((event.affected_blocks, event.yield_rate))
     }
 
     fn fire_block_explode_event(
         &self,
         world: &Arc<World>,
         blocks: Vec<BlockPos>,
-    ) -> Option<Vec<BlockPos>> {
+    ) -> Option<(Vec<BlockPos>, f32)> {
         let Some(server) = world.server.upgrade() else {
-            return Some(blocks);
+            return Some((blocks, self.default_yield()));
         };
         let center_pos = BlockPos::floored(self.pos.x, self.pos.y, self.pos.z);
-        let yield_rate = if self.power > 0.0 {
-            1.0 / self.power
-        } else {
-            1.0
-        };
+        let yield_rate = self.default_yield();
         let event = server.plugin_manager.fire_blocking(
             &server,
             crate::plugin::api::events::block::block_explode::BlockExplodeEvent::new(
@@ -997,13 +995,31 @@ impl<'a> Explosion<'a> {
                 blocks,
             ),
         );
-        (!event.cancelled).then_some(event.affected_blocks)
+        (!event.cancelled).then_some((event.affected_blocks, event.yield_rate))
+    }
+
+    fn default_yield(&self) -> f32 {
+        if self.block_interaction == BlockInteraction::DestroyWithDecay {
+            let yield_rate = 1.0 / self.power;
+            if yield_rate.is_finite() {
+                yield_rate
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        }
     }
 
     fn trigger_blocks(&self, world: &Arc<World>, blocks: &[BlockPos]) {
         for pos in blocks {
             // Vanilla `interactWithBlocks` reads the live state.
-            let block = world.get_block(pos);
+            let (block, state) = world.get_block_and_state(pos);
+            if block == &Block::TNT
+                && (!Self::allow_tnt_prime(world, pos) || world.get_block_state_id(pos) != state.id)
+            {
+                continue;
+            }
             if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
                 pumpkin_block.explode(ExplodeArgs {
                     world,
@@ -1015,6 +1031,44 @@ impl<'a> Explosion<'a> {
         }
     }
 
+    fn allow_tnt_prime(world: &Arc<World>, pos: &BlockPos) -> bool {
+        !world.level_info.load().game_rules.tnt_explodes
+            || crate::block::blocks::tnt::TNTBlock::allow_prime(world, pos, "EXPLOSION")
+    }
+
+    fn create_fire(&self, world: &Arc<World>, blocks: &[BlockPos]) {
+        use crate::block::blocks::fire::{FireBlockBase, fire::FireBlock};
+        use crate::plugin::api::events::block::block_ignite::BlockIgniteEvent;
+        use rand::RngExt;
+
+        for pos in blocks {
+            if rand::rng().random_range(0..3) != 0
+                || !world.get_block_state(pos).is_air()
+                || !world.get_block_state(&pos.down()).is_solid_render()
+            {
+                continue;
+            }
+            let source_block = if self.source.is_some() {
+                &Block::AIR
+            } else {
+                world.get_block(&BlockPos::floored(self.pos.x, self.pos.y, self.pos.z))
+            };
+            let mut event = BlockIgniteEvent::new(*pos, source_block, None);
+            event.igniting_entity_id = self.source.map(|source| source.get_entity().entity_id);
+            let current_block = world.get_block(pos);
+            if world.fire_block_event(pos, current_block, event).is_none() {
+                continue;
+            }
+            let fire = FireBlockBase::get_fire_type(world, pos);
+            let state = if fire == Block::FIRE {
+                FireBlock.get_state_for_position(world, &Block::FIRE, pos)
+            } else {
+                fire.default_state.id
+            };
+            world.set_block_state(pos, state, BlockFlags::NOTIFY_ALL);
+        }
+    }
+
     /// Runs the explosion, returning `None` if cancelled by a plugin explosion event.
     pub(crate) fn explode_inner(&self, world: &Arc<World>) -> Option<u32> {
         // Vanilla collects the positions before `hurtEntities`: a crystal set off by the damage
@@ -1022,11 +1076,6 @@ impl<'a> Explosion<'a> {
         // Covers the rays (at most 1.74 × power long) and the entity search box (2 × power + 1).
         let chunks = ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 2.0);
         let candidate_blocks = self.get_blocks_to_destroy(world, &chunks);
-        let blocks = if self.source.is_some() {
-            self.fire_entity_explode_event(world, candidate_blocks)?
-        } else {
-            self.fire_block_explode_event(world, candidate_blocks)?
-        };
 
         world.emit_game_event_with_context(
             pumpkin_data::game_event::GameEvent::Explode.name(),
@@ -1036,6 +1085,21 @@ impl<'a> Explosion<'a> {
         self.damage_entities(world, &chunks);
         drop(chunks);
 
+        // Paper fires the block event after entity damage, and only when blocks are interacted with.
+        let (blocks, yield_rate) = if self.block_interaction == BlockInteraction::Keep {
+            (candidate_blocks, self.default_yield())
+        } else {
+            let candidates = candidate_blocks
+                .into_iter()
+                .filter(|pos| !world.get_block_state(pos).is_air())
+                .collect();
+            if self.source.is_some() {
+                self.fire_entity_explode_event(world, candidates)?
+            } else {
+                self.fire_block_explode_event(world, candidates)?
+            }
+        };
+
         let count = match self.block_interaction {
             BlockInteraction::Keep => blocks.len() as u32,
             BlockInteraction::TriggerBlock => {
@@ -1043,9 +1107,8 @@ impl<'a> Explosion<'a> {
                 blocks.len() as u32
             }
             BlockInteraction::Destroy | BlockInteraction::DestroyWithDecay => {
-                let decay_drops = self.block_interaction == BlockInteraction::DestroyWithDecay;
                 let base_params = LootContextParameters {
-                    explosion_radius: decay_drops.then_some(self.power),
+                    explosion_radius: (yield_rate < 1.0).then_some(1.0 / yield_rate),
                     world_time: world.level_info.load().day_time as u64,
                     is_raining: Some(world.is_raining()),
                     is_thundering: Some(world.is_thundering()),
@@ -1059,6 +1122,12 @@ impl<'a> Explosion<'a> {
                     // Vanilla reads the live state: updates from earlier blocks may have broken or replaced this one.
                     let (block, state) = world.get_block_and_state(pos);
                     if state.is_air() {
+                        continue;
+                    }
+                    if block == &Block::TNT
+                        && (!Self::allow_tnt_prime(world, pos)
+                            || world.get_block_state_id(pos) != state.id)
+                    {
                         continue;
                     }
                     let pumpkin_block = world.block_registry.get_pumpkin_block(block.id);
@@ -1104,8 +1173,18 @@ impl<'a> Explosion<'a> {
                         if drop_items {
                             InfestedBlock::spawn_after_break(world, pos, ItemStack::EMPTY);
                         }
-                    } else if matches!(removal, ExplosionRemoval::Default) {
-                        world.set_block_state(pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
+                    } else if matches!(removal, ExplosionRemoval::Default)
+                        && world
+                            .set_block_state_if(
+                                pos,
+                                BlockStateId::AIR,
+                                BlockFlags::NOTIFY_ALL,
+                                |id| id == state.id,
+                            )
+                            .is_none()
+                    {
+                        // A drop listener replaced the block. Leave its replacement intact.
+                        continue;
                     }
                     world.close_container_screens_at(pos);
 
@@ -1116,10 +1195,12 @@ impl<'a> Explosion<'a> {
                 for (pos, stack) in drops {
                     world.drop_stack(&pos, stack);
                 }
-                // TODO: fire
                 blocks.len() as u32
             }
         };
+        if self.fire {
+            self.create_fire(world, &blocks);
+        }
         Some(count)
     }
 }
@@ -1149,6 +1230,7 @@ fn add_or_append_stack(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
     use super::{
         BlockInteraction, Explosion, ExplosionDamageCalculator, SimpleExplosionDamageCalculator,
@@ -1175,6 +1257,254 @@ mod tests {
         },
         server::Server,
     };
+
+    struct ExplosionEvents {
+        target: BlockPos,
+        cancel: AtomicBool,
+        yield_bits: AtomicU32,
+        calls: AtomicUsize,
+        drops: AtomicUsize,
+        replant: AtomicBool,
+    }
+
+    impl EventRwHandler<crate::plugin::api::events::block::block_explode::BlockExplodeEvent>
+        for ExplosionEvents
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut crate::plugin::api::events::block::block_explode::BlockExplodeEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, SeqCst);
+                event.cancelled = self.cancel.load(SeqCst);
+                event.yield_rate = f32::from_bits(self.yield_bits.load(SeqCst));
+                event.affected_blocks = vec![self.target];
+            })
+        }
+    }
+
+    impl EventRwHandler<BlockDropItemEvent> for ExplosionEvents {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut BlockDropItemEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.block_pos == self.target {
+                    self.drops.fetch_add(event.items.len(), SeqCst);
+                    if self.replant.load(SeqCst) {
+                        event.world.set_block_state(
+                            &self.target,
+                            Block::STONE.default_state.id,
+                            BlockFlags::NOTIFY_ALL,
+                        );
+                    }
+                }
+            })
+        }
+    }
+
+    struct FireEvents {
+        targets: Vec<BlockPos>,
+        cancel: AtomicBool,
+        ignitions: AtomicUsize,
+    }
+
+    impl EventRwHandler<crate::plugin::api::events::block::block_explode::BlockExplodeEvent>
+        for FireEvents
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut crate::plugin::api::events::block::block_explode::BlockExplodeEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                event.affected_blocks = self.targets.clone();
+            })
+        }
+    }
+
+    impl EventRwHandler<crate::plugin::api::events::block::block_ignite::BlockIgniteEvent>
+        for FireEvents
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut crate::plugin::api::events::block::block_ignite::BlockIgniteEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.ignitions.fetch_add(1, SeqCst);
+                event.cancelled = self.cancel.load(SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explosion_fire_respects_ignite_cancellation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::plugin::api::events::block::{
+            block_explode::BlockExplodeEvent, block_ignite::BlockIgniteEvent,
+        };
+
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = BlockPos::new(0, 64, 0).chunk_position();
+        world
+            .level
+            .loaded_chunks
+            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
+        let targets: Vec<_> = (2..10)
+            .flat_map(|x| (2..10).map(move |z| BlockPos::new(x, 64, z)))
+            .collect();
+        for pos in &targets {
+            world.set_block_state(
+                &pos.down(),
+                Block::STONE.default_state.id,
+                BlockFlags::FORCE_STATE,
+            );
+        }
+        let events = Arc::new(FireEvents {
+            targets,
+            cancel: AtomicBool::new(true),
+            ignitions: AtomicUsize::new(0),
+        });
+        server
+            .plugin_manager
+            .register_blocking::<BlockExplodeEvent, _>(events.clone(), EventPriority::Normal, None);
+        server
+            .plugin_manager
+            .register_blocking::<BlockIgniteEvent, _>(events.clone(), EventPriority::Normal, None);
+        for cancel in [true, false] {
+            events.cancel.store(cancel, SeqCst);
+            for pos in &events.targets {
+                world.set_block_state(
+                    pos,
+                    Block::OAK_PLANKS.default_state.id,
+                    BlockFlags::FORCE_STATE,
+                );
+            }
+            let old_calls = events.ignitions.load(SeqCst);
+            Explosion::new(2.0, Vector3::new(6.5, 64.5, 6.5), BlockInteraction::Destroy)
+                .with_fire(true)
+                .explode(&world);
+            assert!(events.ignitions.load(SeqCst) > old_calls);
+            let fires = events
+                .targets
+                .iter()
+                .filter(|pos| world.get_block(pos) == &Block::FIRE)
+                .count();
+            if cancel {
+                assert_eq!(fires, 0);
+            } else {
+                assert!(fires > 0);
+            }
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explosion_cancellation_follows_entity_damage_and_yield_controls_drops()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::passive::cow::CowEntity;
+        use crate::plugin::api::events::block::block_explode::BlockExplodeEvent;
+
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let pos = BlockPos::new(8, 64, 8);
+        let chunk = pos.chunk_position();
+        world
+            .level
+            .loaded_chunks
+            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
+        world.set_block_state(
+            &pos,
+            Block::OAK_PLANKS.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        let cow = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(9.5, 64.0, 8.5),
+            &EntityType::COW,
+        ));
+        world.spawn_entity_non_save(cow.clone());
+        let health = || cow.get_living_entity().expect("living cow").health.load();
+        let before = health();
+        let events = Arc::new(ExplosionEvents {
+            target: pos,
+            cancel: AtomicBool::new(true),
+            yield_bits: AtomicU32::new(1.0_f32.to_bits()),
+            calls: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+            replant: AtomicBool::new(false),
+        });
+        server
+            .plugin_manager
+            .register_blocking::<BlockExplodeEvent, _>(events.clone(), EventPriority::Normal, None);
+        server
+            .plugin_manager
+            .register_blocking::<BlockDropItemEvent, _>(
+                events.clone(),
+                EventPriority::Normal,
+                None,
+            );
+        let center = pos.to_centered_f64();
+        Explosion::new(3.0, center, BlockInteraction::Keep)
+            .with_damage_calculator(Arc::new(SimpleExplosionDamageCalculator::new(
+                false,
+                false,
+                Some(0.0),
+                None,
+            )))
+            .explode(&world);
+        assert_eq!(events.calls.load(SeqCst), 0);
+        let before = health().min(before);
+        Explosion::new(3.0, center, BlockInteraction::DestroyWithDecay).explode(&world);
+        assert!(
+            health() < before,
+            "entity damage precedes the cancelled block event"
+        );
+        assert_eq!(events.calls.load(SeqCst), 1);
+        assert_eq!(world.get_block(&pos), &Block::OAK_PLANKS);
+        assert_eq!(events.drops.load(SeqCst), 0);
+
+        events.cancel.store(false, SeqCst);
+        Explosion::new(3.0, center, BlockInteraction::DestroyWithDecay).explode(&world);
+        assert!(world.get_block_state(&pos).is_air());
+        assert_eq!(events.drops.load(SeqCst), 1, "full yield overrides decay");
+        events.replant.store(true, SeqCst);
+        world.set_block_state(
+            &pos,
+            Block::OAK_PLANKS.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        Explosion::new(3.0, center, BlockInteraction::DestroyWithDecay).explode(&world);
+        assert_eq!(
+            world.get_block(&pos),
+            &Block::STONE,
+            "drop listener replacement survives"
+        );
+        assert_eq!(events.drops.load(SeqCst), 2);
+        events.replant.store(false, SeqCst);
+        events.yield_bits.store(0.0_f32.to_bits(), SeqCst);
+        world.set_block_state(
+            &pos,
+            Block::OAK_PLANKS.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        Explosion::new(3.0, center, BlockInteraction::DestroyWithDecay).explode(&world);
+        assert!(world.get_block_state(&pos).is_air());
+        assert_eq!(
+            events.drops.load(SeqCst),
+            2,
+            "zero yield suppresses decaying drops"
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     struct ReplantHeart(BlockPos);
 
@@ -1402,9 +1732,12 @@ mod tests {
                         let state_id = world.get_block_state_id(&block_pos);
                         let (block, state) = BlockState::from_id_with_block(state_id);
                         let (_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
-                        if !state.is_air() || !fluid_state.is_empty {
-                            let protects_rail = explosion.protects_rail(world, &block_pos, block);
-                            let resistance = if protects_rail {
+                        {
+                            let protects_rail = !(state.is_air() && fluid_state.is_empty)
+                                && explosion.protects_rail(world, &block_pos, block);
+                            let resistance = if state.is_air() && fluid_state.is_empty {
+                                None
+                            } else if protects_rail {
                                 Some(0.0)
                             } else {
                                 calc.get_block_explosion_resistance(

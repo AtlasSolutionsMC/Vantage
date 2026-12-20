@@ -13,7 +13,9 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::client::CUpdateBlock;
 use pumpkin_protocol::java::client::play::CBlockUpdate;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::resource_location::ToResourceLocation;
+use pumpkin_world::clip::{ClipBlock, ClipContext, ClipFluid};
 use pumpkin_world::generation::structure::template::{BlockStateResolver, PaletteEntry};
 use pumpkin_world::world::BlockFlags;
 use std::sync::atomic::{AtomicBool, AtomicI32};
@@ -89,6 +91,32 @@ impl FallingEntity {
     /// Vanilla `FallingBlockEntity.disableDrop`: land as nothing, neither block nor item.
     pub fn disable_drop(&self) {
         self.cancel_drop.store(true, Ordering::Relaxed);
+    }
+
+    /// Vanilla checks the occupied cell for water and clips fast powder against
+    /// colliders and source fluids so it cannot pass through a thin water layer.
+    fn powder_water_landing(
+        world: &World,
+        pos: BlockPos,
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+        velocity: Vector3<f64>,
+    ) -> Option<BlockPos> {
+        let water_at =
+            |pos: &BlockPos| world.fluid_state_has_tag(pos, &tag::Fluid::MINECRAFT_WATER);
+        let mut water_pos = water_at(&pos).then_some(pos);
+        if velocity.length_squared() > 1.0 {
+            let hit = world.clip(&ClipContext::new(
+                from,
+                to,
+                ClipBlock::Collider,
+                ClipFluid::SourceOnly,
+            ));
+            if hit.is_hit() && water_at(&hit.block_pos) {
+                water_pos = Some(hit.block_pos);
+            }
+        }
+        water_pos
     }
 
     /// Replaced the current Block and Spawns a new Falling one (synchronous)
@@ -211,7 +239,21 @@ impl FallingEntity {
         }
     }
 
-    fn on_land(&self, world: &World, block: &Block, pos: BlockPos) {
+    fn on_land(&self, world: &Arc<World>, block: &Block, pos: BlockPos, previous: &BlockState) {
+        // Concrete powder hardens after placement, using the displaced state and
+        // the new block's neighbors. The change event therefore sees the powder.
+        if let Some(concrete) = FallingBlock::concrete_of(block)
+            && (FallingBlock::can_solidify(previous)
+                || FallingBlock::touches_liquid(&**world, &pos))
+        {
+            let expected = self.block_state_id.load();
+            world.set_block_state_if(
+                &pos,
+                concrete.default_state.id,
+                BlockFlags::NOTIFY_ALL,
+                |id| id == expected,
+            );
+        }
         if block.has_tag(&tag::Block::MINECRAFT_ANVIL) && !self.entity.is_silent() {
             world.sync_world_event(WorldEvent::SoundAnvilLand, pos, 0);
         }
@@ -236,15 +278,27 @@ impl EntityBase for FallingEntity {
 
         entity.velocity.store(velo);
 
-        // TODO: vanilla treats concrete powder in water as still falling (`isStuckInWater`, plus a source-fluid clip above speed 1).
+        let previous_pos = entity.pos.load();
         entity.move_entity(caller, velo);
         entity.apply_effects_from_blocks(caller);
-        if entity.on_ground.load(Ordering::Relaxed) {
+        let world = entity.world.load();
+        let block = Block::from_state_id(self.block_state_id.load());
+        let water_landing = if FallingBlock::concrete_of(block).is_some() {
+            Self::powder_water_landing(
+                &world,
+                entity.block_pos.load(),
+                previous_pos,
+                entity.pos.load(),
+                entity.velocity.load(),
+            )
+        } else {
+            None
+        };
+        if entity.on_ground.load(Ordering::Relaxed) || water_landing.is_some() {
             entity
                 .velocity
                 .store(entity.velocity.load().multiply(0.7, -0.5, 0.7));
-            let world = entity.world.load();
-            let landing_pos = self.entity.block_pos.load();
+            let landing_pos = water_landing.unwrap_or_else(|| self.entity.block_pos.load());
             let (current_block, current_state) = world.get_block_and_state(&landing_pos);
             // Vanilla waits until a piston has finished moving a block through the landing cell.
             if current_block != &Block::MOVING_PISTON {
@@ -252,8 +306,8 @@ impl EntityBase for FallingEntity {
                 let block = Block::from_state_id(state_id);
                 let (below_block, below_state) = world.get_block_and_state(&landing_pos.down());
                 let may_replace = can_replace_with_other_block(current_block, current_state);
-                let would_continue_falling =
-                    FallingBlock::can_fall_through(below_state, below_block);
+                let would_continue_falling = water_landing.is_none()
+                    && FallingBlock::can_fall_through(below_state, below_block);
                 let would_survive = world.block_registry.can_place_at(
                     None,
                     Some(&**world),
@@ -269,11 +323,6 @@ impl EntityBase for FallingEntity {
                     // Vanilla `cancelDrop`: no block and no item, only `onBrokenAfterFall`.
                     self.on_broken_after_fall(&world, block, landing_pos);
                 } else if may_replace && would_survive {
-                    if let Some(concrete) = FallingBlock::concrete_of(block)
-                        && FallingBlock::should_solidify(&**world, &landing_pos)
-                    {
-                        state_id = concrete.default_state.id;
-                    }
                     let place_block = Block::from_state_id(state_id);
                     // TODO: vanilla waterlogs only for source water (`Fluids.WATER`), this tag also matches flowing water.
                     if place_block.is_waterloggable()
@@ -290,17 +339,22 @@ impl EntityBase for FallingEntity {
                             landing_pos,
                             Block::from_state_id(state_id).to_resource_location(),
                         )
-                    }) || world
+                    }) {
+                        // Paper discards a cancelled landing without dropping an item.
+                        self.entity.remove();
+                        return;
+                    }
+                    if world
                         .set_block_state_if(&landing_pos, state_id, BlockFlags::NOTIFY_ALL, |now| {
                             now == current_state.id
                         })
                         .is_none()
                     {
-                        // Vanilla drops the block when `setBlock` refuses; here also when the cell changed under the event.
+                        // The cell may have changed while the event was running.
                         self.drop_as_item(true);
                     } else {
+                        self.on_land(&world, block, landing_pos, current_state);
                         self.apply_block_data(&world, landing_pos);
-                        self.on_land(&world, Block::from_state_id(state_id), landing_pos);
                         // block updates to watchers before the despawn, else a invisible block gap until the tick flush.
                         let placed = world.get_block_state_id(&landing_pos);
                         world.send_to_tracking_players_editioned(
@@ -476,10 +530,202 @@ impl EntityBase for FallingEntity {
 
 #[cfg(test)]
 mod tests {
-    use super::{state_from_nbt, state_to_nbt};
+    use super::*;
+    use crate::entity::ai::test_support;
+    use crate::plugin::{BoxFuture, EventRwHandler, api::events::EventPriority};
     use pumpkin_data::Block;
-    use pumpkin_data::block_properties::Facing;
+    use pumpkin_data::block_properties::{Facing, WaterLikeProperties};
+    use pumpkin_data::dimension::Dimension;
     use pumpkin_nbt::compound::NbtCompound;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    struct RecordLanding(Arc<Mutex<Vec<(BlockPos, String)>>>);
+
+    impl EventRwHandler<EntityChangeBlockEvent> for RecordLanding {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut EntityChangeBlockEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((event.block_pos, event.new_block.clone()));
+                if event.block_pos.0.x == 10 {
+                    event.cancelled = true;
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn concrete_powder_water_clip_respects_colliders_and_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let water = BlockPos::new(8, 73, 8);
+        let from = Vector3::new(8.5, 77.0, 8.5);
+        let to = Vector3::new(8.5, 70.0, 8.5);
+        let fast = Vector3::new(0.0, -7.0, 0.0);
+        let endpoint = BlockPos::new(8, 70, 8);
+        chunk.set_block_absolute_y(8, 73, 8, Block::WATER.default_state.id);
+        assert_eq!(
+            FallingEntity::powder_water_landing(&world, endpoint, from, to, fast),
+            Some(water)
+        );
+        assert_eq!(
+            FallingEntity::powder_water_landing(
+                &world,
+                endpoint,
+                from,
+                to,
+                Vector3::new(0.0, -1.0, 0.0)
+            ),
+            None
+        );
+        chunk.set_block_absolute_y(8, 75, 8, Block::STONE.default_state.id);
+        assert_eq!(
+            FallingEntity::powder_water_landing(&world, endpoint, from, to, fast),
+            None
+        );
+        chunk.set_block_absolute_y(8, 75, 8, Block::AIR.default_state.id);
+        chunk.set_block_absolute_y(
+            8,
+            73,
+            8,
+            WaterLikeProperties { level: 1 }.to_state_id(&Block::WATER),
+        );
+        assert_eq!(
+            FallingEntity::powder_water_landing(&world, endpoint, from, to, fast),
+            None
+        );
+        // Flowing water in the occupied cell still catches slow powder.
+        assert_eq!(
+            FallingEntity::powder_water_landing(&world, water, from, to, Vector3::default()),
+            Some(water)
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concrete_powder_fast_fall_lands_in_water_and_cancelled_landing_drops_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        server.plugin_manager.register_blocking(
+            Arc::new(RecordLanding(events.clone())),
+            EventPriority::Normal,
+            None,
+        );
+        let water = BlockPos::new(8, 74, 8);
+        chunk.set_block_absolute_y(8, 74, 8, Block::WATER.default_state.id);
+        chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+        let entity = Arc::new(FallingEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(8.5, 77.0, 8.5),
+                &EntityType::FALLING_BLOCK,
+            ),
+            Block::WHITE_CONCRETE_POWDER.default_state.id,
+        ));
+        entity.entity.velocity.store(Vector3::new(0.0, -4.0, 0.0));
+        world.spawn_entity_non_save(entity.clone());
+        entity.tick(entity.as_ref(), &server);
+        assert_eq!(world.get_block(&water), &Block::WHITE_CONCRETE);
+        assert!(entity.entity.is_removed());
+        let cancelled_water = BlockPos::new(10, 74, 8);
+        chunk.set_block_absolute_y(10, 74, 8, Block::WATER.default_state.id);
+        let cancelled = Arc::new(FallingEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(10.5, 77.0, 8.5),
+                &EntityType::FALLING_BLOCK,
+            ),
+            Block::WHITE_CONCRETE_POWDER.default_state.id,
+        ));
+        cancelled
+            .entity
+            .velocity
+            .store(Vector3::new(0.0, -4.0, 0.0));
+        world.spawn_entity_non_save(cancelled.clone());
+        cancelled.tick(cancelled.as_ref(), &server);
+        assert_eq!(world.get_block(&cancelled_water), &Block::WATER);
+        assert!(cancelled.entity.is_removed());
+        assert!(
+            world.entities.load().is_empty(),
+            "cancelled landing must not drop an item"
+        );
+        let events = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            (
+                water,
+                (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
+            )
+        );
+        assert_eq!(
+            events[1],
+            (
+                cancelled_water,
+                (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
+            )
+        );
+        drop(events);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn falling_sand_and_gravel_land_as_blocks() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        for (x, block) in [
+            (4_i32, &Block::SAND),
+            (8, &Block::GRAVEL),
+            (12, &Block::RED_SAND),
+        ] {
+            chunk.set_block_absolute_y(usize::try_from(x)?, 64, 8, Block::STONE.default_state.id);
+            let entity = Arc::new(FallingEntity::new(
+                Entity::new(
+                    world.clone(),
+                    Vector3::new(f64::from(x) + 0.5, 65.2, 8.5),
+                    &EntityType::FALLING_BLOCK,
+                ),
+                block.default_state.id,
+            ));
+            entity.entity.velocity.store(Vector3::new(0.0, -0.5, 0.0));
+            world.spawn_entity_non_save(entity.clone());
+            entity.tick(entity.as_ref(), &server);
+            assert_eq!(world.get_block(&BlockPos::new(x, 65, 8)), block);
+            assert!(entity.entity.is_removed());
+        }
+        server.shutdown().await;
+        Ok(())
+    }
 
     fn wrapped(state: pumpkin_data::BlockStateId) -> NbtCompound {
         let mut nbt = NbtCompound::new();

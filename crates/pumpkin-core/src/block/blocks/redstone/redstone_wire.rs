@@ -290,16 +290,28 @@ pub fn update_power_strength(world: &Arc<World>, pos: &BlockPos) {
 
         world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_LISTENERS);
 
-        let mut to_update = Vec::with_capacity(7);
-        to_update.push(*pos);
-        for direction in BlockDirection::all() {
-            to_update.push(pos.offset(direction.to_offset()));
-        }
-
-        for block_pos in to_update {
+        for block_pos in wire_update_positions(*pos) {
             update_neighbors_at(world, &block_pos, &Block::REDSTONE_WIRE);
         }
     }
+}
+
+// The default Java evaluator iterates a HashSet of the origin and its six
+// neighbors. Its initial table has 16 buckets and seven entries never resize it.
+fn wire_update_positions(pos: BlockPos) -> [BlockPos; 7] {
+    let mut positions = [pos; 7];
+    for (index, direction) in BlockDirection::all().into_iter().enumerate() {
+        positions[index + 1] = pos.offset(direction.to_offset());
+    }
+    positions.sort_by_key(|position| {
+        let p = position.0;
+        let hash =
+            p.y.wrapping_add(p.z.wrapping_mul(31))
+                .wrapping_mul(31)
+                .wrapping_add(p.x) as u32;
+        (hash ^ (hash >> 16)) & 15
+    });
+    positions
 }
 
 fn calculate_target_strength(world: &World, pos: &BlockPos) -> u8 {
@@ -364,10 +376,7 @@ fn get_incoming_wire_signal(world: &World, pos: &BlockPos) -> u8 {
 }
 
 pub fn update_neighbors_at(world: &Arc<World>, pos: &BlockPos, source_block: &Block) {
-    for direction in BlockDirection::update_order() {
-        let neighbor_pos = pos.offset(direction.to_offset());
-        world.update_neighbor(&neighbor_pos, source_block);
-    }
+    world.update_block_neighbors_at(pos, source_block, None);
 }
 
 fn check_corner_change_at(world: &Arc<World>, pos: &BlockPos) {
@@ -381,12 +390,18 @@ fn check_corner_change_at(world: &Arc<World>, pos: &BlockPos) {
 }
 
 fn update_neighbors_of_neighboring_wires(world: &Arc<World>, pos: &BlockPos) {
-    for direction in BlockDirection::horizontal() {
+    const HORIZONTAL: [BlockDirection; 4] = [
+        BlockDirection::North,
+        BlockDirection::East,
+        BlockDirection::South,
+        BlockDirection::West,
+    ];
+    for direction in HORIZONTAL {
         let neighbor_pos = pos.offset(direction.to_offset());
         check_corner_change_at(world, &neighbor_pos);
     }
 
-    for direction in BlockDirection::horizontal() {
+    for direction in HORIZONTAL {
         let target = pos.offset(direction.to_offset());
         if world.get_block_state(&target).is_solid_block() {
             check_corner_change_at(world, &target.up());
@@ -673,5 +688,204 @@ impl CardinalWireConnectionExt for WestRedstone {
             Self::Up => WireConnection::Up,
             Self::None => WireConnection::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use crate::plugin::{
+        BoxFuture, EventRwHandler,
+        api::events::{EventPriority, block::block_physics::BlockPhysicsEvent},
+    };
+    use crate::server::Server;
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+    use std::sync::Mutex;
+
+    struct Recorder(Mutex<Vec<(BlockPos, BlockPos)>>);
+
+    impl EventRwHandler<BlockPhysicsEvent> for Recorder {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut BlockPhysicsEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.block_pos, event.changed_pos));
+            })
+        }
+    }
+
+    #[test]
+    fn wire_update_order_matches_java_hash_set_iteration() {
+        // Java HashSet iteration over BlockPos values, including negative coordinates.
+        assert_eq!(
+            wire_update_positions(BlockPos::new(4, 64, 8)),
+            [
+                BlockPos::new(4, 65, 8),
+                BlockPos::new(4, 64, 7),
+                BlockPos::new(3, 64, 8),
+                BlockPos::new(4, 64, 8),
+                BlockPos::new(4, 63, 8),
+                BlockPos::new(4, 64, 9),
+                BlockPos::new(5, 64, 8),
+            ]
+        );
+        assert_eq!(
+            wire_update_positions(BlockPos::new(-10, -32, 100)),
+            [
+                BlockPos::new(-10, -31, 100),
+                BlockPos::new(-10, -32, 99),
+                BlockPos::new(-11, -32, 100),
+                BlockPos::new(-10, -33, 100),
+                BlockPos::new(-10, -32, 101),
+                BlockPos::new(-9, -32, 100),
+                BlockPos::new(-10, -32, 100),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_redstone_updates_report_ordered_neighbor_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(4, 64, 8);
+        chunk.set_block_absolute_y(4, 63, 8, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(4, 64, 8, make_cross(0).to_state_id(&Block::REDSTONE_WIRE));
+        chunk.set_block_absolute_y(5, 64, 8, Block::REDSTONE_BLOCK.default_state.id);
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        server
+            .plugin_manager
+            .register_blocking::<BlockPhysicsEvent, _>(
+                recorder.clone(),
+                EventPriority::Normal,
+                None,
+            );
+        update_power_strength(&world, &pos);
+        assert_eq!(
+            RedstoneWireProperties::from_state_id(world.get_block_state_id(&pos)).power,
+            15
+        );
+        let sources = [
+            BlockPos::new(4, 65, 8),
+            BlockPos::new(4, 64, 7),
+            BlockPos::new(3, 64, 8),
+            BlockPos::new(4, 64, 8),
+            BlockPos::new(4, 63, 8),
+            BlockPos::new(4, 64, 9),
+            BlockPos::new(5, 64, 8),
+        ];
+        let expected: Vec<_> = sources
+            .into_iter()
+            .flat_map(|source| {
+                BlockDirection::update_order()
+                    .into_iter()
+                    .map(move |direction| (source.offset(direction.to_offset()), source))
+            })
+            .collect();
+        assert_eq!(*recorder.0.lock().unwrap(), expected);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wire_circuit_updates_children_before_the_next_source_neighbor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        for x in [3, 4] {
+            chunk.set_block_absolute_y(x, 63, 8, Block::STONE.default_state.id);
+            chunk.set_block_absolute_y(x, 64, 8, make_cross(0).to_state_id(&Block::REDSTONE_WIRE));
+        }
+        let source = BlockPos::new(5, 64, 8);
+        chunk.set_block_absolute_y(5, 64, 8, Block::REDSTONE_BLOCK.default_state.id);
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        server
+            .plugin_manager
+            .register_blocking::<BlockPhysicsEvent, _>(
+                recorder.clone(),
+                EventPriority::Normal,
+                None,
+            );
+
+        world.update_block_neighbors_at(&source, &Block::REDSTONE_BLOCK, None);
+        let events = recorder.0.lock().unwrap().clone();
+        assert_eq!(events[0], (BlockPos::new(4, 64, 8), source));
+        assert_eq!(
+            events[1],
+            (BlockPos::new(3, 65, 8), BlockPos::new(4, 65, 8))
+        );
+        let next_source_neighbor = events
+            .iter()
+            .position(|event| *event == (BlockPos::new(6, 64, 8), source))
+            .ok_or("missing source neighbor")?;
+        let second_wire = events
+            .iter()
+            .position(|event| event.0 == BlockPos::new(3, 64, 8))
+            .ok_or("missing second wire update")?;
+        assert!(second_wire < next_source_neighbor);
+        for (x, power) in [(4, 15), (3, 14)] {
+            assert_eq!(
+                RedstoneWireProperties::from_state_id(
+                    world.get_block_state_id(&BlockPos::new(x, 64, 8))
+                )
+                .power,
+                power
+            );
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redstone_wire_propagates_and_removes_the_full_gradient()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let source = BlockPos::new(4, 64, 8);
+        for x in 5..=8 {
+            chunk.set_block_absolute_y(x, 63, 8, Block::STONE.default_state.id);
+            chunk.set_block_absolute_y(x, 64, 8, make_cross(0).to_state_id(&Block::REDSTONE_WIRE));
+        }
+        let strength = |x| {
+            RedstoneWireProperties::from_state_id(
+                world.get_block_state_id(&BlockPos::new(x, 64, 8)),
+            )
+            .power
+        };
+        world.set_block_state(
+            &source,
+            Block::REDSTONE_BLOCK.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert_eq!((5..=8).map(strength).collect::<Vec<_>>(), [15, 14, 13, 12]);
+        world.set_block_state(&source, Block::AIR.default_state.id, BlockFlags::NOTIFY_ALL);
+        assert_eq!((5..=8).map(strength).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        world.level.shutdown().await;
+        Ok(())
     }
 }

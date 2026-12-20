@@ -119,6 +119,12 @@ impl PistonBlock {
         let mut props = PistonProps::from_state_id(state.id);
         let dir = props.facing.to_block_direction();
 
+        // A queued event belongs to the orientation that scheduled it. Paper also
+        // rejects stale events when a piston was replaced with a different facing.
+        if BlockDirection::by_index((data & 7) as usize) != Some(dir) {
+            return false;
+        }
+
         // I don't think this is optimal ?
         let sticky = block == &Block::STICKY_PISTON;
 
@@ -182,7 +188,16 @@ impl PistonBlock {
             return true;
         }
         // Reduce Piston
-        let pulled_blocks = if sticky && r#type == 1 {
+        let head_pos = pos.offset(dir.to_offset());
+        let head_available = world.get_block_state(&head_pos).is_air()
+            || is_matching_head(world, &head_pos, dir, true)
+            || world.get_block_entity(&head_pos).is_some_and(|entity| {
+                entity
+                    .as_any()
+                    .downcast_ref::<PistonBlockEntity>()
+                    .is_some_and(|piston| piston.source && piston.facing == dir)
+            });
+        let pulled_blocks = if sticky && r#type == 1 && head_available {
             let pull_pos = pos.offset_dir(dir.to_offset(), 2);
             let mut preview = PistonHandler::new(world, *pos, dir, false);
             let mut affected = if preview.calculate_push() {
@@ -243,10 +258,12 @@ impl PistonBlock {
             return false;
         }
 
-        let extended_pos = pos.offset(dir.to_offset());
+        let extended_pos = head_pos;
 
         if let Some(block_entity) = world.get_block_entity(&extended_pos)
             && let Some(piston) = block_entity.as_any().downcast_ref::<PistonBlockEntity>()
+            && piston.source
+            && piston.facing == dir
         {
             piston.finish(world);
         }
@@ -295,7 +312,10 @@ impl PistonBlock {
             };
             if !dropped {
                 let (block, state) = world.get_block_and_state(&pull_pos);
+                let head_is_matching = is_matching_head(world, &extended_pos, dir, true);
+                let head_is_clear = world.get_block_state(&extended_pos).is_air();
                 if r#type == 1
+                    && (head_is_matching || head_is_clear)
                     && !state.is_air()
                     && Self::is_movable(block, state, dir.opposite(), false, dir)
                     && (block.piston_behavior == PistonBehavior::Normal
@@ -303,8 +323,7 @@ impl PistonBlock {
                         || block == &Block::STICKY_PISTON)
                 {
                     move_piston(world, dir, pos, false, sticky);
-                } else {
-                    // remove
+                } else if head_is_matching {
                     world.set_block_state(
                         &extended_pos,
                         Block::AIR.default_state.id,
@@ -313,12 +332,15 @@ impl PistonBlock {
                 }
             }
         } else {
-            // remove
-            world.set_block_state(
-                &extended_pos,
-                Block::AIR.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
+            // A replaced head must not erase an unrelated block when a queued
+            // retraction runs. This matches Paper's headless-piston guard.
+            if is_matching_head(world, &extended_pos, dir, false) {
+                world.set_block_state(
+                    &extended_pos,
+                    Block::AIR.default_state.id,
+                    BlockFlags::NOTIFY_ALL,
+                );
+            }
         }
         // Play piston contract sound
         let pitch = rand::rng().random_range(0.6f32..0.75);
@@ -335,6 +357,21 @@ impl PistonBlock {
         );
         true
     }
+}
+
+fn is_matching_head(world: &World, pos: &BlockPos, dir: BlockDirection, sticky: bool) -> bool {
+    let (block, state) = world.get_block_and_state(pos);
+    if block != &Block::PISTON_HEAD {
+        return false;
+    }
+    let head = PistonHeadLikeProperties::from_state_id(state.id);
+    head.facing.to_block_direction() == dir
+        && head.r#type
+            == if sticky {
+                PistonType::Sticky
+            } else {
+                PistonType::Normal
+            }
 }
 
 fn should_extend(world: &World, block_pos: &BlockPos, piston_dir: BlockDirection) -> bool {
@@ -567,4 +604,183 @@ fn move_piston(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::entities::BlockEntity;
+    use crate::entity::ai::test_support;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn piston_quasi_connectivity_waits_for_a_neighbor_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(std::iter::once(Vector2::new(0, 0)).collect());
+        let pos = BlockPos::new(4, 64, 8);
+        let diagonal = BlockPos::new(5, 65, 8);
+        let mut props = PistonProps::default(&Block::PISTON);
+        props.facing = BlockDirection::East.to_facing();
+        chunk.set_block_absolute_y(4, 64, 8, props.to_state_id(&Block::PISTON));
+
+        world.set_block_state(
+            &diagonal,
+            Block::REDSTONE_BLOCK.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_synced_block_events();
+        assert!(!PistonProps::from_state_id(world.get_block_state_id(&pos)).extended);
+        world.update_neighbor(&pos, &Block::STONE);
+        world.flush_synced_block_events();
+        assert!(PistonProps::from_state_id(world.get_block_state_id(&pos)).extended);
+
+        world.set_block_state(
+            &diagonal,
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_synced_block_events();
+        assert!(PistonProps::from_state_id(world.get_block_state_id(&pos)).extended);
+        world.update_neighbor(&pos, &Block::STONE);
+        world.flush_synced_block_events();
+        assert_ne!(world.get_block(&pos), &Block::PISTON);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_stale_event_preserves_replaced_head() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(4, 64, 8);
+        let head = BlockPos::new(5, 64, 8);
+        let mut props = PistonProps::default(&Block::PISTON);
+        props.facing = BlockDirection::East.to_facing();
+        props.extended = true;
+        let base = props.to_state_id(&Block::PISTON);
+        chunk.set_block_absolute_y(4, 64, 8, base);
+        chunk.set_block_absolute_y(5, 64, 8, Block::STONE.default_state.id);
+
+        assert!(!PistonBlock::handle_synced_block_event(
+            &Block::PISTON,
+            &world,
+            &pos,
+            1,
+            BlockDirection::West.to_index(),
+        ));
+        assert_eq!(world.get_block_state_id(&pos), base);
+        assert_eq!(world.get_block(&head), &Block::STONE);
+
+        assert!(PistonBlock::handle_synced_block_event(
+            &Block::PISTON,
+            &world,
+            &pos,
+            1,
+            BlockDirection::East.to_index(),
+        ));
+        assert_eq!(world.get_block(&pos), &Block::MOVING_PISTON);
+        assert_eq!(world.get_block(&head), &Block::STONE);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_sticky_retraction_moves_one_block_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(4, 64, 8);
+        let head_pos = BlockPos::new(5, 64, 8);
+        let source = BlockPos::new(6, 64, 8);
+        let mut base = PistonProps::default(&Block::STICKY_PISTON);
+        base.facing = BlockDirection::East.to_facing();
+        base.extended = true;
+        let mut head = PistonHeadLikeProperties::default(&Block::PISTON_HEAD);
+        head.facing = BlockDirection::East.to_facing();
+        head.r#type = PistonType::Sticky;
+        chunk.set_block_absolute_y(4, 64, 8, base.to_state_id(&Block::STICKY_PISTON));
+        chunk.set_block_absolute_y(5, 64, 8, head.to_state_id(&Block::PISTON_HEAD));
+        chunk.set_block_absolute_y(6, 64, 8, Block::STONE.default_state.id);
+        assert!(PistonBlock::handle_synced_block_event(
+            &Block::STICKY_PISTON,
+            &world,
+            &pos,
+            1,
+            BlockDirection::East.to_index(),
+        ));
+        assert_eq!(world.get_block(&source), &Block::AIR);
+        let entity = world
+            .get_block_entity(&head_pos)
+            .ok_or("missing moving block")?;
+        let moving = PistonBlockEntity::from_entity(entity.as_ref()).ok_or("wrong block entity")?;
+        assert!(!moving.extending && !moving.source);
+        assert_eq!(moving.pushed_block_state.id, Block::STONE.default_state.id);
+        moving.tick(&world);
+        assert_eq!(moving.current_progress.load(), 0.5);
+        assert_eq!(moving.last_progress.load(), 0.0);
+        assert_eq!(world.get_block(&head_pos), &Block::MOVING_PISTON);
+        moving.tick(&world);
+        assert_eq!(moving.current_progress.load(), 1.0);
+        assert_eq!(moving.last_progress.load(), 0.5);
+        assert_eq!(world.get_block(&head_pos), &Block::MOVING_PISTON);
+        moving.tick(&world);
+        assert_eq!(world.get_block(&head_pos), &Block::STONE);
+        assert!(world.get_block_entity(&head_pos).is_none());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_sticky_retraction_preserves_replaced_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for event_type in [1, 2] {
+            let folder = tempfile::tempdir()?;
+            let world = test_support::world(&folder);
+            let chunk = ChunkData::empty_sync(0, 0);
+            world
+                .level
+                .loaded_chunks
+                .insert(Vector2::new(0, 0), chunk.clone());
+            let pos = BlockPos::new(4, 64, 8);
+            let head_pos = BlockPos::new(5, 64, 8);
+            let source = BlockPos::new(6, 64, 8);
+            let mut base = PistonProps::default(&Block::STICKY_PISTON);
+            base.facing = BlockDirection::East.to_facing();
+            base.extended = true;
+            chunk.set_block_absolute_y(4, 64, 8, base.to_state_id(&Block::STICKY_PISTON));
+            chunk.set_block_absolute_y(5, 64, 8, Block::COBBLESTONE.default_state.id);
+            chunk.set_block_absolute_y(6, 64, 8, Block::STONE.default_state.id);
+            assert!(PistonBlock::handle_synced_block_event(
+                &Block::STICKY_PISTON,
+                &world,
+                &pos,
+                event_type,
+                BlockDirection::East.to_index(),
+            ));
+            assert_eq!(world.get_block(&head_pos), &Block::COBBLESTONE);
+            assert_eq!(world.get_block(&source), &Block::STONE);
+            world.level.shutdown().await;
+        }
+        Ok(())
+    }
 }

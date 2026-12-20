@@ -970,7 +970,7 @@ impl DispenserBlock {
         let ignited = if Self::try_ignite_explosive_entities(ctx.world, &front) {
             true
         } else if front_block == &Block::TNT {
-            TNTBlock::prime(ctx.world, &front)
+            TNTBlock::prime_with_reason(ctx.world, &front, None, "DISPENSER")
         } else {
             Ignition::ignite_block(
                 |world: Arc<World>, pos: BlockPos, new_state_id: BlockStateId| {
@@ -1578,6 +1578,71 @@ mod tests {
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn dispenser_and_dropper_quasi_connectivity_preserves_short_pulses() -> TestResult {
+        use pumpkin_util::math::vector2::Vector2;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let mut inventories = Vec::new();
+        for (x, block) in [(4, &Block::DISPENSER), (10, &Block::DROPPER)] {
+            let pos = BlockPos::new(x, 64, 8);
+            let diagonal = BlockPos::new(x + 1, 65, 8);
+            world.set_block_state(
+                &pos,
+                DispenserLikeProperties::default(block).to_state_id(block),
+                BlockFlags::NOTIFY_ALL,
+            );
+            let inventory = world
+                .get_block_entity(&pos)
+                .ok_or("missing inventory block")?
+                .get_inventory()
+                .ok_or("missing inventory")?;
+            inventory.set_stack(0, ItemStack::new(2, &Item::COBBLESTONE));
+            let triggered =
+                || DispenserLikeProperties::from_state_id(world.get_block_state_id(&pos)).triggered;
+            world.set_block_state(
+                &diagonal,
+                Block::REDSTONE_BLOCK.default_state.id,
+                BlockFlags::NOTIFY_ALL,
+            );
+            assert!(!triggered());
+            assert!(!world.is_block_tick_scheduled(&pos, block));
+            world.update_neighbor(&pos, &Block::STONE);
+            assert!(triggered());
+            assert!(world.is_block_tick_scheduled(&pos, block));
+            world.set_block_state(
+                &diagonal,
+                Block::AIR.default_state.id,
+                BlockFlags::NOTIFY_ALL,
+            );
+            assert!(triggered());
+            world.update_neighbor(&pos, &Block::STONE);
+            assert!(!triggered());
+            assert!(world.is_block_tick_scheduled(&pos, block));
+            inventories.push((pos, inventory));
+        }
+        for _ in 0..3 {
+            world.tick_chunks();
+            for (_, inventory) in &inventories {
+                assert_eq!(inventory.get_stack(0).item_count, 2);
+            }
+        }
+        world.tick_chunks();
+        for (pos, inventory) in inventories {
+            assert_eq!(inventory.get_stack(0).item_count, 1);
+            assert!(
+                !DispenserLikeProperties::from_state_id(world.get_block_state_id(&pos)).triggered
+            );
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     fn place_dispenser(
         world: &Arc<World>,

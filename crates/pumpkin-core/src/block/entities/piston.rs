@@ -36,6 +36,20 @@ thread_local! {
     static NOCLIP: Cell<Option<BlockDirection>> = const { Cell::new(None) };
 }
 
+struct PistonCollisionGuard(Option<BlockDirection>);
+
+impl PistonCollisionGuard {
+    fn enter(direction: BlockDirection) -> Self {
+        Self(NOCLIP.replace(Some(direction)))
+    }
+}
+
+impl Drop for PistonCollisionGuard {
+    fn drop(&mut self) {
+        NOCLIP.set(self.0);
+    }
+}
+
 pub struct PistonBlockEntity {
     pub position: BlockPos,
     pub pushed_block_state: &'static BlockState,
@@ -214,10 +228,9 @@ impl PistonBlockEntity {
         delta: f64,
         movement: BlockDirection,
     ) {
-        NOCLIP.set(Some(piston_direction));
+        let _guard = PistonCollisionGuard::enter(piston_direction);
         entity.move_by(entity, MoverType::Piston, Self::dir_vec(movement, delta));
         entity.get_entity().apply_effects_from_blocks(entity);
-        NOCLIP.set(None);
     }
 
     /// Vanilla `moveCollidedEntities`.
@@ -243,15 +256,18 @@ impl PistonBlockEntity {
 
         for entity in &entities {
             let entity = entity.as_ref();
-            if entity.piston_push_reaction() == PistonBehavior::Ignore {
+            // Vanilla's entity query uses EntitySelector.NO_SPECTATORS.
+            if entity.is_spectator() || entity.piston_push_reaction() == PistonBehavior::Ignore {
                 continue;
             }
-            if cause_bounce {
-                if !entity.is_client_authoritative() {
-                    let base = entity.get_entity();
-                    base.velocity
-                        .store(Self::launched_velocity(base.velocity.load(), movement));
-                } else if let Some(player) = entity.get_player() {
+            // Players use AUTHORITATIVE_SIDE_AND_SERVER in Vanilla. Their server velocity
+            // is set too, while client-controlled vehicles use AUTHORITATIVE_SIDE.
+            if cause_bounce && (!entity.is_client_authoritative() || entity.get_player().is_some())
+            {
+                let base = entity.get_entity();
+                base.velocity
+                    .store(Self::launched_velocity(base.velocity.load(), movement));
+                if let Some(player) = entity.get_player() {
                     player.apply_piston_launch(movement);
                 }
             }
@@ -329,7 +345,7 @@ impl PistonBlockEntity {
         ));
         let delta_progress = f64::from(new_progress - self.current_progress.load());
         for entity in world.get_all_at_box(&aabb) {
-            if self.matches_sticky_criteria(&aabb, entity.as_ref()) {
+            if !entity.is_spectator() && self.matches_sticky_criteria(&aabb, entity.as_ref()) {
                 Self::move_entity_by_piston(movement, entity.as_ref(), delta_progress, movement);
             }
         }
@@ -500,5 +516,242 @@ impl BlockEntity for PistonBlockEntity {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::{Entity, ai::test_support};
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    fn moving_block(
+        world: &Arc<World>,
+        pos: BlockPos,
+        state: &'static BlockState,
+        facing: BlockDirection,
+        extending: bool,
+        source: bool,
+    ) -> Arc<PistonBlockEntity> {
+        world.set_block_state(
+            &pos,
+            Block::MOVING_PISTON.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        let piston = Arc::new(PistonBlockEntity::new(
+            pos, state, facing, extending, source,
+        ));
+        world.add_block_entity(piston.clone());
+        piston
+    }
+
+    #[tokio::test]
+    async fn piston_slime_launches_entities_in_each_direction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        for (index, direction) in BlockDirection::all().into_iter().enumerate() {
+            let pos = BlockPos::new(3 + (index % 3) as i32 * 5, 64, 4 + (index / 3) as i32 * 8);
+            let center = pos.to_centered_f64();
+            let start = center - Vector3::new(0.0, 0.45, 0.0);
+            let entity = Arc::new(Entity::new(world.clone(), start, &EntityType::PIG));
+            let velocity = Vector3::new(0.25, 0.125, -0.375);
+            entity.velocity.store(velocity);
+            world.spawn_entity_non_save(entity.clone());
+            let piston = moving_block(
+                &world,
+                pos,
+                Block::SLIME_BLOCK.default_state,
+                direction,
+                true,
+                false,
+            );
+            piston.tick(&world);
+            assert_eq!(
+                entity.velocity.load(),
+                PistonBlockEntity::launched_velocity(velocity, direction)
+            );
+            let moved = entity.pos.load() - start;
+            let axis = direction.to_axis().into();
+            assert!(
+                moved.get_axis(axis) * f64::from(direction.to_offset().to_f64().get_axis(axis))
+                    > 0.0
+            );
+            assert!(moved.get_axis(axis).abs() <= TICK_MOVEMENT + 1.0e-7);
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_honey_carries_only_grounded_entities_horizontally()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(8, 64, 8);
+        let top = Block::HONEY_BLOCK
+            .default_state
+            .get_block_collision_shapes_at(&pos)
+            .map(|shape| shape.max.y)
+            .reduce(f64::max)
+            .ok_or("empty honey shape")?;
+        let start = Vector3::new(7.7, 64.0 + top, 8.5);
+        let grounded = Arc::new(Entity::new(world.clone(), start, &EntityType::PIG));
+        grounded.on_ground.store(true, Ordering::Relaxed);
+        grounded.supporting_block_pos.store(Some(pos));
+        let airborne = Arc::new(Entity::new(world.clone(), start, &EntityType::PIG));
+        world.spawn_entity_non_save(grounded.clone());
+        world.spawn_entity_non_save(airborne.clone());
+        let piston = moving_block(
+            &world,
+            pos,
+            Block::HONEY_BLOCK.default_state,
+            BlockDirection::East,
+            true,
+            false,
+        );
+        piston.tick(&world);
+        assert!((grounded.pos.load().x - start.x - 0.5).abs() < 1.0e-7);
+        assert_eq!(airborne.pos.load(), start);
+        assert_eq!(grounded.velocity.load(), Vector3::default());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_retraction_pulls_without_slime_launch() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(8, 64, 8);
+        let start = Vector3::new(8.5, 64.05, 8.5);
+        let entity = Arc::new(Entity::new(world.clone(), start, &EntityType::PIG));
+        let velocity = Vector3::new(0.25, 0.125, -0.375);
+        entity.velocity.store(velocity);
+        world.spawn_entity_non_save(entity.clone());
+        let piston = moving_block(
+            &world,
+            pos,
+            Block::STONE.default_state,
+            BlockDirection::East,
+            false,
+            false,
+        );
+        piston.tick(&world);
+        assert!(entity.pos.load().x < start.x);
+        assert!(start.x - entity.pos.load().x <= TICK_MOVEMENT + 1.0e-7);
+        assert_eq!(entity.velocity.load(), velocity);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_retracting_head_pushes_entities_out_of_its_base()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(8, 64, 8);
+        let start = Vector3::new(9.4, 64.1, 8.5);
+        let entity = Arc::new(Entity::new(world.clone(), start, &EntityType::PIG));
+        world.spawn_entity_non_save(entity.clone());
+        let mut base = PistonProps::default(&Block::PISTON);
+        base.facing = BlockDirection::East.to_facing();
+        let piston = moving_block(
+            &world,
+            pos,
+            BlockState::from_id(base.to_state_id(&Block::PISTON)),
+            BlockDirection::East,
+            false,
+            true,
+        );
+        piston.tick(&world);
+        let moved = entity.pos.load();
+        assert!(moved.x > start.x, "start {start:?}, end {moved:?}");
+        assert!(entity.bounding_box.load().min.x >= 9.0);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn piston_ignores_spectators_and_sets_java_player_slime_velocity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::GameMode;
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "PistonTest")?;
+        let entity = player.get_entity();
+        let velocity = Vector3::new(0.25, 0.125, -0.375);
+        for (x, block, spectator) in [
+            (4, &Block::SLIME_BLOCK, true),
+            (8, &Block::HONEY_BLOCK, true),
+            (12, &Block::SLIME_BLOCK, false),
+        ] {
+            player.gamemode.store(if spectator {
+                GameMode::Spectator
+            } else {
+                GameMode::Survival
+            });
+            let pos = BlockPos::new(x, 64, 8);
+            let start = if block == &Block::HONEY_BLOCK {
+                let top = block
+                    .default_state
+                    .get_block_collision_shapes_at(&pos)
+                    .map(|shape| shape.max.y)
+                    .reduce(f64::max)
+                    .ok_or("empty honey shape")?;
+                Vector3::new(f64::from(x) - 0.3, 64.0 + top, 8.5)
+            } else {
+                Vector3::new(f64::from(x) + 0.1, 64.1, 8.5)
+            };
+            entity.set_pos(start);
+            entity.velocity.store(velocity);
+            entity.on_ground.store(true, Ordering::Relaxed);
+            entity.supporting_block_pos.store(Some(pos));
+            let piston = moving_block(
+                &world,
+                pos,
+                block.default_state,
+                BlockDirection::East,
+                true,
+                false,
+            );
+            piston.tick(&world);
+            if spectator {
+                assert_eq!(entity.pos.load(), start);
+                assert_eq!(entity.velocity.load(), velocity);
+            } else {
+                assert_eq!(
+                    entity.velocity.load(),
+                    PistonBlockEntity::launched_velocity(velocity, BlockDirection::East)
+                );
+            }
+        }
+        server.shutdown().await;
+        Ok(())
     }
 }

@@ -2,16 +2,15 @@ use super::physics;
 use crate::block::fluid::flowing_trait::FlowingFluid;
 use crate::world::World;
 use pumpkin_data::{
-    Block, BlockDirection,
+    BlockDirection,
     fluid::{Falling, FlowingFluidProperties, Fluid, Level},
 };
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
 /// Checks if a position has a hole (downward flow opportunity) below it.
-fn is_hole(world: &Arc<World>, pos: &BlockPos) -> bool {
-    let below_pos = pos.down();
-    physics::can_be_replaced(world.get_block(&below_pos))
+fn is_hole(world: &Arc<World>, pos: &BlockPos, fluid: &Fluid) -> bool {
+    physics::is_water_hole(world, pos, fluid)
 }
 
 /// Determines valid spread directions for fluid flow using hole-first priority.
@@ -40,12 +39,12 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         let side_pos = block_pos.offset(direction.to_offset());
         let side_state = world.get_block_state(&side_pos);
         let side_state_id = side_state.id;
-        let side_block = Block::from_state_id(side_state.id);
 
         let side_fluid_props = fluid_impl.get_effective_props(fluid, side_state_id);
 
         // Check if we can pass through (not a solid source block or waterlogged)
-        if !physics::can_be_replaced(side_block)
+        if !physics::can_hold_fluid(world, &side_pos, fluid)
+            || !physics::can_pass_through_wall(world, block_pos, direction)
             || side_fluid_props
                 .as_ref()
                 .is_some_and(|p| p.level == Level::L8 && p.falling != Falling::True)
@@ -59,7 +58,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         };
 
         // Holes get distance 0
-        let slope_dist = if is_hole(world, &side_pos) {
+        let slope_dist = if is_hole(world, &side_pos, fluid) {
             0
         } else {
             get_in_flow_down_distance_iterative(
@@ -78,15 +77,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
 
         // Add all directions with equal minimum distance
         if slope_dist <= min_dist {
-            // Check if the fluid at this position can be replaced
-            let can_replace = side_fluid_props.as_ref().is_none_or(|sp| {
-                // Can replace if new level is higher or if target is falling
-                let target_level = i32::from(sp.level.to_index()) + 1;
-                let new_level = i32::from(new_fluid_props.level.to_index()) + 1;
-                new_level > target_level || sp.falling == Falling::True
-            });
-
-            if can_replace {
+            if physics::can_replace_fluid(world, &side_pos, fluid, direction) {
                 result[slot] = Some((direction, new_fluid_props));
             }
 
@@ -130,7 +121,7 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
         let (pos, distance) = queue[head];
         head += 1;
 
-        if physics::can_be_replaced(world.get_block(&pos.down())) {
+        if is_hole(world, &pos, fluid) {
             return distance;
         }
         if distance == reach {
@@ -149,8 +140,9 @@ pub fn get_in_flow_down_distance_iterative<T: FlowingFluid + Sync + ?Sized>(
             }
 
             let next_state = world.get_block_state(&next_pos);
-            let next_block = Block::from_state_id(next_state.id);
-            if !physics::can_be_replaced(next_block) {
+            if !physics::can_hold_fluid(world, &next_pos, fluid)
+                || !physics::can_pass_through_wall(world, &pos, direction)
+            {
                 continue;
             }
 

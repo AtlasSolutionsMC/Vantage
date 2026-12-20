@@ -13,12 +13,13 @@ use pumpkin_data::fluid::FlowingFluidProperties;
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
     damage::DamageType,
-    fluid::{Falling, Fluid, Level},
+    fluid::{Falling, Fluid},
     tag::{self, Taggable},
     world::WorldEvent,
 };
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+use pumpkin_util::random::RandomImpl;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
 
@@ -244,6 +245,33 @@ impl FlowingFluid for FlowingLava {
         &Fluid::LAVA
     }
 
+    fn get_spread_delay(
+        &self,
+        world: &World,
+        pos: &BlockPos,
+        new_state: FlowingFluidProperties,
+    ) -> u8 {
+        let delay = self.get_flow_speed(world);
+        let (old_fluid, old) = world.get_fluid_and_fluid_state(pos);
+        let (_, new) = Fluid::fluid_state_of(new_state.to_state_id(&Fluid::LAVA));
+        if old_fluid.matches_type(&Fluid::LAVA)
+            && !old.falling
+            && new_state.falling == Falling::False
+            && world.get_fluid_height(pos, &Fluid::LAVA, &new)
+                > world.get_fluid_height(pos, &Fluid::LAVA, &old)
+            && world
+                .random
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_bounded_i32(4)
+                != 0
+        {
+            delay * 4
+        } else {
+            delay
+        }
+    }
+
     /// Determines if lava can convert to source blocks based on game rules.
     fn can_convert_to_source(&self, world: &Arc<World>) -> bool {
         world.level_info.load().game_rules.lava_source_conversion
@@ -257,7 +285,9 @@ impl FlowingFluid for FlowingLava {
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
+        source: &BlockPos,
         pos: &BlockPos,
+        direction: BlockDirection,
         new_props: FlowingFluidProperties,
     ) {
         let current_state_id = world.get_block_state_id(pos);
@@ -265,13 +295,14 @@ impl FlowingFluid for FlowingLava {
 
         // Vanilla `LavaFluid.spreadTo` down into water: water turns to stone, a waterlogged
         // block stays, and both fizz.
-        // TODO: pass the spread direction; a falling level 8 stands in for `direction == DOWN`.
-        if new_props.level == Level::L8
-            && new_props.falling == Falling::True
+        if direction == BlockDirection::Down
             && world
                 .get_fluid(pos)
                 .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
         {
+            if !self.allow_flow(world, source, pos, new_props.to_state_id(fluid)) {
+                return;
+            }
             if block != &Block::WATER
                 || form_from_fluid(world, pos, &Block::WATER, &Block::STONE).is_none()
             {
@@ -286,6 +317,6 @@ impl FlowingFluid for FlowingLava {
         }
 
         // Delegate quiescence, replacement and scheduling to the shared helper
-        self.apply_spread(world, fluid, pos, new_props);
+        self.apply_spread(world, fluid, source, pos, new_props);
     }
 }
