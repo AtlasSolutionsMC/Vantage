@@ -34,10 +34,6 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
   - Dispenser callback protection
   - Recipe placement and death retention fixes
 
-## Writing Credits
-
-README writing assisted by GPT-6.3 Astra and GPT-6 Luna.
-
 ## Building from Source
 
 Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
@@ -93,6 +89,7 @@ cargo build --release
 
 ## License & Attribution
 
+- **README Writing**: Assisted by GPT-6.3 Astra and GPT-6 Luna.
 * **Vantage & Pumpkin Server**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
 * **Upstream Project**: Based on [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) by Pumpkin-MC and contributors.
 * **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE).
