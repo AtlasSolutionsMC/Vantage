@@ -3,6 +3,7 @@ use crate::command::argument_types::core::float::FloatArgumentType;
 use crate::command::argument_types::time::TimeArgumentType;
 use crate::command::context::command_context::CommandContext;
 use crate::command::context::command_source::CommandSource;
+use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::command::suggestion::provider::{SuggestionProvider, SuggestionProviderResult};
@@ -11,10 +12,7 @@ use crate::server::Server;
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
-use pumpkin_util::text::{
-    TextComponent,
-    color::{Color, NamedColor},
-};
+use pumpkin_util::text::TextComponent;
 
 const DESCRIPTION: &str = "Controls or queries the game's ticking state.";
 const PERMISSION: &str = "minecraft:command.tick";
@@ -185,7 +183,6 @@ impl TickExecutor {
 }
 
 impl CommandExecutor for TickExecutor {
-    #[expect(clippy::too_many_lines)]
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let manager = &context.server().tick_rate_manager;
         let source = context.source.as_ref();
@@ -197,6 +194,10 @@ impl CommandExecutor for TickExecutor {
                 Ok(Self::handle_set_tick_rate(source, manager, rate))
             }
             SubCommand::Freeze(freeze) => {
+                if freeze {
+                    manager.stop_sprinting(server);
+                    manager.stop_stepping(server);
+                }
                 manager.set_frozen(server, freeze);
                 let message_key = if freeze {
                     "commands.tick.status.frozen"
@@ -206,104 +207,75 @@ impl CommandExecutor for TickExecutor {
                 source.send_feedback(TextComponent::translate(message_key, []), true);
                 Ok(freeze as i32)
             }
-            SubCommand::StepDefault => {
-                if manager.step_game_if_paused(server, 1) {
-                    source.send_feedback(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_SUCCESS,
-                            translation::java::COMMANDS_TICK_STEP_SUCCESS,
-                            [TextComponent::text("1")],
-                        ),
-                        true,
-                    );
-                    Ok(1)
+            SubCommand::StepDefault | SubCommand::StepTimed => {
+                let ticks = if matches!(self.0, SubCommand::StepDefault) {
+                    1
                 } else {
-                    source.send_error(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_FAIL,
-                            translation::java::COMMANDS_TICK_STEP_FAIL,
-                            [],
-                        )
-                        .color(Color::Named(NamedColor::Red)),
+                    TimeArgumentType::get(context, "time")?
+                };
+                if !manager.step_game_if_paused(server, ticks) {
+                    const ERROR: CommandErrorType<0> = CommandErrorType::new(
+                        translation::java::COMMANDS_TICK_STEP_FAIL,
+                        translation::java::COMMANDS_TICK_STEP_FAIL,
                     );
-                    Ok(0)
+                    return Err(ERROR.create_without_context());
                 }
-            }
-            SubCommand::StepTimed => {
-                let ticks = TimeArgumentType::get(context, "time")?;
-                if manager.step_game_if_paused(server, ticks) {
-                    source.send_feedback(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_SUCCESS,
-                            translation::java::COMMANDS_TICK_STEP_SUCCESS,
-                            [TextComponent::text(ticks.to_string())],
-                        ),
-                        true,
-                    );
-                    Ok(1)
-                } else {
-                    source.send_error(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_FAIL,
-                            translation::java::COMMANDS_TICK_STEP_FAIL,
-                            [],
-                        )
-                        .color(Color::Named(NamedColor::Red)),
-                    );
-                    Ok(0)
-                }
+                source.send_feedback(
+                    TextComponent::translate(
+                        translation::java::COMMANDS_TICK_STEP_SUCCESS,
+                        [TextComponent::text(ticks.to_string())],
+                    ),
+                    true,
+                );
+                Ok(1)
             }
             SubCommand::StepStop => {
-                if manager.stop_stepping(server) {
-                    source.send_feedback(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_STOP_SUCCESS,
-                            translation::java::COMMANDS_TICK_STEP_STOP_SUCCESS,
-                            [],
-                        ),
-                        true,
+                if !manager.stop_stepping(server) {
+                    const ERROR: CommandErrorType<0> = CommandErrorType::new(
+                        translation::java::COMMANDS_TICK_STEP_STOP_FAIL,
+                        translation::java::COMMANDS_TICK_STEP_STOP_FAIL,
                     );
-                    Ok(1)
-                } else {
-                    source.send_error(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_STEP_STOP_FAIL,
-                            translation::java::COMMANDS_TICK_STEP_STOP_FAIL,
-                            [],
-                        )
-                        .color(Color::Named(NamedColor::Red)),
-                    );
-                    Ok(0)
+                    return Err(ERROR.create_without_context());
                 }
+                source.send_feedback(
+                    TextComponent::translate(
+                        translation::java::COMMANDS_TICK_STEP_STOP_SUCCESS,
+                        [],
+                    ),
+                    true,
+                );
+                Ok(1)
             }
             SubCommand::SprintTimed => {
                 let ticks = TimeArgumentType::get(context, "time")?;
-                manager.request_game_to_sprint(server, ticks as i64);
+                if manager.request_game_to_sprint(server, i64::from(ticks)) {
+                    source.send_feedback(
+                        TextComponent::translate(
+                            translation::java::COMMANDS_TICK_SPRINT_STOP_SUCCESS,
+                            [],
+                        ),
+                        true,
+                    );
+                }
                 Self::send_sprint_started(source);
                 Ok(1)
             }
             SubCommand::SprintStop => {
-                if manager.stop_sprinting(server) {
-                    source.send_feedback(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_SPRINT_STOP_SUCCESS,
-                            translation::java::COMMANDS_TICK_SPRINT_STOP_SUCCESS,
-                            [],
-                        ),
-                        true,
+                if !manager.stop_sprinting(server) {
+                    const ERROR: CommandErrorType<0> = CommandErrorType::new(
+                        translation::java::COMMANDS_TICK_SPRINT_STOP_FAIL,
+                        translation::java::COMMANDS_TICK_SPRINT_STOP_FAIL,
                     );
-                    Ok(1)
-                } else {
-                    source.send_error(
-                        TextComponent::translate_cross(
-                            translation::java::COMMANDS_TICK_SPRINT_STOP_FAIL,
-                            translation::java::COMMANDS_TICK_SPRINT_STOP_FAIL,
-                            [],
-                        )
-                        .color(Color::Named(NamedColor::Red)),
-                    );
-                    Ok(0)
+                    return Err(ERROR.create_without_context());
                 }
+                source.send_feedback(
+                    TextComponent::translate(
+                        translation::java::COMMANDS_TICK_SPRINT_STOP_SUCCESS,
+                        [],
+                    ),
+                    true,
+                );
+                Ok(1)
             }
         }
     }
@@ -368,4 +340,64 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                     ),
             ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn freeze_cancels_steps_and_sprints() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let source = crate::command::CommandSender::Console.into_source(&server).with_silent();
+        let dispatcher = server.command_dispatcher.load();
+        let run = |cmd| dispatcher.execute_input(cmd, &source);
+        let manager = &server.tick_rate_manager;
+        for cmd in [
+            "tick step",
+            "tick step 2",
+            "tick step stop",
+            "tick sprint stop",
+        ] {
+            assert!(run(cmd).is_err(), "{cmd}");
+        }
+        let world = server.worlds.load()[0].clone();
+        let age = || world.level_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner).world_age;
+        let advance = || {
+            manager.tick();
+            server.tick();
+        };
+        let start = age();
+        assert_eq!(run("tick freeze").ok(), Some(1));
+        assert!(run("tick step").is_ok());
+        advance();
+        advance();
+        assert_eq!(age(), start + 1);
+        assert!(run("tick step 3").is_ok());
+        for _ in 0..5 {
+            advance();
+        }
+        assert_eq!(age(), start + 4);
+        assert!(run("tick step 200").is_ok());
+        assert!(manager.is_stepping_forward());
+        assert!(run("tick freeze").is_ok());
+        assert!(!manager.is_stepping_forward());
+        advance();
+        assert_eq!(age(), start + 4);
+        for frozen in [true, false] {
+            assert_eq!(manager.is_frozen(), frozen);
+            assert!(run("tick sprint 5").is_ok());
+            assert!(manager.is_sprinting());
+            manager.start_sprint_tick_work();
+            assert!(run("tick freeze").is_ok());
+            assert!(!manager.end_sprint_tick_work());
+            assert!(!manager.is_sprinting());
+            advance();
+            assert_eq!(age(), start + 4);
+            assert_eq!(run("tick unfreeze").ok(), Some(0));
+        }
+        advance();
+        assert_eq!(age(), start + 5);
+        server.shutdown().await;
+        Ok(())
+    }
 }

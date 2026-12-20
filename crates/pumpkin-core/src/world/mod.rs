@@ -3312,21 +3312,16 @@ impl World {
         }
         self.pending_block_ticks_this_tick.clear();
 
-        // 2. Parallel Fluid Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .fluid_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let fluid = world.get_fluid(&pos);
-                    if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
-                        pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
-                    }
-                }
-            });
+        // Earlier scheduled updates can replace the fluid at a later tick's position.
+        for scheduled_tick in &tick_data.fluid_ticks {
+            let pos = scheduled_tick.position;
+            let fluid = self.get_fluid(&pos);
+            if fluid.matches_type(scheduled_tick.value)
+                && let Some(handler) = self.block_registry.get_pumpkin_fluid(fluid.id)
+            {
+                handler.on_scheduled_tick(self, fluid, &pos);
+            }
+        }
 
         // 3. Parallel Random Ticks via Rayon
         let world = self.clone();
@@ -11990,6 +11985,33 @@ mod tests {
         assert!(called.get());
         assert!(world.level.reserve_vein_owner(&north).is_some());
         assert!(world.level.reserve_vein_owner(&owner).is_some());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_fluid_ticks_do_not_advance_replacements() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Fluid, TickPriority};
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let water = BlockPos::new(4, 64, 4);
+        let lava = BlockPos::new(12, 64, 12);
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(4, 64, 4, Block::WATER.default_state.id);
+        chunk.set_block_absolute_y(12, 64, 12, Block::LAVA.default_state.id);
+        world.level.loaded_chunks.insert(water.chunk_position(), chunk);
+        world.schedule_fluid_tick(&Fluid::LAVA, water, 1, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::WATER, water, 2, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::WATER, lava, 1, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::LAVA, lava, 2, TickPriority::Normal);
+        world.tick_chunks();
+        for pos in [water, lava] {
+            assert_eq!(world.get_block(&pos.down()).id, Block::AIR.id);
+        }
+        world.tick_chunks();
+        assert_eq!(world.get_block(&water.down()).id, Block::WATER.id);
+        assert_eq!(world.get_block(&lava.down()).id, Block::LAVA.id);
         world.level.shutdown().await;
         Ok(())
     }

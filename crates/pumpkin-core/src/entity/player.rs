@@ -4147,7 +4147,6 @@ impl Player {
         // experience handling
         self.tick_experience();
         self.tick_health();
-        self.tick_raid_omen();
         self.tick_maps(server);
 
         // Anti-spam counter decay
@@ -6876,54 +6875,6 @@ impl Player {
         }
     }
 
-    // TODO: port vanilla `BadOmenMobEffect` (peaceful/raid level checks, player pos, no fallback).
-    pub fn tick_raid_omen(&self) {
-        if self.is_spectator() {
-            return;
-        }
-
-        if let Some(bad_omen) = self.get_effect(&StatusEffect::BAD_OMEN)
-            && !self.has_effect(&StatusEffect::RAID_OMEN)
-        {
-            let world = self.world();
-            if !world.dimension.can_start_raid {
-                return;
-            }
-            let player_pos = self.living_entity.entity.block_pos.load();
-            let pos_f64 = self.living_entity.entity.pos.load();
-
-            let village_pos = world
-                .is_village(&player_pos)
-                .then_some(player_pos)
-                .or_else(|| {
-                    world.raids.try_lock().ok().and_then(|raids| {
-                        raids
-                            .get_nearby_raid(&player_pos, 64.0 * 64.0)
-                            .map(|r| r.center)
-                    })
-                });
-
-            if let Some(pos) = village_pos {
-                if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
-                    let bad_omen_amplifier = bad_omen.amplifier;
-                    p.living_entity.remove_effect(&StatusEffect::BAD_OMEN);
-                    p.set_raid_omen_position(pos);
-                    let effect = Effect {
-                        effect_type: &StatusEffect::RAID_OMEN,
-                        duration: 600,
-                        amplifier: bad_omen_amplifier,
-                        ambient: false,
-                        show_particles: true,
-                        show_icon: true,
-                        blend: true,
-                    };
-                    p.add_effect(effect);
-                }
-                world.play_sound(Sound::BlockBellResonate, SoundCategory::Neutral, &pos_f64);
-            }
-        }
-    }
-
     pub fn set_health(&self, health: f32) {
         self.living_entity.set_health(health);
         self.send_health();
@@ -8290,13 +8241,19 @@ impl Player {
         screen_handler_factory: &dyn ScreenHandlerFactory,
         block_pos: Option<BlockPos>,
     ) -> Option<u8> {
-        let custom_name = block_pos
-            .and_then(|pos| self.world().get_block_entity(&pos))
-            .and_then(|be| be.get_custom_name());
-        let display_name = custom_name.unwrap_or_else(|| screen_handler_factory.get_display_name());
+        let container = block_pos.and_then(|pos| self.world().get_block_entity(&pos));
+        // The chest menu checks both halves in their inventory order.
+        let chest = container.as_ref().is_some_and(|be| {
+            be.as_any().is::<crate::block::entities::chest::ChestBlockEntity>()
+                || be.as_any().is::<crate::block::entities::trapped_chest::TrappedChestBlockEntity>()
+        });
+        let display_name = container
+            .as_ref()
+            .filter(|_| !chest)
+            .and_then(|be| be.get_custom_name())
+            .unwrap_or_else(|| screen_handler_factory.get_display_name());
 
-        if let Some(pos) = block_pos
-            && let Some(be) = self.world().get_block_entity(&pos)
+        if let Some(be) = container.filter(|_| !chest)
             && let Some(lock) = be.get_lock()
             && self.gamemode.load() != GameMode::Spectator
             && !lock.unlocks_with(&self.inventory.held_item())
@@ -8308,7 +8265,7 @@ impl Player {
             self.world().play_sound(
                 pumpkin_data::sound::Sound::BlockChestLocked,
                 pumpkin_data::sound::SoundCategory::Blocks,
-                &pos.to_centered_f64(),
+                &be.get_position().to_centered_f64(),
             );
             return None;
         }

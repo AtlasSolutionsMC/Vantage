@@ -62,13 +62,14 @@ impl ServerTickRateManager {
 
 impl ServerTickRateManager {
     pub fn tick(&self) {
-        let frozen_ticks = self.frozen_ticks_to_run.load(Ordering::Relaxed);
-        let run_game = !self.is_frozen.load(Ordering::Relaxed) || frozen_ticks > 0;
-        self.run_game_elements.store(run_game, Ordering::Relaxed);
-
-        if frozen_ticks > 0 {
-            self.frozen_ticks_to_run.fetch_sub(1, Ordering::Relaxed);
-        }
+        let stepping = self
+            .frozen_ticks_to_run
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n > 0).then(|| n - 1)
+            })
+            .is_ok();
+        self.run_game_elements
+            .store(!self.is_frozen() || stepping, Ordering::Relaxed);
     }
 
     // Getters
@@ -162,12 +163,20 @@ impl ServerTickRateManager {
     /// Records the time spent on the sprint tick's work and decrements the remaining sprint ticks.
     /// Returns `true` if the sprint has just finished.
     pub fn end_sprint_tick_work(&self) -> bool {
+        // A freeze or stop command can cancel the sprint during this tick.
+        let Ok(previous) =
+            self.remaining_sprint_ticks
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n > 0).then(|| n - 1)
+                })
+        else {
+            return false;
+        };
         let spent = Instant::now().duration_since(self.sprint_tick_start_time.load());
         self.sprint_time_spend
             .fetch_add(spent.as_nanos() as i64, Ordering::Relaxed);
 
-        // fetch_sub returns the *previous* value. If it was 1, it is now 0, and the sprint is over.
-        self.remaining_sprint_ticks.fetch_sub(1, Ordering::Relaxed) == 1
+        previous == 1
     }
 
     pub fn finish_tick_sprint(&self, server: &Server) {

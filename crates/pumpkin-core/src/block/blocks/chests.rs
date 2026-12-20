@@ -46,12 +46,30 @@ use crate::world::World;
 use crate::world::loot::{LootContextParameters, generate_loot_from_handle};
 use pumpkin_data::BlockState;
 
-// TODO vanilla `BaseContainerBlockEntity.canOpen`: the `lock` component, with `container.isLocked` and the
-// `CHEST_LOCKED` sound on a failed open.
 struct ChestScreenFactory {
+    world: Arc<World>,
+    first: Arc<dyn BlockEntity>,
+    second: Option<Arc<dyn BlockEntity>>,
     inventory: Arc<dyn Inventory>,
-    loot_pending: bool,
     jukebox_data: Option<Arc<dyn PropertyDelegate>>,
+}
+
+fn chests_allow_open(
+    first: &dyn BlockEntity,
+    second: Option<&dyn BlockEntity>,
+    spectator: bool,
+    held_item: &ItemStack,
+) -> bool {
+    if spectator {
+        return !std::iter::once(first)
+            .chain(second)
+            .any(|chest| chest.has_loot_table());
+    }
+    !std::iter::once(first).chain(second).any(|chest| {
+        chest
+            .get_lock()
+            .is_some_and(|lock| !lock.unlocks_with(held_item))
+    })
 }
 
 impl ScreenHandlerFactory for ChestScreenFactory {
@@ -61,8 +79,38 @@ impl ScreenHandlerFactory for ChestScreenFactory {
         player_inventory: &Arc<PlayerInventory>,
         player: &dyn InventoryPlayer,
     ) -> Option<SharedScreenHandler> {
-        if self.loot_pending && player.is_spectator() {
+        let player = player.as_any().downcast_ref::<Player>()?;
+        let spectator = player.gamemode.load() == GameMode::Spectator;
+        if !chests_allow_open(
+            self.first.as_ref(),
+            self.second.as_deref(),
+            spectator,
+            &player.inventory().held_item(),
+        ) {
+            if !spectator {
+                let mut position = self.first.get_position().to_centered_f64();
+                if let Some(second) = &self.second {
+                    let other = second.get_position().to_centered_f64();
+                    position.x = (position.x + other.x) / 2.0;
+                    position.z = (position.z + other.z) / 2.0;
+                }
+                player.send_system_message_raw(
+                    &TextComponent::translate("container.isLocked", [self.get_display_name()]),
+                    true,
+                );
+                self.world.play_sound(
+                    Sound::BlockChestLocked,
+                    pumpkin_data::sound::SoundCategory::Blocks,
+                    &position,
+                );
+            }
             return None;
+        }
+
+        // Both locks must pass before either half generates loot.
+        unpack_loot_table(&self.world, &self.first, Some(player));
+        if let Some(second) = &self.second {
+            unpack_loot_table(&self.world, second, Some(player));
         }
 
         let concrete_handler = if self.inventory.size() > 27 {
@@ -85,6 +133,13 @@ impl ScreenHandlerFactory for ChestScreenFactory {
     }
 
     fn get_display_name(&self) -> TextComponent {
+        if let Some(name) = self.first.get_custom_name().or_else(|| {
+            self.second
+                .as_ref()
+                .and_then(|chest| chest.get_custom_name())
+        }) {
+            return name;
+        }
         if self.inventory.size() > 27 {
             pumpkin_macros::translate_cross!(
                 translation::java::CONTAINER_CHESTDOUBLE,
@@ -342,13 +397,12 @@ fn get_chest_comparator_output(args: &GetComparatorOutputArgs<'_>) -> Option<u8>
 
 /// Returns a screen handler factory for opening a chest or double chest inventory.
 ///
-/// Unpacks deferred loot tables on first open (for non-spectator players) and combines
-/// connected inventories for double chests if neither chest half is obstructed.
+/// Combines unobstructed halves. Loot is unpacked only when the menu is created.
 fn get_chest_screen_handler_factory(
     args: GetScreenHandlerFactoryArgs<'_>,
 ) -> Option<Box<dyn ScreenHandlerFactory>> {
     let state = args.world.get_block_state_id(args.position);
-    let first_chest = args.world.get_block_entity(args.position);
+    let clicked = args.world.get_block_entity(args.position)?;
 
     let chest_props = ChestLikeProperties::from_state_id(state);
     let other_pos = connected_half(args.world, args.block, args.position, chest_props);
@@ -360,24 +414,15 @@ fn get_chest_screen_handler_factory(
         return None;
     }
 
-    let second = other_pos.and_then(|other_pos| args.world.get_block_entity(&other_pos));
-    // Both halves of a double chest are unpacked at once, like vanilla's CompoundContainer.
-    if args.player.gamemode.load() != GameMode::Spectator {
-        for entity in first_chest.iter().chain(&second) {
-            unpack_loot_table(args.world, entity, Some(args.player));
-        }
-    }
-
-    let loot_pending = first_chest
-        .iter()
-        .chain(&second)
-        .any(|entity| entity.has_loot_table());
-    let first_inventory = first_chest.and_then(BlockEntity::get_inventory)?;
-
-    let inventory = match second.and_then(BlockEntity::get_inventory) {
-        Some(second_inventory) => {
-            combine_halves(chest_props.r#type, first_inventory, second_inventory)
-        }
+    let other = other_pos.and_then(|other_pos| args.world.get_block_entity(&other_pos));
+    // The right half is first regardless of which half was clicked.
+    let (first, second) = match (chest_props.r#type, other) {
+        (ChestType::Left, Some(other)) => (other, Some(clicked)),
+        (_, other) => (clicked, other),
+    };
+    let first_inventory = first.clone().get_inventory()?;
+    let inventory: Arc<dyn Inventory> = match &second {
+        Some(second) => DoubleInventory::new(first_inventory, second.clone().get_inventory()?),
         None => first_inventory,
     };
 
@@ -387,25 +432,25 @@ fn get_chest_screen_handler_factory(
         .flatten();
 
     Some(Box::new(ChestScreenFactory {
+        world: args.world.clone(),
+        first,
+        second,
         inventory,
-        loot_pending,
         jukebox_data,
     }))
 }
 
 fn normal_use_chest_impl(args: &NormalUseArgs<'_>) -> BlockActionResult {
-    // Vanilla awards the stat only when there is a menu, so a blocked chest doesn't count.
+    // A provider exists for an unobstructed chest even if its lock prevents opening.
     if let Some(factory) = get_chest_screen_handler_factory(GetScreenHandlerFactoryArgs {
         server: args.server,
         world: args.world,
         block: args.block,
         position: args.position,
         player: args.player,
-    }) && args
-        .player
-        .open_handled_screen(factory.as_ref(), Some(*args.position))
-        .is_some()
-    {
+    }) {
+        args.player
+            .open_handled_screen(factory.as_ref(), Some(*args.position));
         let stat = if args.block.id == Block::TRAPPED_CHEST.id {
             pumpkin_data::statistic::CustomStatistic::TriggerTrappedChest
         } else {
@@ -960,5 +1005,49 @@ impl ChestTypeExt for ChestType {
             Self::Left => Self::Right,
             Self::Right => Self::Left,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::{data_component_impl::LockImpl, item::Item};
+    use pumpkin_nbt::compound::NbtCompound;
+
+    #[test]
+    fn double_chest_checks_both_locks_and_pending_loot() {
+        let first = ChestBlockEntity::new(BlockPos::ZERO);
+        let second = ChestBlockEntity::new(BlockPos::new(1, 0, 0));
+        *first.loot_table.lock().unwrap() = Some("minecraft:chests/simple_dungeon".into());
+        let mut predicate = NbtCompound::new();
+        predicate.put_string("items", "minecraft:tripwire_hook".into());
+        *second.metadata.lock.lock().unwrap() = Some(LockImpl { predicate });
+
+        assert!(!chests_allow_open(
+            &first,
+            Some(&second),
+            false,
+            &ItemStack::EMPTY
+        ));
+        assert!(first.has_loot_table());
+        assert!(chests_allow_open(
+            &first,
+            Some(&second),
+            false,
+            &ItemStack::new(1, &Item::TRIPWIRE_HOOK)
+        ));
+        assert!(!chests_allow_open(
+            &first,
+            Some(&second),
+            true,
+            &ItemStack::EMPTY
+        ));
+        *first.loot_table.lock().unwrap() = None;
+        assert!(chests_allow_open(
+            &first,
+            Some(&second),
+            true,
+            &ItemStack::EMPTY
+        ));
     }
 }

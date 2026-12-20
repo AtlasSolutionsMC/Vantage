@@ -357,3 +357,67 @@ impl ComparatorBlock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_data::block_properties::RedstoneWireLikeProperties;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn input_and_side_changes_use_latest_signals_when_tick_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(8, 64, 8);
+        let props = ComparatorLikeProperties {
+            facing: HorizontalFacing::North,
+            mode: ModeComparator::Subtract,
+            powered: false,
+        };
+        chunk.set_block_absolute_y(8, 63, 8, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(8, 64, 8, props.to_state_id(&Block::COMPARATOR));
+        let comparator = Arc::new(ComparatorBlockEntity::new(pos));
+        world.add_block_entity(comparator.clone());
+        let wire = |power| {
+            let mut props = RedstoneWireLikeProperties::default(&Block::REDSTONE_WIRE);
+            props.power = power;
+            props.to_state_id(&Block::REDSTONE_WIRE)
+        };
+        let notify = || {
+            BlockBehaviour::on_neighbor_update(
+                &ComparatorBlock,
+                OnNeighborUpdateArgs {
+                    world: &world,
+                    block: &Block::COMPARATOR,
+                    position: &pos,
+                    source_block: &Block::REDSTONE_WIRE,
+                    notify: true,
+                },
+            );
+        };
+        chunk.set_block_absolute_y(8, 64, 7, wire(10));
+        chunk.set_block_absolute_y(9, 64, 8, wire(2));
+        notify();
+        assert!(world.is_block_tick_scheduled(&pos, &Block::COMPARATOR));
+        chunk.set_block_absolute_y(8, 64, 7, wire(12));
+        notify();
+        chunk.set_block_absolute_y(9, 64, 8, wire(5));
+        notify();
+
+        world.tick_chunks();
+        assert_eq!(comparator.output_signal.load(Ordering::Relaxed), 0);
+        world.tick_chunks();
+        assert_eq!(comparator.output_signal.load(Ordering::Relaxed), 7);
+        assert!(ComparatorLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
+        world.level.shutdown().await;
+        Ok(())
+    }
+}

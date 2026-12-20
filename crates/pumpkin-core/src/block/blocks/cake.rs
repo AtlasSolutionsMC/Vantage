@@ -141,3 +141,61 @@ fn can_place_at(world: &dyn BlockAccessor, position: &BlockPos) -> bool {
     let state = world.get_block_state(&position.down());
     state.is_solid()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eating_cake_adds_food_and_saturation_and_removes_the_last_slice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "CakeEater")?;
+        let pos = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &pos.down(),
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.set_block_state(&pos, Block::CAKE.default_state.id, BlockFlags::NOTIFY_ALL);
+        player.hunger_manager.set_level(16);
+        player.hunger_manager.set_saturation(0.0);
+
+        assert!(matches!(
+            CakeBlock::consume_if_hungry(
+                &world,
+                &player,
+                &Block::CAKE,
+                &pos,
+                Block::CAKE.default_state.id
+            ),
+            BlockActionResult::Success
+        ));
+        assert_eq!(player.get_food_level(), 18);
+        assert_eq!(player.get_saturation(), 0.4);
+        assert_eq!(
+            CakeLikeProperties::from_state_id(world.get_block_state_id(&pos)).bites,
+            1
+        );
+
+        let mut last_slice = CakeLikeProperties::default(&Block::CAKE);
+        last_slice.bites = 6;
+        let state = last_slice.to_state_id(&Block::CAKE);
+        world.set_block_state(&pos, state, BlockFlags::NOTIFY_ALL);
+        assert!(matches!(
+            CakeBlock::consume_if_hungry(&world, &player, &Block::CAKE, &pos, state),
+            BlockActionResult::Success
+        ));
+        assert_eq!(world.get_block(&pos), &Block::AIR);
+        server.shutdown().await;
+        Ok(())
+    }
+}
