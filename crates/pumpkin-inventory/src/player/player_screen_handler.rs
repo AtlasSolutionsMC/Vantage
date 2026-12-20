@@ -419,4 +419,63 @@ mod tests {
         assert_eq!(handler.get_slot(12).get_stack().item_count, 1);
         assert_eq!(handler.get_slot(13).get_stack().item_count, 1);
     }
+
+    #[test]
+    fn drag_requires_start_and_deduplicates_slots() {
+        let (mut handler, player) = make_handler(false);
+        *handler.get_behaviour().cursor_stack.lock().unwrap() = ItemStack::new(8, &Item::STONE);
+        handler.on_slot_click(12, 1, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(-999, 2, SlotActionType::QuickCraft, &player);
+        assert!(handler.get_slot(12).get_stack().is_empty());
+        handler.on_slot_click(-999, 0, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(12, 1, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(12, 1, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(13, 1, SlotActionType::QuickCraft, &player);
+        handler.on_slot_click(-999, 2, SlotActionType::QuickCraft, &player);
+        assert_eq!(handler.get_slot(12).get_stack().item_count, 4);
+        assert_eq!(handler.get_slot(13).get_stack().item_count, 4);
+    }
+
+    #[test]
+    fn creative_drag_fills_all_slots_before_updating_cursor() {
+        let (mut handler, player) = make_handler(true);
+        *handler.get_behaviour().cursor_stack.lock().unwrap() = ItemStack::new(1, &Item::STONE);
+        for (slot, button) in [(-999, 8), (12, 9), (13, 9), (-999, 10)] {
+            handler.on_slot_click(slot, button, SlotActionType::QuickCraft, &player);
+        }
+        assert_eq!(handler.get_slot(12).get_stack().item_count, 64);
+        assert_eq!(handler.get_slot(13).get_stack().item_count, 64);
+        assert!(
+            handler
+                .get_behaviour()
+                .cursor_stack
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pickup_all_prefers_partial_stacks() {
+        let (mut handler, player) = make_handler(false);
+        *handler.get_behaviour().cursor_stack.lock().unwrap() = ItemStack::new(60, &Item::STONE);
+        handler
+            .get_slot(9)
+            .set_stack(ItemStack::new(64, &Item::STONE));
+        handler
+            .get_slot(10)
+            .set_stack(ItemStack::new(4, &Item::STONE));
+        handler.on_slot_click(11, 0, SlotActionType::PickupAll, &player);
+        assert_eq!(handler.get_slot(9).get_stack().item_count, 64);
+        assert!(handler.get_slot(10).get_stack().is_empty());
+        assert_eq!(
+            handler
+                .get_behaviour()
+                .cursor_stack
+                .lock()
+                .unwrap()
+                .item_count,
+            64
+        );
+    }
 }

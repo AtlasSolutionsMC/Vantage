@@ -118,6 +118,7 @@ struct DispenseContext<'a> {
     world: &'a Arc<World>,
     position: &'a BlockPos,
     facing: Facing,
+    selected_slot: Option<usize>,
 }
 
 fn triangle<R: Rng>(rng: &mut R, min: f64, max: f64) -> f64 {
@@ -285,15 +286,25 @@ impl BlockBehaviour for DispenserBlock {
                 return;
             };
 
-            if let Some((slot_index, mut item)) = dispenser.get_random_slot() {
+            if let Some((slot_index, selected)) = dispenser.get_random_slot() {
+                let Some(mut item) = dispenser.take_selected(slot_index, &selected) else {
+                    return;
+                };
                 let props = DispenserLikeProperties::from_state_id(state.id);
                 let ctx = DispenseContext {
                     world: args.world,
                     position: args.position,
                     facing: props.facing,
+                    selected_slot: Some(slot_index),
                 };
                 Self::dispense(&ctx, dispenser, &mut item);
-                dispenser.set_stack(slot_index, item);
+                let remaining = dispenser.restore_selected(slot_index, item);
+                if !remaining.is_empty() {
+                    let remaining = HopperBlockEntity::add_item(None, dispenser, remaining, None);
+                    if !remaining.is_empty() {
+                        args.world.drop_stack(args.position, remaining);
+                    }
+                }
             } else {
                 args.world
                     .sync_world_event(WorldEvent::SoundDispenserFail, *args.position, 0);
@@ -923,12 +934,16 @@ impl DispenserBlock {
     fn add_to_first_free_slot(
         dispenser: &DispenserBlockEntity,
         stack: ItemStack,
+        selected_slot: Option<usize>,
     ) -> Option<ItemStack> {
         let mut items = dispenser
             .items
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for slot in items.iter_mut() {
+        for (index, slot) in items.iter_mut().enumerate() {
+            if Some(index) == selected_slot {
+                continue;
+            }
             if slot.is_empty() {
                 *slot = stack;
                 dispenser.mark_dirty();
@@ -1487,7 +1502,9 @@ impl DispenserBlock {
         item.decrement(1);
         if item.is_empty() {
             *item = remainder;
-        } else if let Some(rest) = Self::add_to_first_free_slot(dispenser, remainder) {
+        } else if let Some(rest) =
+            Self::add_to_first_free_slot(dispenser, remainder, ctx.selected_slot)
+        {
             Self::eject_item(ctx, rest);
         }
     }
@@ -1579,6 +1596,7 @@ mod tests {
             world: &world,
             position: &position,
             facing: Facing::East,
+            selected_slot: None,
         };
         let mut shears = ItemStack::new(1, &Item::SHEARS);
         DispenserBlock::dispense_shears(&ctx, &mut shears);
@@ -1624,6 +1642,7 @@ mod tests {
             world,
             position: &pos,
             facing,
+            selected_slot: Some(0),
         };
         DispenserBlock::dispense(&ctx, &dispenser, &mut dispensed);
         dispenser.set_stack(0, dispensed);
