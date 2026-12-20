@@ -1,18 +1,15 @@
 <div align="center">
 
-# Pumpkin
+# Vantage
 
-[![CI](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml/badge.svg)](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml)
-[![Matrix](https://img.shields.io/matrix/pumpkin:pumpkinmc.org?server_fqdn=matrix.pumpkinmc.org&fetchMode=summary&label=Matrix&logo=matrix&logoColor=ffffff&color=0DBD8B)](https://matrix.to/#/#pumpkin:pumpkinmc.org)
-[![Discord](https://img.shields.io/discord/1268592337445978193.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/wT8XjrjKkf)
-[![License: GPL](https://img.shields.io/badge/License-GPLv3-yellow.svg)](https://opensource.org/licenses/gpl-3-0)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-yellow.svg)](LICENSE)
 
-[Website](https://pumpkinmc.org/) • [Download](https://pumpkinmc.org/download/) • [Docs](https://docs.pumpkinmc.org/) • [Matrix](https://matrix.to/#/#pumpkin:pumpkinmc.org) • [Discord](https://discord.gg/wT8XjrjKkf)
+**A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) — a Minecraft server built entirely in Rust.**
 
 </div>
 
-[Pumpkin](https://pumpkinmc.org/) is a Minecraft server built entirely in Rust, offering a fast, efficient,
-and customizable experience. It prioritizes performance and player enjoyment while adhering to the core mechanics of the game.
+Vantage is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) focused on improving vanilla Java Edition parity, inventory integrity, and reliability while keeping Pumpkin's fast, multi-threaded Rust architecture.
+
 <div align="center">
 
 ![Pumpkin Chunk Loading](./assets/pumpkin-chunk-loading.webp)
@@ -20,110 +17,82 @@ and customizable experience. It prioritizes performance and player enjoyment whi
 </div>
 
 > [!IMPORTANT]
-> Pumpkin is currently under heavy development.
->
-> [See what needs to be done before the 1.0.0 Release](https://github.com/Pumpkin-MC/Pumpkin/issues/449)
+> Vantage is built on top of Pumpkin, which is currently under heavy development.
 
-## Quick Start
+## What Vantage Changes
 
-Install on Linux / macOS:
+Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage adds focused fixes and improvements across gameplay and inventory handling:
+
+- **Vanilla Gameplay Parity**
+  - Tick scheduling, freeze/sprint cancellation, tick limits, and stale fluid updates
+  - Raid and Bad Omen behavior
+  - Block interactions and redstone timing (cake, chests, farmland, hoppers, comparators, observers)
+  - Sleep threshold alignment with Java Edition
+  - April Fools chat changes disabled by default
+- **Inventory Integrity**
+  - Item preservation across clicks, crafting, cooking, and dispensing
+  - Dispenser callback protection
+  - Recipe placement and death retention fixes
+
+## Project Goals
+
+- **Vanilla Java Gameplay** — Match Minecraft Java Edition mechanics as closely as possible, with regression tests for behavior and timing.
+- **Efficiency** — Measure and improve CPU usage, memory consumption, tick latency, and world storage while preserving gameplay behavior.
+- **Java Plugin Compatibility** — Explore future support for Java plugins that declare `folia: true`. Compatibility also depends on the APIs and threading behavior each plugin uses.
+- **Built-in Anti-Cheat** — Plan to develop AltasAC as a bundled plugin based on Grim, with a focus on reducing ESP and wallhack effectiveness and limiting unnecessary exposure of other players' information. AI-assisted maintenance is planned.
+
+## Writing Credits
+
+README writing assisted by GPT-6.3 Astra and GPT-6 Luna.
+
+## Building from Source
+
+Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
 
 ```sh
-curl -sSfL https://pumpkinmc.org/install.sh | sh
+cargo build --release
 ```
 
-Or grab a prebuilt binary from the [Download page](https://pumpkinmc.org/download/) (also available on [GitHub Releases](https://github.com/Pumpkin-MC/Pumpkin/releases)). See the [Quick Start guide](https://docs.pumpkinmc.org/#quick-start) and [Documentation](https://docs.pumpkinmc.org/) for setup details.
+## Upstream Goals (from Pumpkin)
 
-Prebuilt Linux binaries require glibc. Alpine Linux uses musl, so the binaries do not run on a standard Alpine installation. On an Alpine host with Docker, use the [official Pumpkin container image](https://docs.pumpkinmc.org/#docker), which includes a glibc-based userspace.
-
-## Goals
-
-- **Performance**: Leveraging multi-threading for maximum speed and efficiency.
-- **Compatibility**: Supports the latest Java & Bedrock Minecraft server version while adhering to vanilla game mechanics.
+- **Performance**: Leveraging multi-threading (`tokio` + `rayon`) for speed and efficiency.
+- **Compatibility**: Supports the latest Java & Bedrock Minecraft server versions while adhering to vanilla game mechanics.
 - **Security**: Prioritizes security by preventing known security exploits.
 - **Flexibility**: Highly configurable, with the ability to disable unnecessary features.
-- **Extensibility**: Provides a foundation for plugin development.
+- **Extensibility**: Native and WebAssembly (WASI) plugin APIs.
 
 ## Features
 
 - [x] Configuration (toml)
-- [Tracking: Protocol](https://github.com/Pumpkin-MC/Pumpkin/issues/1401)
+- Protocol
   - [x] Server Status/Ping
   - [x] Encryption
   - [x] Packet Compression
   - [x] Java Edition
   - [x] Bedrock Edition (W.I.P)
-  - ...
-- [Tracking: World](https://github.com/Pumpkin-MC/Pumpkin/issues/1403)
-  - [x] Player Tab-list
-  - [x] Scoreboard
-  - [x] World Loading
-  - [x] World Time
-  - [x] World Borders
-  - [x] World Saving
-  - [x] Lighting
-  - [x] Entity Spawning
-  - [x] Bossbar
-  - [x] Chunk Loading (Vanilla, Linear, Pump)
-  - [Chunk Generation](https://github.com/Pumpkin-MC/Pumpkin/issues/36)
-  - [x] Chunk Saving (Vanilla, Linear, Pump)
-  - [Redstone](https://github.com/Pumpkin-MC/Pumpkin/issues/1402)
-  - [x] Liquid Physics
-  - ...
-- [Tracking: Player](https://github.com/Pumpkin-MC/Pumpkin/issues/1405)
-  - [x] Skins
-  - [x] Teleport
-  - [x] Movement
-  - [x] Animation
-  - [x] Inventory
-  - [Combat](https://github.com/Pumpkin-MC/Pumpkin/issues/1404)
-  - [x] Experience
-  - [x] Hunger
-  - [X] Off Hand
-  - [X] Advancements (W.I.P)
-  - [x] Eating
-  - ...
+- World
+  - [x] Player Tab-list, Scoreboard, Bossbar
+  - [x] World Loading / Saving / Time / Borders
+  - [x] Lighting & Entity Spawning
+  - [x] Chunk Loading & Saving (Vanilla, Linear, Pump)
+  - [x] Redstone & Liquid Physics
+- Player
+  - [x] Skins, Teleport, Movement, Animation
+  - [x] Inventory, Combat, Experience, Hunger, Off Hand, Eating
+  - [x] Advancements (W.I.P)
 - Entities
-  - [x] Non-Living (Minecart, Eggs...) (W.I.P)
-  - [x] Entity Effects
-  - [x] Players
-  - [x] Mobs (W.I.P)
-  - [x] Animals (W.I.P)
-  - [Entity AI](https://github.com/Pumpkin-MC/Pumpkin/issues/1406)
-  - [x] Boss (W.I.P)
-  - [x] Villagers (W.I.P)
-  - [X] Entity Saving
+  - [x] Players & Entity Effects & Entity Saving
+  - [x] Non-Living, Mobs, Animals, Boss, Villagers (W.I.P)
 - Server
-  - [Plugins](https://github.com/Pumpkin-MC/Pumpkin/issues/1407)
-  - [x] Query
-  - [x] [Minecraft Server Management Protocol (MSMP)](https://minecraft.wiki/w/Minecraft_Server_Management_Protocol)
-  - [x] Inventories
-  - [x] Particles
-  - [x] Chat
-  - [Commands](https://github.com/Pumpkin-MC/Pumpkin/issues/15)
-  - [x] Permissions
-  - [x] Translations
+  - [x] Plugins (WASM / Native)
+  - [x] Query & Minecraft Server Management Protocol (MSMP)
+  - [x] Inventories, Particles, Chat, Commands, Permissions, Translations
 - Proxy
-  - [x] [BungeeCord](https://github.com/SpigotMC/BungeeCord)
-  - [x] [BungeeGuard](https://github.com/lucko/BungeeGuard)
-  - [x] [Velocity](https://github.com/PaperMC/Velocity)
-
-<!-- Check out our [Github Project](https://github.com/orgs/Pumpkin-MC/projects/3) to see current progress. -->
-
-## Contributions
-
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md)
-
-## Communication
-
-Consider joining [our Matrix space](https://matrix.to/#/#pumpkin:pumpkinmc.org) (or alternatively [our Discord server](https://discord.gg/wT8XjrjKkf), which is bridged with Matrix) to stay up-to-date on events, updates, and connect with other members.
-
-## Funding
-
-If you want to fund me and help the project, check out the [Donation Page](https://pumpkinmc.org/donate/).
+  - [x] BungeeCord, BungeeGuard, Velocity
 
 ## License & Attribution
 
-* **Pumpkin Server**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
-* **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE) for maximum flexibility when writing plugins.
+* **Vantage & Pumpkin Server**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
+* **Upstream Project**: Based on [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) by Pumpkin-MC and contributors.
+* **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE).
 * **Third-Party Assets & Data**: Bedrock mappings, protocol conversion data, and Minecraft assets are subject to their respective licenses and attribution terms. See [assets/NOTICE.md](assets/NOTICE.md) for full details.
