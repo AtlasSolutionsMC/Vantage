@@ -121,14 +121,15 @@ impl MemorySlot {
         self.ttl = NEVER_EXPIRE;
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         if self.has_value() && self.can_expire() {
             if self.ttl <= 0 {
                 self.clear();
-            } else {
-                self.ttl -= 1;
+                return true;
             }
+            self.ttl -= 1;
         }
+        false
     }
 }
 
@@ -288,10 +289,21 @@ impl MemoryStore {
         self.get(key) == Some(value)
     }
 
-    pub fn tick(&mut self) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.tick();
+    /// Returns whether the attack target expired during this tick.
+    pub fn tick(&mut self) -> bool {
+        let mut target_expired = false;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(slot) = slot
+                && slot.tick()
+                && index == types::ATTACK_TARGET.id().index()
+            {
+                target_expired = true;
+            }
         }
+        if target_expired {
+            self.attack_target_revision = self.attack_target_revision.wrapping_add(1);
+        }
+        target_expired
     }
 
     #[must_use]

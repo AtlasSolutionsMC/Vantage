@@ -334,6 +334,52 @@ mod tests {
             .collect()
     }
 
+    struct ScanProbe(Arc<std::sync::Mutex<Vec<i64>>>);
+
+    impl Sensor for ScanProbe {
+        fn requires(&self) -> &'static [MemoryModuleId] {
+            &[]
+        }
+
+        fn do_tick(&mut self, tick: &mut BrainTick<'_>) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(tick.time);
+        }
+    }
+
+    #[tokio::test]
+    async fn sensor_delay_and_scan_period_are_measured_in_brain_ticks() -> TestResult {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let body = cow(&world, 0.0);
+        let scans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sensor = SensorEntry::new(SensorType::Dummy, &mut StdRng::seed_from_u64(1));
+        sensor.sensor = Box::new(ScanProbe(scans.clone()));
+        sensor.scan_rate = 5;
+        sensor.time_to_tick = 3;
+        let mut state = BrainState::default();
+        for time in 1..=13 {
+            sensor.tick(&mut BrainTick {
+                state: &mut state,
+                world: &world,
+                mob: body.as_ref(),
+                time,
+            });
+        }
+        world.level.shutdown().await;
+        assert_eq!(
+            *scans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [3, 8, 13]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn nearest_living_entities_are_alive_in_range_and_nearest_first() -> TestResult {
         let folder = tempfile::tempdir()?;

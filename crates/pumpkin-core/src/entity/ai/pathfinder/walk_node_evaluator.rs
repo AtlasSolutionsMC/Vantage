@@ -1,4 +1,5 @@
 use pumpkin_data::BlockDirection;
+use pumpkin_data::tag::{self, Taggable};
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 use rustc_hash::FxHashMap;
 
@@ -13,6 +14,8 @@ pub struct WalkNodeEvaluator {
     path_types_cache: FxHashMap<Vector3<i32>, PathType>,
     reusable_neighbors: [Option<Node>; 4],
     pub is_amphibious: bool,
+    pub(super) is_flying: bool,
+    pub(super) is_frog: bool,
     pub(super) home_distance_limit: Option<(BlockPos, f64)>,
 }
 
@@ -24,6 +27,8 @@ impl WalkNodeEvaluator {
             path_types_cache: FxHashMap::default(),
             reusable_neighbors: [None, None, None, None],
             is_amphibious: false,
+            is_flying: false,
+            is_frog: false,
             home_distance_limit: None,
         }
     }
@@ -650,6 +655,31 @@ impl NodeEvaluator for WalkNodeEvaluator {
                 home.squared_distance_to_vec(&BlockPos(context.mob_position()).to_f64());
             if distance > max_distance_squared && distance >= current_distance {
                 return PathType::Blocked;
+            }
+        }
+        // The inherited walk neighbor and bounding-box checks must dispatch to the
+        // specialized evaluator's classification as well.
+        if self.is_flying {
+            return super::fly_node_evaluator::FlyNodeEvaluator::path_type_at(context, pos);
+        }
+        if self.is_amphibious {
+            if self.is_frog
+                && context
+                    .world()
+                    .get_block(&BlockPos(pos.add_raw(0, -1, 0)))
+                    .has_tag(&tag::Block::MINECRAFT_FROG_PREFER_JUMP_TO)
+            {
+                return PathType::Open;
+            }
+            if context.get_path_type_from_state(pos) == PathType::Water {
+                for direction in BlockDirection::all() {
+                    if context.get_path_type_from_state(pos + direction.to_offset())
+                        == PathType::Blocked
+                    {
+                        return PathType::WaterBorder;
+                    }
+                }
+                return PathType::Water;
             }
         }
         context.get_land_node_type(pos)

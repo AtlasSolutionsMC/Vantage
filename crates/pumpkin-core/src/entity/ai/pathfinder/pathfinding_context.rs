@@ -1,5 +1,5 @@
 use pumpkin_data::{
-    Block, BlockState,
+    Block, BlockState, Property, PropertyKey,
     fluid::Fluid,
     tag::{self, Taggable},
 };
@@ -134,7 +134,8 @@ impl PathfindingContext {
         }
 
         if block.has_tag(&tag::Block::MINECRAFT_DOORS) {
-            if state.collision_shapes.is_empty() {
+            // Open doors retain a thin collision shape along one edge.
+            if block.get_property(state_id, PropertyKey::Open) == Some(Property::Open(true)) {
                 return PathType::DoorOpen;
             }
 

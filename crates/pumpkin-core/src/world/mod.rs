@@ -29,6 +29,8 @@ mod active_chunks;
 pub mod brightness;
 pub mod chunker;
 mod entity_index;
+#[cfg(test)]
+mod entity_lifecycle_tests;
 pub(crate) use entity_index::EntityIndex;
 pub mod cat_spawner;
 pub mod entity_islands;
@@ -1003,12 +1005,6 @@ impl World {
         }
         drop(active_chunks);
         drop(tracker);
-        let spawnable_chunks = self.count_natural_spawn_chunks(
-            players
-                .iter()
-                .filter(|player| spectators_generate_chunks || !player.is_spectator())
-                .map(|player| player.get_entity().chunk_pos.load()),
-        );
         for &pos in &loaded_for_poi {
             self.index_test_instance_pois(pos);
         }
@@ -1090,12 +1086,6 @@ impl World {
                     .remove(&pos);
             }
         }
-
-        self.spawn_state.store(Arc::new(SpawnState::new(
-            spawnable_chunks,
-            &self.entities,
-            self,
-        )));
     }
 
     fn process_poi_chunks(&self) {
@@ -1188,7 +1178,35 @@ impl World {
     pub async fn shutdown(&self) -> Result<(), String> {
         let result = self.save_for_shutdown().await;
         self.close_storage().await;
+        self.release_entity_registries();
         result
+    }
+
+    /// Releases the ownership cycles between a closed world and its entities.
+    /// Call only after the final save and unload callbacks have completed.
+    pub(crate) fn release_entity_registries(&self) {
+        let entities = self.entities.swap(Arc::new(Vec::new()));
+        for entity in entities.iter() {
+            let base = entity.get_entity();
+            if base
+                .removal_reason
+                .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
+                .is_ok()
+            {
+                base.removed.store(true, Ordering::Release);
+            }
+            if let Some(mob) = entity.get_mob() {
+                mob.get_mob_entity().finish_removal(mob);
+            }
+        }
+        self.entity_tracker.entity_map.clear();
+        // Block listeners can retain a vibration's source entity, which in turn owns the world.
+        self.block_entities.clear();
+        self.players.store(Arc::new(Vec::new()));
+        self.players_in_credits.store(Arc::new(Vec::new()));
+        while self.pending_portal_teleports.pop().is_some() {}
+        while self.pending_mounts.pop().is_some() {}
+        self.level.world_portal.store(Arc::new(None));
     }
 
     pub(crate) async fn save_for_shutdown(&self) -> Result<(), String> {
@@ -3368,7 +3386,19 @@ impl World {
             });
 
         // 4. Calculate Spawn List (Sequential setup)
-        let spawn_state = self.spawn_state.load();
+        // Snapshot the current entities after scheduled ticks, immediately before natural
+        // spawning. Only successful natural spawns update this tick's budget afterward.
+        let spectators_generate_chunks =
+            self.level_info.load().game_rules.spectators_generate_chunks;
+        let spawnable_chunks = self.count_natural_spawn_chunks(
+            self.players
+                .load()
+                .iter()
+                .filter(|player| spectators_generate_chunks || !player.is_spectator())
+                .map(|player| player.get_entity().chunk_pos.load()),
+        );
+        let spawn_state = Arc::new(SpawnState::new(spawnable_chunks, &self.entities, self));
+        self.spawn_state.store(spawn_state.clone());
         let (spawn_mobs, spawn_monsters, peaceful) = {
             let lock = self.level_info.load();
             (
@@ -6839,7 +6869,6 @@ impl World {
     pub fn spawn_entity_non_save(&self, entity: Arc<dyn EntityBase>) {
         let _base_entity = entity.get_entity();
         self.entity_tracker.add_entity(&entity, self);
-        self.spawn_state.load().add_entity(self, entity.as_ref());
 
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -6998,7 +7027,7 @@ impl World {
         }
 
         // Atomically reserve the UUID against concurrent spawns, existing entities, and online
-        // players before touching `spawn_state` or `entity_tracker`. Keeping insertion into
+        // players before touching `entity_tracker`. Keeping insertion into
         // `self.entities` last guarantees `remove_entity` cannot outrun tracker registration.
         let Some(pending_guard) =
             self.entity_index
@@ -7024,7 +7053,6 @@ impl World {
         // The entity stays live-only: it is written to its chunk's saved data on
         // unload (see `save_entities_by_chunk`), never at spawn, so it can't be both live and
         // serialized at once (which would double it on the next reload).
-        self.spawn_state.load().add_entity(self, entity.as_ref());
         self.entity_tracker.add_entity(&entity, self);
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -7079,7 +7107,6 @@ impl World {
             base_entity.remove_passenger(passenger.get_entity().entity_id);
         }
 
-        self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -7166,7 +7193,6 @@ impl World {
                 base.removed.store(true, Ordering::Release);
             }
             self.entity_tracker.remove_entity(entity.as_ref(), self);
-            self.spawn_state.load().remove_entity(self, entity.as_ref());
             if let Some(mob) = entity.get_mob() {
                 mob.get_mob_entity().finish_removal(mob);
             }

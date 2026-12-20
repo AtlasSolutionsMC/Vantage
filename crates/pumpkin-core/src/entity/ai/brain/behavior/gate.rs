@@ -17,6 +17,20 @@ pub enum RunningPolicy {
     TryAll,
 }
 
+#[derive(Clone, Copy)]
+enum GateStep {
+    Start,
+    Tick,
+    Stop,
+}
+
+#[derive(Clone, Copy)]
+struct GateCursor {
+    step: GateStep,
+    child: usize,
+    finish: bool,
+}
+
 pub struct GateBehavior {
     name: &'static str,
     entry_condition: Box<[(MemoryModuleId, MemoryStatus)]>,
@@ -26,6 +40,7 @@ pub struct GateBehavior {
     behaviors: ShufflingList<Box<dyn BehaviorControl>>,
     required: Box<[MemoryModuleId]>,
     status: Status,
+    suspended: Option<GateCursor>,
 }
 
 impl GateBehavior {
@@ -57,12 +72,60 @@ impl GateBehavior {
             behaviors,
             required: required.into_boxed_slice(),
             status: Status::Stopped,
+            suspended: None,
         }
     }
 
     pub fn pick_order<R: Rng>(&mut self, rng: &mut R) {
         if self.order_policy == OrderPolicy::Shuffled {
             self.behaviors.shuffle(rng);
+        }
+    }
+
+    fn advance(&mut self, step: GateStep, first: usize, tick: &mut BrainTick<'_>) {
+        for (index, behavior) in self.behaviors.iter_mut().enumerate().skip(first) {
+            let finish = match step {
+                GateStep::Start if behavior.status() == Status::Stopped => {
+                    behavior.try_start(tick) && self.running_policy == RunningPolicy::RunOne
+                }
+                GateStep::Tick if behavior.status() == Status::Running => {
+                    behavior.tick_or_stop(tick);
+                    false
+                }
+                GateStep::Stop if behavior.status() == Status::Running => {
+                    behavior.do_stop(tick);
+                    false
+                }
+                _ => continue,
+            };
+            if behavior.is_suspended() || !tick.state.effects.is_empty() {
+                self.suspended = Some(GateCursor {
+                    step,
+                    child: index,
+                    finish,
+                });
+                return;
+            }
+            if finish {
+                return;
+            }
+        }
+        match step {
+            GateStep::Start => {}
+            GateStep::Tick => {
+                if !self
+                    .behaviors
+                    .iter()
+                    .any(|behavior| behavior.status() == Status::Running)
+                {
+                    self.do_stop(tick);
+                }
+            }
+            GateStep::Stop => {
+                for id in &self.exit_erased_memories {
+                    tick.state.erase(*id);
+                }
+            }
         }
     }
 }
@@ -83,42 +146,40 @@ impl BehaviorControl for GateBehavior {
         self.status = Status::Running;
         let mut rng = tick.mob.get_random();
         self.pick_order(&mut rng);
-        for behavior in self.behaviors.iter_mut() {
-            if behavior.status() == Status::Stopped
-                && behavior.try_start(tick)
-                && self.running_policy == RunningPolicy::RunOne
-            {
-                break;
-            }
-        }
+        self.advance(GateStep::Start, 0, tick);
         true
     }
 
     fn tick_or_stop(&mut self, tick: &mut BrainTick<'_>) {
-        for behavior in self.behaviors.iter_mut() {
-            if behavior.status() == Status::Running {
-                behavior.tick_or_stop(tick);
-            }
-        }
-        if !self
-            .behaviors
-            .iter()
-            .any(|behavior| behavior.status() == Status::Running)
-        {
-            self.do_stop(tick);
-        }
+        self.advance(GateStep::Tick, 0, tick);
     }
 
     fn do_stop(&mut self, tick: &mut BrainTick<'_>) {
         self.status = Status::Stopped;
-        for behavior in self.behaviors.iter_mut() {
-            if behavior.status() == Status::Running {
-                behavior.do_stop(tick);
+        self.suspended = None;
+        self.advance(GateStep::Stop, 0, tick);
+    }
+
+    fn resume(&mut self, tick: &mut BrainTick<'_>) {
+        let Some(cursor) = self.suspended.take() else {
+            return;
+        };
+        if let Some(child) = self.behaviors.iter_mut().nth(cursor.child)
+            && child.is_suspended()
+        {
+            child.resume(tick);
+            if child.is_suspended() || !tick.state.effects.is_empty() {
+                self.suspended = Some(cursor);
+                return;
             }
         }
-        for id in &self.exit_erased_memories {
-            tick.state.erase(*id);
+        if !cursor.finish {
+            self.advance(cursor.step, cursor.child + 1, tick);
         }
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.suspended.is_some()
     }
 
     fn debug_string(&self) -> String {

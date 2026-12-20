@@ -1,3 +1,4 @@
+use pumpkin_data::Block;
 use pumpkin_data::block_properties::WhiteBedLikeProperties as BedProperties;
 use pumpkin_data::environment_attribute::Activity;
 use pumpkin_data::tag::{Block as BlockTag, Taggable};
@@ -66,7 +67,10 @@ impl Behavior for SleepInBed {
         {
             return false;
         }
-        let (block, state) = tick.world.get_block_and_state(&target.pos);
+        let Some(state) = tick.world.get_block_state_if_loaded(&target.pos) else {
+            return false;
+        };
+        let block = Block::from_state_id(state.id);
         let body_pos = tick.mob.get_entity().pos.load();
         target
             .pos
@@ -153,7 +157,15 @@ fn recently_woken(time_since_last_woken: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
     use super::*;
+    use crate::entity::Entity;
+    use crate::entity::ai::brain::{Brain, memory::GlobalPos};
+    use crate::entity::ai::test_support::world;
 
     #[test]
     fn recently_woken_is_strictly_inside_the_cooldown_window() {
@@ -163,5 +175,48 @@ mod tests {
         assert!(recently_woken(99));
         assert!(!recently_woken(100));
         assert!(!recently_woken(101));
+    }
+
+    #[tokio::test]
+    async fn sleep_checks_only_loaded_beds_and_respects_occupancy_and_cooldown() {
+        let folder = tempfile::tempdir().unwrap();
+        let world = world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let bed = BlockPos::new(16, 64, 8);
+        let villager = VillagerEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(15.9, 64.5, 8.5),
+            &EntityType::VILLAGER,
+        ));
+        let mut brain = Brain::default();
+        brain.register_memory(types::HOME.id());
+        brain.register_memory(types::LAST_WOKEN.id());
+        brain.set(types::HOME, GlobalPos::new(&Dimension::OVERWORLD, bed));
+        let mut sleep = SleepInBed::new();
+        let mut tick = BrainTick {
+            state: &mut brain,
+            world: &world,
+            mob: villager.as_ref(),
+            time: 200,
+        };
+        assert!(!sleep.check_extra_start_conditions(&mut tick));
+        assert!(!world.level.is_chunk_loaded(&Vector2::new(1, 0)));
+
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+        world.set_block_state(&bed, Block::WHITE_BED.default_state.id, BlockFlags::empty());
+        assert!(sleep.check_extra_start_conditions(&mut tick));
+        tick.state.set(types::LAST_WOKEN, 150);
+        assert!(!sleep.check_extra_start_conditions(&mut tick));
+        tick.state.erase(types::LAST_WOKEN.id());
+        let (block, state) = world.get_block_and_state(&bed);
+        crate::block::blocks::bed::BedBlock::set_occupied(true, &world, block, &bed, state.id);
+        assert!(!sleep.check_extra_start_conditions(&mut tick));
+        world.level.shutdown().await;
     }
 }

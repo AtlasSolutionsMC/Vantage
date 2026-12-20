@@ -30,6 +30,8 @@ pub struct CreatureSpawnEvent {
 /// Why a creature spawned, sent to plugins as [`CreatureSpawnReason::as_str`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreatureSpawnReason {
+    /// A creature spawned by the natural spawning cycle.
+    Natural,
     /// A player used a spawn egg, including making a baby from a mob.
     SpawnerEgg,
     /// A dispenser dispensed a spawn egg.
@@ -41,6 +43,7 @@ impl CreatureSpawnReason {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Natural => "natural",
             Self::SpawnerEgg => "spawner_egg",
             Self::DispenseEgg => "dispense_egg",
             Self::Bucket => "bucket",

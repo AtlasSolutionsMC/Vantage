@@ -2,7 +2,6 @@ use rustc_hash::FxHashSet;
 use std::sync::{Arc, Mutex};
 
 use pumpkin_data::block_properties::{TrialSpawnerLikeProperties, TrialSpawnerState};
-use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::game_event::GameEvent;
@@ -1104,7 +1103,7 @@ impl TrialSpawner {
         world: &Arc<World>,
         spawner_pos: BlockPos,
     ) -> Option<TrialSpawnerSpawn> {
-        let (entity_type, spawn_range, equipment_loot_table, entity_nbt) = {
+        let (entity_type, spawn_range, equipment, entity_nbt, custom_rules) = {
             let active_cfg = if self.is_ominous {
                 &self.config.ominous
             } else {
@@ -1112,17 +1111,18 @@ impl TrialSpawner {
             };
             let spawn_data = self.data.get_or_create_next_spawn_data(active_cfg);
             let ent_type = spawn_data.and_then(|sd| sd.entity_type)?;
-            let equip = spawn_data
-                .and_then(|sd| {
-                    sd.equipment
-                        .as_ref()
-                        .and_then(|eq| eq.get_string("loot_table"))
-                })
-                .map(ToString::to_string);
+            let equip = spawn_data.and_then(|sd| sd.equipment.clone());
             let entity_nbt = spawn_data
                 .and_then(|sd| sd.raw_entity_nbt.clone())
                 .unwrap_or_default();
-            (ent_type, active_cfg.spawn_range, equip, entity_nbt)
+            let custom_rules = spawn_data.and_then(|sd| sd.custom_spawn_rules.clone());
+            (
+                ent_type,
+                active_cfg.spawn_range,
+                equip,
+                entity_nbt,
+                custom_rules,
+            )
         };
 
         let mut rng = rand::rng();
@@ -1143,6 +1143,9 @@ impl TrialSpawner {
                 world.is_thundering(),
                 crate::entity::mob::spawn::EntitySpawnReason::TrialSpawner,
             )
+            || custom_rules.as_ref().is_some_and(|rules| {
+                !super::mob_spawner::custom_spawn_rules_allow(rules, world, &spawn_block_pos)
+            })
         {
             return None;
         }
@@ -1162,15 +1165,6 @@ impl TrialSpawner {
             return None;
         }
 
-        if world.cancelled_by_plugin(|| {
-            crate::plugin::api::events::entity::trial_spawner_spawn::TrialSpawnerSpawnEvent::new(
-                entity.get_entity().entity_id,
-                spawner_pos,
-            )
-        }) {
-            return None;
-        }
-
         // finalizes only when the entity compound is just the id.
         if entity_nbt.child_tags.len() <= 1 {
             crate::entity::mob::spawn::finalize_spawn(
@@ -1184,32 +1178,14 @@ impl TrialSpawner {
             mob.get_mob_entity().set_persistence_required();
         }
 
-        if let Some(equip) = equipment_loot_table
-            && let Some(loot_table) = world.get_loot_table(&equip)
-            && let Some(living) = entity.get_living_entity()
-        {
-            let seed = rand::random::<i64>();
-            let items = loot_table.generate_loot_with_context(
-                seed,
-                &crate::world::loot::LootContextParameters {
-                    world: Some(world),
-                    ..Default::default()
-                },
-            );
-            let mut equipment = living
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut equipment_changes = Vec::new();
-            for item in items {
-                let slot = item
-                    .get_data_component::<pumpkin_data::data_component_impl::EquippableImpl>()
-                    .map_or(EquipmentSlot::MAIN_HAND, |eq| eq.slot.clone());
-                equipment.put(&slot, item.clone());
-                equipment_changes.push((slot, item));
-            }
-            drop(equipment);
-            living.send_equipment_changes(&equipment_changes);
+        super::mob_spawner::equip_spawned_mob(&entity, world, equipment.as_ref());
+        if world.cancelled_by_plugin(|| {
+            crate::plugin::api::events::entity::trial_spawner_spawn::TrialSpawnerSpawnEvent::new(
+                entity.get_entity().entity_id,
+                spawner_pos,
+            )
+        }) {
+            return None;
         }
 
         if !super::mob_spawner::spawn_with_passengers(world, &entities) {
@@ -1794,6 +1770,58 @@ mod tests {
                 .push((position, source));
             true
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trial_spawner_checks_placement_and_custom_light_together()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let pos = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
+        world.set_block_state(
+            &pos,
+            Block::TRIAL_SPAWNER.default_state.id,
+            BlockFlags::empty(),
+        );
+        let mut trial = TrialSpawner::default();
+        let spawn_data = |entity_type: &'static EntityType, light: i32| {
+            let mut entity = NbtCompound::new();
+            entity.put_string("id", format!("minecraft:{}", entity_type.resource_name));
+            entity.put_list("Pos", vec![8.5.into(), 65.0.into(), 8.5.into()]);
+            let mut rules = NbtCompound::new();
+            rules.put_int("block_light_limit", light);
+            SpawnData {
+                entity_type: Some(entity_type),
+                raw_entity_nbt: Some(entity),
+                custom_spawn_rules: Some(rules),
+                equipment: None,
+            }
+        };
+        trial.data.next_spawn_data = Some(spawn_data(&EntityType::BREEZE, 15));
+        assert!(trial.spawn_mob(&world, pos).is_none());
+        trial.data.next_spawn_data = Some(spawn_data(&EntityType::FROG, 0));
+        assert!(trial.spawn_mob(&world, pos).is_none());
+        trial.data.next_spawn_data = Some(spawn_data(&EntityType::BREEZE, 0));
+        let spawned = trial
+            .spawn_mob(&world, pos)
+            .ok_or("Expected a valid Breeze spawn")?;
+        assert_eq!(spawned.entity.get_entity().entity_type, &EntityType::BREEZE);
+        assert!(
+            spawned
+                .entity
+                .get_mob()
+                .unwrap()
+                .get_mob_entity()
+                .persistence_required
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        server.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

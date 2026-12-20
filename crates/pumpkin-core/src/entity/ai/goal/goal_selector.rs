@@ -169,6 +169,12 @@ impl GoalSelector {
         }
     }
 
+    /// Drops registrations for a removed mob without stopping goals that never ran.
+    /// A goal borrowed by a callback retires when that callback returns.
+    pub(crate) fn discard(&self) {
+        drop(self.retire_matching(|_| true));
+    }
+
     fn retire_matching(
         &self,
         mut matches: impl FnMut(&RegisteredGoal) -> bool,
@@ -486,6 +492,55 @@ mod tests {
             controls: Controls::empty(),
             clear_on_stop: false,
         }
+    }
+
+    #[tokio::test]
+    async fn priority_preempts_only_lower_priority_and_preserves_independent_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let low = Arc::new(Counts::default());
+        let high = Arc::new(Counts::default());
+        let equal = Arc::new(Counts::default());
+        let look = Arc::new(Counts::default());
+        let low_enabled = Arc::new(AtomicBool::new(true));
+        let high_enabled = Arc::new(AtomicBool::new(false));
+        let equal_enabled = Arc::new(AtomicBool::new(false));
+        for (priority, counts, enabled, controls) in [
+            (5, &low, Some(&low_enabled), Controls::MOVE),
+            (1, &high, Some(&high_enabled), Controls::MOVE),
+            (1, &equal, Some(&equal_enabled), Controls::MOVE),
+            (4, &look, None, Controls::LOOK),
+        ] {
+            mob.0.add_goal(
+                priority,
+                CountGoal {
+                    counts: counts.clone(),
+                    enabled: enabled.cloned(),
+                    controls,
+                    clear_on_stop: false,
+                },
+            );
+        }
+        let selector = &mob.0.goals_selector;
+        GoalSelector::tick(selector, &mob);
+        assert_eq!(low.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(look.starts.load(Ordering::Relaxed), 1);
+        high_enabled.store(true, Ordering::Relaxed);
+        equal_enabled.store(true, Ordering::Relaxed);
+        GoalSelector::tick(selector, &mob);
+        assert_eq!(low.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(high.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(equal.starts.load(Ordering::Relaxed), 0);
+        low_enabled.store(false, Ordering::Relaxed);
+        high_enabled.store(false, Ordering::Relaxed);
+        GoalSelector::tick(selector, &mob);
+        assert_eq!(high.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(equal.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(look.starts.load(Ordering::Relaxed), 1);
+        assert_eq!(look.ticks.load(Ordering::Relaxed), 3);
+        world.level.shutdown().await;
+        Ok(())
     }
 
     impl Goal for CountGoal {

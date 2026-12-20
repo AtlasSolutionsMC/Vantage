@@ -178,6 +178,9 @@ enum BrainCursor {
     Start(usize),
     Tick(usize),
     Stop(usize),
+    ResumeStart(usize),
+    ResumeTick(usize),
+    ResumeStop(usize),
 }
 
 pub(crate) fn run_brain_effects(
@@ -314,7 +317,10 @@ impl BrainState {
     }
 
     pub fn set_optional<T: MemoryValue>(&mut self, key: MemoryModuleType<T>, value: Option<T>) {
-        self.memories.set_optional(key, value);
+        match value {
+            Some(value) => self.set(key, value),
+            None => self.erase(key.id()),
+        }
     }
 
     pub fn set_with_expiry<T: MemoryValue>(
@@ -460,8 +466,9 @@ impl BrainState {
                 continue;
             }
             if let Some(Some(memories)) = self.activity_memories_to_erase.get(old as usize) {
-                for id in memories {
-                    self.memories.erase(*id);
+                let memories = memories.clone();
+                for id in &memories {
+                    self.erase(*id);
                 }
             }
         }
@@ -576,7 +583,9 @@ impl Brain {
     ) -> Vec<BrainEffect> {
         self.next_callback = None;
         Self::apply_pending_memory_clear(&mut self.state, mob);
-        self.state.memories.tick();
+        if self.state.memories.tick() {
+            self.state.attack_target_is_plugin_override = false;
+        }
         self.tick_sensors(world, mob, time, 0)
     }
 
@@ -621,8 +630,55 @@ impl Brain {
             BrainCursor::Stop(first) => {
                 self.advance_running_behaviors(world, mob, time, first, true)
             }
+            BrainCursor::ResumeStart(index)
+            | BrainCursor::ResumeTick(index)
+            | BrainCursor::ResumeStop(index) => {
+                if let Some(effects) = self.resume_behavior(world, mob, time, index, cursor) {
+                    return Some(effects);
+                }
+                match cursor {
+                    BrainCursor::ResumeStart(_) => {
+                        self.start_behaviors(world, mob, time, index + 1)
+                    }
+                    BrainCursor::ResumeTick(_) => {
+                        self.advance_running_behaviors(world, mob, time, index + 1, false)
+                    }
+                    BrainCursor::ResumeStop(_) => {
+                        self.advance_running_behaviors(world, mob, time, index + 1, true)
+                    }
+                    _ => return None,
+                }
+            }
         };
         Some(effects)
+    }
+
+    fn resume_behavior(
+        &mut self,
+        world: &Arc<World>,
+        mob: &dyn Mob,
+        time: i64,
+        index: usize,
+        cursor: BrainCursor,
+    ) -> Option<Vec<BrainEffect>> {
+        let behavior = self
+            .behaviors
+            .values_mut()
+            .flatten()
+            .flat_map(|group| &mut group.behaviors)
+            .nth(index)?;
+        behavior.resume(&mut BrainTick {
+            state: &mut self.state,
+            world,
+            mob,
+            time,
+        });
+        debug_assert!(!behavior.is_suspended() || !self.state.effects.is_empty());
+        if !self.state.effects.is_empty() {
+            return Some(self.take_effects_at(cursor));
+        }
+        Self::apply_pending_memory_clear(&mut self.state, mob);
+        None
     }
 
     fn take_effects_at(&mut self, cursor: BrainCursor) -> Vec<BrainEffect> {
@@ -678,7 +734,12 @@ impl Brain {
                     time,
                 });
                 if !self.state.effects.is_empty() {
-                    return self.take_effects_at(BrainCursor::Start(start + index + 1));
+                    let cursor = if behavior.is_suspended() {
+                        BrainCursor::ResumeStart(start + index)
+                    } else {
+                        BrainCursor::Start(start + index + 1)
+                    };
+                    return self.take_effects_at(cursor);
                 }
                 Self::apply_pending_memory_clear(&mut self.state, mob);
             }
@@ -716,11 +777,16 @@ impl Brain {
             }
             if !self.state.effects.is_empty() {
                 let next = index + 1;
-                return self.take_effects_at(if stop {
+                let cursor = if behavior.is_suspended() && stop {
+                    BrainCursor::ResumeStop(index)
+                } else if behavior.is_suspended() {
+                    BrainCursor::ResumeTick(index)
+                } else if stop {
                     BrainCursor::Stop(next)
                 } else {
                     BrainCursor::Tick(next)
-                });
+                };
+                return self.take_effects_at(cursor);
             }
             Self::apply_pending_memory_clear(&mut self.state, mob);
         }
@@ -808,7 +874,17 @@ impl BrainProvider {
             for id in sensor.requires() {
                 brain.memories.register(*id);
             }
-            brain.sensors.push(sensor);
+            // Vanilla keeps sensors in a LinkedHashMap keyed by sensor type.
+            // Replacing a duplicate preserves its original position.
+            if let Some(existing) = brain
+                .sensors
+                .iter_mut()
+                .find(|entry| entry.sensor_type() == *ty)
+            {
+                *existing = sensor;
+            } else {
+                brain.sensors.push(sensor);
+            }
         }
         for data in (self.activities)(mob) {
             brain.add_activity(data);
@@ -868,6 +944,30 @@ mod tests {
     }
 
     struct StopProbe(Arc<AtomicUsize>);
+
+    struct TickProbe(bool);
+
+    impl Behavior for TickProbe {
+        fn entry_conditions(&self) -> &[(MemoryModuleId, MemoryStatus)] {
+            &[]
+        }
+
+        fn can_still_use(&mut self, _tick: &mut BrainTick<'_>) -> bool {
+            true
+        }
+
+        fn tick(&mut self, tick: &mut BrainTick<'_>) {
+            if self.0 {
+                tick.defer_with_update(|_| (), |tick, ()| tick.state.set(types::PACIFIED, true));
+            } else if tick.state.has_memory_value(types::PACIFIED.id()) {
+                tick.state.set(types::HUNTED_RECENTLY, true);
+            }
+        }
+
+        fn debug_name(&self) -> &'static str {
+            "TickProbe"
+        }
+    }
 
     impl Behavior for StopProbe {
         fn entry_conditions(&self) -> &[(MemoryModuleId, MemoryStatus)] {
@@ -1022,6 +1122,231 @@ mod tests {
     fn requirements_of_an_activity_that_was_never_added_are_never_met() {
         let brain = Brain::default();
         assert!(!brain.activity_requirements_are_met(Activity::Fight));
+    }
+
+    #[tokio::test]
+    async fn expiring_and_erasing_targets_clear_override_and_advance_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let target: Arc<dyn EntityBase> = crate::entity::passive::cow::CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.0, 64.0, 0.0),
+            &EntityType::COW,
+        ));
+        let mut brain = Brain::default();
+        brain.register_memory(types::ATTACK_TARGET.id());
+        brain.add_activity(ActivityData::with_gate_memory(
+            Activity::Fight,
+            0,
+            Vec::new(),
+            types::ATTACK_TARGET.id(),
+        ));
+        brain.add_activity(ActivityData::with_priority_start(
+            Activity::Idle,
+            0,
+            Vec::new(),
+        ));
+
+        brain.set_with_expiry(types::ATTACK_TARGET, target.clone(), 1);
+        brain.attack_target_is_plugin_override = true;
+        let revision = brain.attack_target_revision();
+        brain.tick(&world, &mob, 1);
+        assert_eq!(brain.time_until_expiry(types::ATTACK_TARGET.id()), Some(0));
+        assert_eq!(brain.attack_target_revision(), revision);
+        brain.tick(&world, &mob, 2);
+        assert!(brain.get(types::ATTACK_TARGET).is_none());
+        assert!(!brain.attack_target_is_plugin_override);
+        assert_eq!(brain.attack_target_revision(), revision.wrapping_add(1));
+
+        brain.set(types::ATTACK_TARGET, target.clone());
+        brain.attack_target_is_plugin_override = true;
+        let revision = brain.attack_target_revision();
+        brain.set_optional(types::ATTACK_TARGET, None);
+        assert!(!brain.attack_target_is_plugin_override);
+        assert_eq!(brain.attack_target_revision(), revision.wrapping_add(1));
+
+        brain.set(types::ATTACK_TARGET, target);
+        brain.attack_target_is_plugin_override = true;
+        brain.set_active_activity_if_possible(Activity::Fight);
+        let revision = brain.attack_target_revision();
+        brain.set_active_activity_if_possible(Activity::Idle);
+        assert!(brain.get(types::ATTACK_TARGET).is_none());
+        assert!(!brain.attack_target_is_plugin_override);
+        assert_eq!(brain.attack_target_revision(), revision.wrapping_add(1));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_sensor_types_keep_one_entry_in_original_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let provider = BrainProvider {
+            memory_types: &[],
+            sensor_types: &[
+                SensorType::NearestLivingEntities,
+                SensorType::HurtBy,
+                SensorType::NearestLivingEntities,
+            ],
+            activities: |_| Vec::new(),
+        };
+        let brain = provider.make_brain(&mob, &PackedMemories::empty());
+        let sensors: Vec<_> = brain.sensors.iter().map(SensorEntry::sensor_type).collect();
+        assert_eq!(
+            sensors,
+            [SensorType::NearestLivingEntities, SensorType::HurtBy]
+        );
+        assert!(!brain.has_memory_value(types::HURT_BY.id()));
+        assert!(brain.check(types::HURT_BY.id(), MemoryStatus::Registered));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_gates_resume_after_effects_before_starting_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use behavior::{GateBehavior, OrderPolicy, RunningPolicy};
+
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let inner = GateBehavior::new(
+            "Inner",
+            Vec::new(),
+            Vec::new(),
+            OrderPolicy::Ordered,
+            RunningPolicy::TryAll,
+            vec![
+                (
+                    Box::new(OneShot::new("Deferred", Vec::new(), |tick| {
+                        tick.defer_with_update(
+                            |_| (),
+                            |tick, ()| tick.state.set(types::PACIFIED, true),
+                        );
+                        true
+                    })),
+                    1,
+                ),
+                (
+                    Box::new(OneShot::new("Observe", Vec::new(), |tick| {
+                        if tick.state.has_memory_value(types::PACIFIED.id()) {
+                            tick.state.set(types::HUNTED_RECENTLY, true);
+                        }
+                        true
+                    })),
+                    1,
+                ),
+            ],
+        );
+        let outer = GateBehavior::new(
+            "Outer",
+            Vec::new(),
+            Vec::new(),
+            OrderPolicy::Ordered,
+            RunningPolicy::TryAll,
+            vec![
+                (Box::new(inner), 1),
+                (
+                    Box::new(OneShot::new("ObserveInner", Vec::new(), |tick| {
+                        if tick.state.has_memory_value(types::HUNTED_RECENTLY.id()) {
+                            tick.state.set(types::ADMIRING_ITEM, true);
+                        }
+                        true
+                    })),
+                    1,
+                ),
+            ],
+        );
+        let mut brain = Brain::default();
+        for id in [
+            types::PACIFIED.id(),
+            types::HUNTED_RECENTLY.id(),
+            types::ADMIRING_ITEM.id(),
+        ] {
+            brain.register_memory(id);
+        }
+        brain.add_activity(ActivityData::with_priority_start(
+            Activity::Idle,
+            0,
+            vec![Box::new(outer)],
+        ));
+        brain.tick(&world, &mob, 1);
+        assert_eq!(brain.get(types::PACIFIED), Some(&true));
+        assert_eq!(brain.get(types::HUNTED_RECENTLY), Some(&true));
+        assert_eq!(brain.get(types::ADMIRING_ITEM), Some(&true));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_gates_apply_tick_effects_before_ticking_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use behavior::{GateBehavior, OrderPolicy, RunningPolicy};
+
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let inner = GateBehavior::new(
+            "Inner",
+            Vec::new(),
+            Vec::new(),
+            OrderPolicy::Ordered,
+            RunningPolicy::TryAll,
+            vec![
+                (Box::new(Timed::new(TickProbe(true))), 1),
+                (Box::new(Timed::new(TickProbe(false))), 1),
+            ],
+        );
+        let outer = GateBehavior::new(
+            "Outer",
+            Vec::new(),
+            Vec::new(),
+            OrderPolicy::Ordered,
+            RunningPolicy::TryAll,
+            vec![(Box::new(inner), 1)],
+        );
+        let mut brain = Brain::default();
+        brain.register_memory(types::PACIFIED.id());
+        brain.register_memory(types::HUNTED_RECENTLY.id());
+        brain.add_activity(ActivityData::with_priority_start(
+            Activity::Idle,
+            0,
+            vec![Box::new(outer)],
+        ));
+        brain.tick(&world, &mob, 1);
+        assert_eq!(brain.get(types::PACIFIED), Some(&true));
+        assert_eq!(brain.get(types::HUNTED_RECENTLY), Some(&true));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_a_gate_applies_child_effects_before_erasing_exit_memories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use behavior::{GateBehavior, OrderPolicy, RunningPolicy};
+
+        let folder = tempfile::tempdir()?;
+        let (world, mob) = probe(&folder);
+        let gate = GateBehavior::new(
+            "Gate",
+            Vec::new(),
+            vec![types::PACIFIED.id()],
+            OrderPolicy::Ordered,
+            RunningPolicy::TryAll,
+            vec![(Box::new(Timed::new(StopProbe(Arc::default()))), 1)],
+        );
+        let mut brain = Brain::default();
+        brain.register_memory(types::PACIFIED.id());
+        brain.add_activity(ActivityData::with_priority_start(
+            Activity::Idle,
+            0,
+            vec![Box::new(gate)],
+        ));
+        brain.tick(&world, &mob, 1);
+        brain.stop_all(&world, &mob, 2);
+        assert!(!brain.has_memory_value(types::PACIFIED.id()));
+        world.level.shutdown().await;
+        Ok(())
     }
 
     #[test]

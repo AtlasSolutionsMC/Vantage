@@ -237,6 +237,22 @@ impl EffectParticle {
     }
 }
 
+/// Vanilla checks the number of non-passengers only on one in four eligible ticks.
+fn cramming_damage_due(
+    max_cramming: i64,
+    pushable: &[Arc<dyn EntityBase>],
+    roll: impl FnOnce() -> u32,
+) -> bool {
+    max_cramming > 0
+        && pushable.len() as i64 >= max_cramming
+        && roll() == 0
+        && pushable
+            .iter()
+            .filter(|entity| !entity.is_passenger())
+            .count() as i64
+            >= max_cramming
+}
+
 pub(crate) fn is_allowed_by_team_rules(
     own_team: Option<&crate::world::scoreboard::Team>,
     their_team: Option<&crate::world::scoreboard::Team>,
@@ -2479,6 +2495,20 @@ impl LivingEntity {
     }
 
     pub(crate) fn push_entities(&self, dyn_self: &dyn EntityBase) {
+        // ArmorStand overrides LivingEntity.pushEntities. Only rideable carts are
+        // pushed, and only when their positions are within the vanilla distance.
+        if self.entity.entity_type == &EntityType::ARMOR_STAND {
+            let world = self.entity.world.load();
+            let bounds = self.entity.bounding_box.load();
+            let pos = self.entity.pos.load();
+            for cart in world.get_entities_of_type_at_box(&bounds, |ty| ty == &EntityType::MINECART)
+            {
+                if cart.get_entity().pos.load().squared_distance_to_vec(&pos) <= 0.2 {
+                    cart.push(dyn_self);
+                }
+            }
+            return;
+        }
         if dyn_self.get_mob().is_some_and(|mob| !mob.pushes_entities()) {
             return;
         }
@@ -2512,17 +2542,8 @@ impl LivingEntity {
             GameRuleValue::Int(value) => value,
             GameRuleValue::Bool(_) => 0,
         };
-        if max_cramming > 0
-            && pushable.len() as i64 > max_cramming - 1
-            && rand::random::<u32>().is_multiple_of(4)
-        {
-            let count = pushable
-                .iter()
-                .filter(|entity| !entity.is_passenger())
-                .count();
-            if count as i64 > max_cramming - 1 {
-                dyn_self.damage(dyn_self, 6.0, DamageType::CRAMMING);
-            }
+        if cramming_damage_due(max_cramming, &pushable, || rand::random_range(0..4)) {
+            dyn_self.damage(dyn_self, 6.0, DamageType::CRAMMING);
         }
 
         for entity in pushable {
@@ -6632,6 +6653,119 @@ mod ai_step_tests {
         assert!(!bat.is_pushable());
         assert_eq!(other_velocity, Vector3::new(0.0, 0.0, 0.0));
         assert_eq!(bat_velocity, Vector3::new(0.0, 0.0, 0.0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entity_collision_armor_stand_only_pushes_close_rideable_carts() -> TestResult {
+        use crate::entity::decoration::armor_stand::ArmorStandEntity;
+        use crate::entity::vehicle::minecart::{AbstractMinecart, MinecartType};
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = Arc::new(ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        )));
+        let near = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.8, 64.0, 0.5),
+            MinecartType::Rideable,
+        ));
+        let far = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(1.1, 64.0, 0.5),
+            MinecartType::Rideable,
+        ));
+        let chest = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.7, 64.0, 0.5),
+            MinecartType::Chest,
+        ));
+        let cow = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        cow.get_entity().set_pos(Vector3::new(0.6, 64.0, 0.5));
+        assert!(world.add_entity_silent(stand.clone()));
+        assert!(world.add_entity_silent(near.clone()));
+        assert!(world.add_entity_silent(far.clone()));
+        assert!(world.add_entity_silent(chest.clone()));
+        assert!(world.add_entity_silent(cow.clone()));
+
+        stand
+            .get_living_entity()
+            .ok_or("missing living entity")?
+            .push_entities(stand.as_ref());
+        let near_velocity = near.get_entity().velocity.load();
+        let far_velocity = far.get_entity().velocity.load();
+        let chest_velocity = chest.get_entity().velocity.load();
+        let cow_velocity = cow.get_entity().velocity.load();
+        world.level.shutdown().await;
+
+        let zero = Vector3::new(0.0, 0.0, 0.0);
+        assert_ne!(near_velocity, zero);
+        assert_eq!(far_velocity, zero);
+        assert_eq!(chest_velocity, zero);
+        assert_eq!(cow_velocity, zero);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entity_collision_separates_mobs_and_respects_no_physics() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let first = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        let second = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        second.get_entity().set_pos(Vector3::new(0.1, 64.0, 0.0));
+        assert!(world.add_entity_silent(first.clone()));
+        assert!(world.add_entity_silent(second.clone()));
+
+        first.mob.living_entity.push_entities(first.as_ref());
+        let first_velocity = first.get_entity().velocity.load();
+        let second_velocity = second.get_entity().velocity.load();
+        let zero = Vector3::new(0.0, 0.0, 0.0);
+        first.get_entity().velocity.store(zero);
+        second.get_entity().velocity.store(zero);
+        second
+            .get_entity()
+            .no_physics
+            .store(true, Ordering::Relaxed);
+        first.mob.living_entity.push_entities(first.as_ref());
+        let ghost_first = first.get_entity().velocity.load();
+        let ghost_second = second.get_entity().velocity.load();
+        world.level.shutdown().await;
+
+        assert!(first_velocity.x < 0.0);
+        assert!(second_velocity.x > 0.0);
+        assert_eq!(first_velocity.x, -second_velocity.x);
+        assert_eq!(ghost_first, zero);
+        assert_eq!(ghost_second, zero);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cramming_requires_a_successful_roll_and_enough_non_passengers() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let entities: Vec<Arc<dyn EntityBase>> = (0..3)
+            .map(|_| {
+                Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0)))) as Arc<dyn EntityBase>
+            })
+            .collect();
+        entities[0]
+            .get_entity()
+            .add_passenger_silently(entities[0].clone(), entities[2].clone());
+        assert!(entities[2].is_passenger());
+
+        assert!(!super::cramming_damage_due(0, &entities, || panic!(
+            "disabled"
+        )));
+        assert!(!super::cramming_damage_due(4, &entities, || panic!(
+            "below threshold"
+        )));
+        assert!(!super::cramming_damage_due(2, &entities, || 1));
+        assert!(super::cramming_damage_due(2, &entities, || 0));
+        assert!(!super::cramming_damage_due(3, &entities, || 0));
+        world.level.shutdown().await;
         Ok(())
     }
 

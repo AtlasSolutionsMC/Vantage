@@ -5,7 +5,7 @@ use pumpkin_data::entity::EntityStatus;
 use pumpkin_data::poi_type::PoiType;
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_world::poi::Occupancy;
+use pumpkin_world::poi::{Occupancy, PoiStorage};
 use rand::{Rng, RngExt};
 use rustc_hash::FxHashMap;
 
@@ -81,31 +81,20 @@ pub fn create(
         let path = find_path_to_pois(tick.mob, &poi_positions);
         if let Some(path) = path.filter(Path::can_reach) {
             let target_pos = path.get_target();
-            let has_type = {
-                let mut pois = tick
-                    .world
-                    .portal_poi
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                pois.get_type(&target_pos).is_some()
+            let Some(dimension) = Dimension::from_name(tick.world.dimension.minecraft_name) else {
+                return false;
             };
-            if has_type {
+            let reserved = {
                 let mut pois = tick
                     .world
                     .portal_poi
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                pois.take(
-                    &poi_type,
-                    &|_, poi_pos| poi_pos == target_pos,
-                    target_pos,
-                    1,
-                );
-                drop(pois);
-                if let Some(dimension) = Dimension::from_name(tick.world.dimension.minecraft_name) {
-                    tick.state
-                        .set(memory_to_acquire, GlobalPos::new(dimension, target_pos));
-                }
+                take_poi(&mut pois, &poi_type, target_pos)
+            };
+            if reserved {
+                tick.state
+                    .set(memory_to_acquire, GlobalPos::new(dimension, target_pos));
                 if let Some(event) = on_poi_acquisition_event {
                     let (status, bedrock_status) = event();
                     let world = tick.world.clone();
@@ -124,6 +113,10 @@ pub fn create(
         }
         true
     })
+}
+
+fn take_poi(pois: &mut PoiStorage, predicate: &dyn Fn(PoiType) -> bool, target: BlockPos) -> bool {
+    pois.take(predicate, &|_, pos| pos == target, target, 1) == Some(target)
 }
 
 #[must_use]
@@ -190,6 +183,26 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
+
+    #[test]
+    fn poi_reservation_requires_an_available_matching_ticket_at_the_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut pois = PoiStorage::new(folder.path().to_path_buf());
+        let target = BlockPos::new(8, 64, 8);
+        let other = target.add(1, 0, 0);
+        pois.add_poi(target, PoiType::Farmer);
+        pois.add_poi(other, PoiType::Farmer);
+        let farmer = |kind| kind == PoiType::Farmer;
+
+        assert!(!take_poi(&mut pois, &|kind| kind == PoiType::Home, target));
+        assert!(take_poi(&mut pois, &farmer, target));
+        assert!(!take_poi(&mut pois, &farmer, target));
+        assert!(take_poi(&mut pois, &farmer, other));
+        assert!(pois.release(&target));
+        assert!(take_poi(&mut pois, &farmer, target));
+        assert!(pois.remove(&target));
+        assert!(!take_poi(&mut pois, &farmer, target));
+    }
 
     #[test]
     fn jittered_linear_retry_increases_between_40_and_79_up_to_the_cap() {
