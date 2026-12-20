@@ -29,33 +29,7 @@ pub fn plan_placement(
     grid: &[ItemStack],
     requested: Option<u8>,
 ) -> Option<(Vec<ItemStack>, Vec<ItemStack>)> {
-    let mut inventory = inventory.to_vec();
-    for stack in grid {
-        let mut stack = stack.clone();
-        for slot in &mut inventory {
-            if stack.is_empty() {
-                break;
-            }
-            if !slot.is_empty() && slot.are_items_and_components_equal(&stack) {
-                let count = stack
-                    .item_count
-                    .min(slot.get_max_stack_size().saturating_sub(slot.item_count));
-                slot.increment(count);
-                stack.decrement(count);
-            }
-        }
-        for slot in &mut inventory {
-            if stack.is_empty() {
-                break;
-            }
-            if slot.is_empty() {
-                *slot = stack.split(stack.get_max_stack_size());
-            }
-        }
-        if !stack.is_empty() {
-            return None;
-        }
-    }
+    let mut inventory = return_grid_to_inventory(inventory, grid)?;
 
     let active: Vec<_> = ingredients.iter().flatten().copied().collect();
     if active.is_empty() {
@@ -129,6 +103,42 @@ pub fn plan_placement(
         result[slot] = placed?;
     }
     Some((inventory, result))
+}
+
+/// Returns all grid stacks to inventory when there is room for them.
+pub fn return_grid_to_inventory(
+    inventory: &[ItemStack],
+    grid: &[ItemStack],
+) -> Option<Vec<ItemStack>> {
+    let mut inventory = inventory.to_vec();
+    for stack in grid {
+        let mut stack = stack.clone();
+        for slot in &mut inventory {
+            if stack.is_empty() {
+                break;
+            }
+            if !slot.is_empty() && slot.are_items_and_components_equal(&stack) {
+                let count = stack
+                    .item_count
+                    .min(slot.get_max_stack_size().saturating_sub(slot.item_count));
+                slot.increment(count);
+                stack.decrement(count);
+            }
+        }
+        for slot in &mut inventory {
+            if stack.is_empty() {
+                break;
+            }
+            if slot.is_empty() {
+                *slot = stack.split(stack.get_max_stack_size());
+            }
+        }
+        if !stack.is_empty() {
+            return None;
+        }
+    }
+
+    Some(inventory)
 }
 
 fn assign_ingredients(

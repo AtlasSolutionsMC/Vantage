@@ -14,6 +14,9 @@ impl JavaClient {
             packet.is_open,
             packet.is_filtering,
         );
-        server.plugin_manager.fire_blocking(server, event);
+        let event = server.plugin_manager.fire_blocking(server, event);
+        if !event.cancelled {
+            player.set_recipe_book_settings(packet.book_type.0, event.is_open, event.is_filtering);
+        }
     }
 }

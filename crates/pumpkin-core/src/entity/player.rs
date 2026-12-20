@@ -2,7 +2,10 @@ use crate::world::portal::TeleportTransition;
 pub mod advancement;
 pub mod client_move;
 pub mod client_push;
+#[cfg(test)]
+mod container_death_tests;
 mod shoulders;
+pub mod recipe_book;
 pub mod simulated_player;
 pub mod statistics;
 
@@ -835,6 +838,7 @@ pub struct Player {
     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
+    pub recipe_book: Mutex<recipe_book::PlayerRecipeBook>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
     disconnecting_simulated: AtomicBool,
     pub enchantment_seed: AtomicI32,
@@ -1080,6 +1084,7 @@ impl Player {
                     .clone()
                     .new_player_advancement(gameprofile.id),
             )),
+            recipe_book: Mutex::default(),
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
@@ -7178,6 +7183,15 @@ impl Player {
             BlockPos::floored_v(self.position()),
         ));
 
+        // Close transient menus before taking the inventory. This returns the
+        // cursor and crafting inputs without touching persistent container slots.
+        // As on Paper, the death event has already had a chance to change the rule.
+        self.close_handled_screen();
+        self.player_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_closed(self);
+
         if !keep_inventory {
             let (main_inv, equipment) = {
                 let inventory = self.inventory();
@@ -8129,6 +8143,11 @@ impl Player {
                 .current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let player_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
+                self.player_screen_handler.clone();
+            if Arc::ptr_eq(&current_handler_guard, &player_handler) {
+                return;
+            }
             let handler = current_handler_guard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8159,11 +8178,33 @@ impl Player {
     }
 
     pub fn on_handled_screen_closed(&self) {
-        let current_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> = self
-            .current_screen_handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        self.close_screen_with_sync_id(None);
+    }
+
+    pub(crate) fn close_screen_with_sync_id(&self, sync_id: Option<i32>) {
+        let player_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
+            self.player_screen_handler.clone();
+        let current_screen_handler = {
+            let mut current = self
+                .current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(sync_id) = sync_id
+                && i32::from(current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sync_id()) != sync_id
+            {
+                return;
+            }
+            // An unqualified close has no open menu once the player handler is
+            // active. Explicit client closes of the player inventory use ID 0.
+            if sync_id.is_none() && Arc::ptr_eq(&current, &player_screen_handler) {
+                return;
+            }
+            // Detach before invoking close hooks so a reentrant close cannot
+            // process this menu twice or overwrite a menu opened by a plugin.
+            std::mem::replace(&mut *current, player_screen_handler.clone())
+        };
+        self.open_container_pos.store(None);
+        self.bedrock_mount_screen.store(None);
 
         let window_type = {
             let mut handler = current_screen_handler
@@ -8173,6 +8214,13 @@ impl Player {
             handler.on_closed(self);
             wt
         };
+
+        if !Arc::ptr_eq(&player_screen_handler, &current_screen_handler) {
+            player_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .copy_shared_slots(current_screen_handler);
+        }
 
         let world = self.living_entity.entity.world.load();
         let server = world.server.upgrade();
@@ -8187,23 +8235,6 @@ impl Player {
             server.plugin_manager.fire_blocking(&server, event);
         }
 
-        let player_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
-            self.player_screen_handler.clone();
-
-        if !Arc::ptr_eq(&player_screen_handler, &current_screen_handler) {
-            player_screen_handler
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .copy_shared_slots(current_screen_handler);
-        }
-
-        *self
-            .current_screen_handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            self.player_screen_handler.clone();
-        self.open_container_pos.store(None);
-        self.bedrock_mount_screen.store(None);
     }
 
     pub fn on_screen_handler_opened<T: ScreenHandler + ?Sized>(
@@ -8253,6 +8284,17 @@ impl Player {
         screen_handler_factory: &dyn ScreenHandlerFactory,
         block_pos: Option<BlockPos>,
     ) -> Option<u8> {
+        self.try_open_handled_screen(screen_handler_factory, block_pos)
+            .ok()
+            .flatten()
+    }
+
+    /// Distinguish a plugin veto from a menu denied by the container itself.
+    pub(crate) fn try_open_handled_screen(
+        &self,
+        screen_handler_factory: &dyn ScreenHandlerFactory,
+        block_pos: Option<BlockPos>,
+    ) -> Result<Option<u8>, ()> {
         let container = block_pos.and_then(|pos| self.world().get_block_entity(&pos));
         // The chest menu checks both halves in their inventory order.
         let chest = container.as_ref().is_some_and(|be| {
@@ -8279,7 +8321,7 @@ impl Player {
                 pumpkin_data::sound::SoundCategory::Blocks,
                 &be.get_position().to_centered_f64(),
             );
-            return None;
+            return Ok(None);
         }
 
         if !self
@@ -8309,7 +8351,7 @@ impl Player {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(window_type) = screen_handler_temp.window_type() else {
                     screen_handler_temp.on_closed(self);
-                    return None;
+                    return Ok(None);
                 };
                 (screen_handler_temp.sync_id(), window_type)
             };
@@ -8330,7 +8372,7 @@ impl Player {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .on_closed(self);
-                    return None;
+                    return Err(());
                 }
             }
 
@@ -8355,7 +8397,7 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
             self.open_container_pos.store(block_pos);
-            Some(self.screen_handler_sync_id.load(Ordering::Relaxed))
+            Ok(Some(self.screen_handler_sync_id.load(Ordering::Relaxed)))
         } else {
             if self.is_spectator() {
                 self.send_system_message_raw(
@@ -8364,7 +8406,7 @@ impl Player {
                     true,
                 );
             }
-            None
+            Ok(None)
         }
     }
 
@@ -9681,6 +9723,7 @@ impl EntityBase for Player {
 
         // Store food level, saturation, exhaustion, and tick timer
         self.hunger_manager.write_nbt(nbt);
+        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_nbt(nbt);
 
         let air_supply = self
             .breath_manager
@@ -9867,6 +9910,7 @@ impl EntityBase for Player {
         );
 
         self.hunger_manager.read_nbt_non_mut(nbt);
+        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_nbt(nbt);
 
         if let Some(air) = nbt
             .get_short("Air")
@@ -10951,11 +10995,6 @@ impl InventoryPlayer for Player {
         let key = item.item.registry_key.to_string();
         self.trigger_advancement(
             crate::entity::player::advancement::trigger::AdvancementTrigger::RecipeCrafted {
-                recipe_id: format!("minecraft:{key}"),
-            },
-        );
-        self.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::RecipeUnlocked {
                 recipe_id: format!("minecraft:{key}"),
             },
         );

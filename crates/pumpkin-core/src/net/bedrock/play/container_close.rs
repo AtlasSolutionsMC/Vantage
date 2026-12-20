@@ -3,10 +3,13 @@ use super::*;
 
 impl BedrockClient {
     pub fn handle_container_close(&self, player: &Arc<Player>, packet: &SContainerClose) {
-        if packet.container_id == 0 || packet.container_id == 0xff {
-            self.inventory_opened.store(false, Ordering::Relaxed);
+        let player_inventory_closed = (packet.container_id == 0 || packet.container_id == 0xff)
+            && self.inventory_opened.swap(false, Ordering::Relaxed);
+        if player_inventory_closed {
+            player.close_screen_with_sync_id(Some(0));
+        } else {
+            player.on_handled_screen_closed();
         }
-        player.on_handled_screen_closed();
 
         self.try_enqueue_client_packet(&SContainerClose {
             container_id: packet.container_id,

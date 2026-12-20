@@ -449,8 +449,13 @@ fn normal_use_chest_impl(args: &NormalUseArgs<'_>) -> BlockActionResult {
         position: args.position,
         player: args.player,
     }) {
-        args.player
-            .open_handled_screen(factory.as_ref(), Some(*args.position));
+        if args
+            .player
+            .try_open_handled_screen(factory.as_ref(), Some(*args.position))
+            .is_err()
+        {
+            return BlockActionResult::Success;
+        }
         let stat = if args.block.id == Block::TRAPPED_CHEST.id {
             pumpkin_data::statistic::CustomStatistic::TriggerTrappedChest
         } else {

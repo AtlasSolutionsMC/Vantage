@@ -98,6 +98,15 @@ pub trait Slot: Send + Sync {
         self.set_stack_no_callbacks(stack);
     }
 
+    /// Replace a stack only if it still matches the observed value.
+    fn replace_if_unchanged(&self, expected: &ItemStack, replacement: ItemStack) -> bool {
+        if !self.get_stack().are_equal(expected) {
+            return false;
+        }
+        self.set_stack(replacement);
+        true
+    }
+
     /// Sets the stack with previous stack reference.
     ///
     /// Some slots (like armor) need to know the previous stack for callbacks.
@@ -174,12 +183,25 @@ pub trait Slot: Send + Sync {
         if stack.is_empty() {
             None
         } else {
-            if self.get_cloned_stack().is_empty() {
-                self.set_stack_prev(ItemStack::EMPTY.clone(), stack.clone());
-            }
-
+            // The removal already updated the slot. A second write here could
+            // erase an item inserted by another viewer in the meantime.
+            self.mark_dirty();
             Some(stack)
         }
+    }
+
+    /// Take from a slot only if its item still matches the observed stack.
+    fn try_take_matching(
+        &self,
+        expected: &ItemStack,
+        count: u8,
+        max: u8,
+        player: &dyn InventoryPlayer,
+    ) -> Option<ItemStack> {
+        if !self.get_stack().are_items_and_components_equal(expected) {
+            return None;
+        }
+        self.try_take_stack_range(count, max, player)
     }
 
     /// Safely tries to take a stack of items from the slot.
@@ -276,6 +298,77 @@ impl Slot for NormalSlot {
 
     fn mark_dirty(&self) {
         self.inventory.mark_dirty();
+    }
+
+    fn try_take_matching(
+        &self,
+        expected: &ItemStack,
+        count: u8,
+        max: u8,
+        _player: &dyn InventoryPlayer,
+    ) -> Option<ItemStack> {
+        let mut taken = ItemStack::EMPTY.clone();
+        let changed = self.inventory.update_stack(self.index, &mut |target| {
+            if target.is_empty() || !target.are_items_and_components_equal(expected) {
+                return false;
+            }
+            taken = target.split(count.min(max));
+            !taken.is_empty()
+        });
+        if changed {
+            self.mark_dirty();
+            Some(taken)
+        } else {
+            None
+        }
+    }
+
+    fn replace_if_unchanged(&self, expected: &ItemStack, replacement: ItemStack) -> bool {
+        let changed = self.inventory.update_stack(self.index, &mut |target| {
+            if !target.are_equal(expected) {
+                return false;
+            }
+            *target = replacement.clone();
+            true
+        });
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    fn insert_stack_count(&self, mut stack: ItemStack, count: u8) -> ItemStack {
+        if stack.is_empty() || !self.can_insert(&stack) {
+            return stack;
+        }
+        let max = self.get_max_item_count_for_stack(&stack);
+        let mut moved = 0;
+        let changed = self.inventory.update_stack(self.index, &mut |target| {
+            if !target.is_empty() && !target.are_items_and_components_equal(&stack) {
+                return false;
+            }
+            moved = count
+                .min(stack.item_count)
+                .min(max.saturating_sub(target.item_count));
+            if moved == 0 {
+                return false;
+            }
+            if target.is_empty() {
+                *target = stack.copy_with_count(moved);
+            } else {
+                target.increment(moved);
+            }
+            true
+        });
+        if changed {
+            stack.decrement(moved);
+            self.mark_dirty();
+        }
+        if stack.is_empty() {
+            ItemStack::EMPTY.clone()
+        } else {
+            stack
+        }
     }
 }
 

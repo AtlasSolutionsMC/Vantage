@@ -754,12 +754,17 @@ pub fn build() -> TokenStream {
     }
 
     let mut crafting_recipes = Vec::new();
+    let mut crafting_recipe_ids = Vec::new();
     let mut cooking_recipes = Vec::new();
     let mut stonecutting_recipes = Vec::new();
+    let mut stonecutting_recipe_ids = Vec::new();
     let mut smithing_trim_recipes = Vec::new();
+    let mut smithing_trim_recipe_ids = Vec::new();
     let mut smithing_transform_recipes = Vec::new();
+    let mut smithing_transform_recipe_ids = Vec::new();
 
     for (recipe_id, recipe) in recipes_assets {
+        let previous_crafting_count = crafting_recipes.len();
         match recipe {
             RecipeTypes::Blasting(recipe) => {
                 let mut common_cooking_token = TokenStream::new();
@@ -805,9 +810,11 @@ pub fn build() -> TokenStream {
             }
             RecipeTypes::SmithingTransform(recipe) => {
                 smithing_transform_recipes.push(recipe.to_token_stream());
+                smithing_transform_recipe_ids.push(recipe_id.clone());
             }
             RecipeTypes::SmithingTrim(recipe) => {
                 smithing_trim_recipes.push(recipe.to_token_stream());
+                smithing_trim_recipe_ids.push(recipe_id.clone());
             }
             RecipeTypes::Smoking(recipe) => {
                 let mut common_cooking_token = TokenStream::new();
@@ -821,6 +828,7 @@ pub fn build() -> TokenStream {
             }
             RecipeTypes::Stonecutting(recipe) => {
                 stonecutting_recipes.push(recipe.to_token_stream());
+                stonecutting_recipe_ids.push(recipe_id.clone());
             }
             RecipeTypes::CraftingDye(r) => {
                 let target = r.target.to_token_stream();
@@ -953,6 +961,9 @@ pub fn build() -> TokenStream {
                 });
             }
             RecipeTypes::CraftingSpecial => {}
+        }
+        if crafting_recipes.len() != previous_crafting_count {
+            crafting_recipe_ids.push(recipe_id);
         }
     }
 
@@ -1169,18 +1180,24 @@ pub fn build() -> TokenStream {
         pub static RECIPES_CRAFTING: &[CraftingRecipeTypes] = &[
             #(#crafting_recipes),*
         ];
+        pub static CRAFTING_RECIPE_IDS: &[&str] = &[
+            #(#crafting_recipe_ids),*
+        ];
         pub static RECIPES_COOKING: &[CookingRecipeType] = &[
             #(#cooking_recipes ),*
         ];
         pub static RECIPES_STONECUTTING: &[StonecutterRecipe] = &[
             #(#stonecutting_recipes),*
         ];
+        pub static STONECUTTING_RECIPE_IDS: &[&str] = &[#(#stonecutting_recipe_ids),*];
         pub static RECIPES_SMITHING_TRIM: &[SmithingTrimRecipe] = &[
             #(#smithing_trim_recipes),*
         ];
+        pub static SMITHING_TRIM_RECIPE_IDS: &[&str] = &[#(#smithing_trim_recipe_ids),*];
         pub static RECIPES_SMITHING_TRANSFORM: &[SmithingTransformRecipe] = &[
             #(#smithing_transform_recipes),*
         ];
+        pub static SMITHING_TRANSFORM_RECIPE_IDS: &[&str] = &[#(#smithing_transform_recipe_ids),*];
 
         #[derive(Clone, Debug, Serialize)]
         pub struct SmithingTrimRecipe {

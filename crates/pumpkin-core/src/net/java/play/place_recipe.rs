@@ -10,14 +10,16 @@ impl JavaClient {
         packet: &SPlaceRecipe,
     ) {
         use crate::net::java::recipe_helper::{
-            GenericIngredient, commit_placement, plan_placement,
+            GenericIngredient, commit_placement, plan_placement, return_grid_to_inventory,
         };
-        use crate::server::recipe::DynamicRecipe;
+        use crate::server::recipe::{DynamicRecipe, recipe_book_displays};
         use pumpkin_data::recipes::{
             CookingRecipeType, CraftingRecipeTypes, RECIPES_COOKING, RECIPES_CRAFTING,
+            RECIPES_SMITHING_TRANSFORM, RECIPES_SMITHING_TRIM, RECIPES_STONECUTTING,
         };
         use pumpkin_data::screen::WindowType;
         use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
+        use pumpkin_protocol::java::client::play::{RecipeDisplayRef, crafting_display_count};
 
         if player.gamemode.load() == GameMode::Spectator {
             return;
@@ -41,31 +43,44 @@ impl JavaClient {
         let Ok(target_id) = usize::try_from(packet.recipe_display_id.0) else {
             return;
         };
+        let dynamic_recipes = server.recipe_manager.get_dynamic_recipes();
+        let displays = recipe_book_displays(&dynamic_recipes);
+        let Some(display) = displays
+            .iter()
+            .find(|display| display.id == packet.recipe_display_id.0)
+        else {
+            return;
+        };
+        if !player.has_recipe(display.recipe_id) {
+            return;
+        }
         let use_max = packet.use_max_items;
 
         let mut click_event = crate::plugin::api::events::player::player_recipe_book_click::PlayerRecipeBookClickEvent::new(
             player.clone(),
-            format!("display_{}", packet.recipe_display_id.0),
+            display.recipe_id.to_string(),
             use_max,
         );
         click_event = server.plugin_manager.fire_blocking(server, click_event);
-        if click_event.cancelled || player.gamemode.load() == GameMode::Spectator {
+        if click_event.cancelled
+            || player.gamemode.load() == GameMode::Spectator
+            || !player.has_recipe(display.recipe_id)
+        {
             return;
         }
+        let use_max = click_event.make_all;
 
         // Count crafting display IDs.
         let crafting_display_count = RECIPES_CRAFTING
             .iter()
-            .filter(|r| {
-                !matches!(
-                    r,
-                    CraftingRecipeTypes::CraftingSpecial(_)
-                        | CraftingRecipeTypes::CraftingDecoratedPot { .. }
-                )
-            })
-            .count();
+            .map(crafting_display_count)
+            .sum::<usize>();
         let cooking_display_count = RECIPES_COOKING.len();
-        let dynamic_recipes = server.recipe_manager.get_dynamic_recipes();
+        let static_display_count = crafting_display_count
+            + cooking_display_count
+            + RECIPES_STONECUTTING.len()
+            + RECIPES_SMITHING_TRIM.len()
+            + RECIPES_SMITHING_TRANSFORM.len();
 
         let (window_type, grid_width, crafting_inv) = {
             let handler = screen_handler_arc
@@ -121,10 +136,18 @@ impl JavaClient {
                 ingredient_slots[0] = Some(GenericIngredient::Vanilla(ingredient));
             } else {
                 use pumpkin_protocol::codec::recipe::OwnedCookingRecipeType;
+                let Some(dynamic_id) = target_id.checked_sub(static_display_count) else {
+                    return;
+                };
                 let Some(DynamicRecipe::Cooking(recipe)) = dynamic_recipes
                     .iter()
-                    .filter(|r| matches!(r, DynamicRecipe::Crafting(_) | DynamicRecipe::Cooking(_)))
-                    .nth(cooking_id - cooking_display_count)
+                    .filter(|r| {
+                        !matches!(
+                            r,
+                            DynamicRecipe::Brewing(_) | DynamicRecipe::SpecialCrafting(_)
+                        )
+                    })
+                    .nth(dynamic_id)
                 else {
                     return;
                 };
@@ -140,20 +163,11 @@ impl JavaClient {
             }
         } else if target_id < crafting_display_count {
             // Crafting recipe
-            let mut counter = 0usize;
-            let recipe = RECIPES_CRAFTING.iter().find(|r| {
-                if matches!(
-                    r,
-                    CraftingRecipeTypes::CraftingSpecial(_)
-                        | CraftingRecipeTypes::CraftingDecoratedPot { .. }
-                ) {
-                    return false;
-                }
-                let found = counter == target_id;
-                counter += 1;
-                found
-            });
-            let Some(recipe) = recipe else { return };
+            let (recipe, transmute_count) = match display.display {
+                RecipeDisplayRef::Crafting(recipe) => (recipe, None),
+                RecipeDisplayRef::Transmute(recipe, count) => (recipe, Some(count)),
+                _ => return,
+            };
 
             match recipe {
                 CraftingRecipeTypes::CraftingShaped { pattern, key, .. } => {
@@ -184,12 +198,9 @@ impl JavaClient {
                     }
                 }
                 CraftingRecipeTypes::CraftingTransmute {
-                    input,
-                    material,
-                    material_count,
-                    ..
+                    input, material, ..
                 } => {
-                    let needed_materials = usize::from(material_count.0.max(1));
+                    let needed_materials = usize::from(transmute_count.unwrap_or(1));
                     if grid_size <= needed_materials {
                         return;
                     }
@@ -201,13 +212,17 @@ impl JavaClient {
                 _ => return,
             }
         } else {
-            if target_id < crafting_display_count + cooking_display_count {
+            let Some(dynamic_id) = target_id.checked_sub(static_display_count) else {
                 return;
-            }
-            let dynamic_id = target_id - crafting_display_count - cooking_display_count;
+            };
             let Some(DynamicRecipe::Crafting(crafting)) = dynamic_recipes
                 .iter()
-                .filter(|r| matches!(r, DynamicRecipe::Crafting(_) | DynamicRecipe::Cooking(_)))
+                .filter(|r| {
+                    !matches!(
+                        r,
+                        DynamicRecipe::Brewing(_) | DynamicRecipe::SpecialCrafting(_)
+                    )
+                })
                 .nth(dynamic_id)
             else {
                 return;
@@ -307,6 +322,43 @@ impl JavaClient {
         let Some((new_inventory, new_grid)) =
             plan_placement(&ingredient_slots, &inventory, &grid, requested)
         else {
+            let Some(cleared_inventory) = return_grid_to_inventory(&inventory, &grid) else {
+                return;
+            };
+            let mut available = inventory.clone();
+            available.extend(grid.iter().cloned());
+            if plan_placement(&ingredient_slots, &available, &[], Some(1)).is_some() {
+                return;
+            }
+            let current_handler = player
+                .current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !Arc::ptr_eq(&screen_handler_arc, &current_handler) {
+                return;
+            }
+            let empty_grid = vec![pumpkin_data::item_stack::ItemStack::EMPTY.clone(); grid_size];
+            if !commit_placement(
+                &player.inventory,
+                crafting_inv.as_ref(),
+                &inventory,
+                &grid,
+                &cleared_inventory,
+                &empty_grid,
+            ) {
+                return;
+            }
+            drop(current_handler);
+            screen_handler_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send_content_updates();
+            player.try_send_client_packet(
+                &pumpkin_protocol::java::client::play::CPlaceGhostRecipe::new(
+                    container_id,
+                    display.display,
+                ),
+            );
             return;
         };
 
