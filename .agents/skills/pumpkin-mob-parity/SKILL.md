@@ -5,7 +5,7 @@ description: Port a Pumpkin mob to vanilla parity from its "[TRACKER] Mob Vanill
 
 # Pumpkin mob parity
 
-Read `AGENTS.md` (the Mob AI and entity islands section applies directly), the Mob AI section of `CONTRIBUTING.md`, and the `pumpkin-contributing` skill first. This skill adds the workflow for mob ports: tracker, staged port, self review, play test, handover, and tracker updates after merge.
+Read `AGENTS.md` (the Mob AI and entity islands section applies directly) and the `pumpkin-contributing` skill first. This skill adds the workflow for mob ports: tracker, staged port, self review, play test, handover, and tracker updates after merge.
 
 If the person you work for says something different, do what they say. Agents never open PRs, never comment on GitHub and never edit issues.
 
