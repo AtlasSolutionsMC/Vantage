@@ -34,6 +34,12 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
   - Dispenser callback protection
   - Recipe placement and death retention fixes
 
+- **Redstone & Block Physics** (in development)
+  - Redstone torch burnout history and neighbor notifications
+  - Repeater pulse timing and redstone wire signal tests
+  - Piston retraction safeguards, push limits, and world border checks
+  - Falling block support timing and concrete powder water interaction
+
 ## Building from Source
 
 Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
