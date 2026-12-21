@@ -18,6 +18,7 @@ pub struct PlayerRecipeBook {
 }
 
 impl PlayerRecipeBook {
+    #[must_use]
     pub fn contains(&self, id: &str) -> bool {
         self.known.contains(id)
     }
@@ -70,7 +71,8 @@ impl PlayerRecipeBook {
         nbt.put_compound("recipeBook", book);
     }
 
-    pub fn settings_packet(&self) -> CRecipeBookSettings {
+    #[must_use]
+    pub const fn settings_packet(&self) -> CRecipeBookSettings {
         let [
             (crafting_open, crafting_filtering),
             (furnace_open, furnace_filtering),

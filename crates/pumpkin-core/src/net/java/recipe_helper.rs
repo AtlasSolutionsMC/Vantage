@@ -23,6 +23,7 @@ impl GenericIngredient<'_> {
 }
 
 /// Plans a complete placement before changing either inventory. `None` requests the largest fill.
+#[must_use]
 pub fn plan_placement(
     ingredients: &[Option<GenericIngredient<'_>>],
     inventory: &[ItemStack],
@@ -37,10 +38,10 @@ pub fn plan_placement(
     }
     let mut groups: Vec<(ItemStack, u16)> = Vec::new();
     for stack in inventory.iter().filter(|stack| {
-        !stack.is_empty()
-            && !(stack.is_damageable() && !stack.is_unbreakable() && stack.get_damage() > 0)
-            && !stack.has_enchantments()
-            && !stack.has_custom_name()
+        !(stack.is_empty()
+            || stack.is_damageable() && !stack.is_unbreakable() && stack.get_damage() > 0
+            || stack.has_enchantments()
+            || stack.has_custom_name())
     }) {
         if let Some((_, count)) = groups
             .iter_mut()
@@ -62,7 +63,7 @@ pub fn plan_placement(
             .max()?;
         let mut best = None;
         while low <= high {
-            let amount = (low + high) / 2;
+            let amount = u16::midpoint(low, high);
             if let Some(assignment) = assign_ingredients(&active, &groups, amount as u8) {
                 best = Some((amount as u8, assignment));
                 low = amount + 1;
@@ -106,6 +107,7 @@ pub fn plan_placement(
 }
 
 /// Returns all grid stacks to inventory when there is room for them.
+#[must_use]
 pub fn return_grid_to_inventory(
     inventory: &[ItemStack],
     grid: &[ItemStack],

@@ -33,9 +33,8 @@ pub(crate) fn waterlog_block(world: &Arc<World>, pos: &BlockPos, state: BlockSta
     if !block.is_waterloggable() || block.is_waterlogged(state) {
         return false;
     }
-    let mut waterlogged = match block.set_waterlogged(state, true) {
-        Some(state) => state,
-        None => return false,
+    let Some(mut waterlogged) = block.set_waterlogged(state, true) else {
+        return false;
     };
     let extinguish = if block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
         let mut props =

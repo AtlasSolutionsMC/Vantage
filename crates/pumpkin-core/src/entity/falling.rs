@@ -239,6 +239,85 @@ impl FallingEntity {
         }
     }
 
+    fn handle_landing(
+        &self,
+        world: &Arc<World>,
+        landing_pos: BlockPos,
+        water_landing: bool,
+    ) -> bool {
+        let entity = &self.entity;
+        let (current_block, current_state) = world.get_block_and_state(&landing_pos);
+        // Vanilla waits until a piston has finished moving a block through the landing cell.
+        if current_block != &Block::MOVING_PISTON {
+            let mut state_id = self.block_state_id.load();
+            let block = Block::from_state_id(state_id);
+            let (below_block, below_state) = world.get_block_and_state(&landing_pos.down());
+            let may_replace = can_replace_with_other_block(current_block, current_state);
+            let would_continue_falling =
+                !water_landing && FallingBlock::can_fall_through(below_state, below_block);
+            let would_survive = world.block_registry.can_place_at(
+                None,
+                Some(&**world),
+                &**world,
+                None,
+                block,
+                state_id.to_state(),
+                &landing_pos,
+                None,
+                None,
+            ) && !would_continue_falling;
+            if self.cancel_drop.load(Ordering::Relaxed) {
+                // Vanilla `cancelDrop`: no block and no item, only `onBrokenAfterFall`.
+                self.on_broken_after_fall(world, block, landing_pos);
+            } else if may_replace && would_survive {
+                let place_block = Block::from_state_id(state_id);
+                // TODO: vanilla waterlogs only for source water (`Fluids.WATER`), this tag also matches flowing water.
+                if place_block.is_waterloggable()
+                    && world
+                        .get_fluid(&landing_pos)
+                        .has_tag(&tag::Fluid::MINECRAFT_WATER)
+                    && let Some(waterlogged) = place_block.set_waterlogged(state_id, true)
+                {
+                    state_id = waterlogged;
+                }
+                if world.cancelled_by_plugin(|| {
+                    EntityChangeBlockEvent::new(
+                        entity.entity_id,
+                        landing_pos,
+                        Block::from_state_id(state_id).to_resource_location(),
+                    )
+                }) {
+                    // Paper discards a cancelled landing without dropping an item.
+                    self.entity.remove();
+                    return false;
+                }
+                if world
+                    .set_block_state_if(&landing_pos, state_id, BlockFlags::NOTIFY_ALL, |now| {
+                        now == current_state.id
+                    })
+                    .is_none()
+                {
+                    // The cell may have changed while the event was running.
+                    self.drop_as_item(true);
+                } else {
+                    self.on_land(world, block, landing_pos, current_state);
+                    self.apply_block_data(world, landing_pos);
+                    // block updates to watchers before the despawn, else a invisible block gap until the tick flush.
+                    let placed = world.get_block_state_id(&landing_pos);
+                    world.send_to_tracking_players_editioned(
+                        entity,
+                        &CBlockUpdate::new(landing_pos, i32::from(placed.as_u16()).into()),
+                        &CUpdateBlock::new(landing_pos, BlockState::to_be_network_id(placed)),
+                    );
+                }
+            } else {
+                self.drop_as_item(true);
+            }
+            self.entity.remove();
+        }
+        true
+    }
+
     fn on_land(&self, world: &Arc<World>, block: &Block, pos: BlockPos, previous: &BlockState) {
         // Concrete powder hardens after placement, using the displaced state and
         // the new block's neighbors. The change event therefore sees the powder.
@@ -299,74 +378,8 @@ impl EntityBase for FallingEntity {
                 .velocity
                 .store(entity.velocity.load().multiply(0.7, -0.5, 0.7));
             let landing_pos = water_landing.unwrap_or_else(|| self.entity.block_pos.load());
-            let (current_block, current_state) = world.get_block_and_state(&landing_pos);
-            // Vanilla waits until a piston has finished moving a block through the landing cell.
-            if current_block != &Block::MOVING_PISTON {
-                let mut state_id = self.block_state_id.load();
-                let block = Block::from_state_id(state_id);
-                let (below_block, below_state) = world.get_block_and_state(&landing_pos.down());
-                let may_replace = can_replace_with_other_block(current_block, current_state);
-                let would_continue_falling = water_landing.is_none()
-                    && FallingBlock::can_fall_through(below_state, below_block);
-                let would_survive = world.block_registry.can_place_at(
-                    None,
-                    Some(&**world),
-                    &**world,
-                    None,
-                    block,
-                    state_id.to_state(),
-                    &landing_pos,
-                    None,
-                    None,
-                ) && !would_continue_falling;
-                if self.cancel_drop.load(Ordering::Relaxed) {
-                    // Vanilla `cancelDrop`: no block and no item, only `onBrokenAfterFall`.
-                    self.on_broken_after_fall(&world, block, landing_pos);
-                } else if may_replace && would_survive {
-                    let place_block = Block::from_state_id(state_id);
-                    // TODO: vanilla waterlogs only for source water (`Fluids.WATER`), this tag also matches flowing water.
-                    if place_block.is_waterloggable()
-                        && world
-                            .get_fluid(&landing_pos)
-                            .has_tag(&tag::Fluid::MINECRAFT_WATER)
-                        && let Some(waterlogged) = place_block.set_waterlogged(state_id, true)
-                    {
-                        state_id = waterlogged;
-                    }
-                    if world.cancelled_by_plugin(|| {
-                        EntityChangeBlockEvent::new(
-                            entity.entity_id,
-                            landing_pos,
-                            Block::from_state_id(state_id).to_resource_location(),
-                        )
-                    }) {
-                        // Paper discards a cancelled landing without dropping an item.
-                        self.entity.remove();
-                        return;
-                    }
-                    if world
-                        .set_block_state_if(&landing_pos, state_id, BlockFlags::NOTIFY_ALL, |now| {
-                            now == current_state.id
-                        })
-                        .is_none()
-                    {
-                        // The cell may have changed while the event was running.
-                        self.drop_as_item(true);
-                    } else {
-                        self.on_land(&world, block, landing_pos, current_state);
-                        self.apply_block_data(&world, landing_pos);
-                        // block updates to watchers before the despawn, else a invisible block gap until the tick flush.
-                        let placed = world.get_block_state_id(&landing_pos);
-                        world.send_to_tracking_players_editioned(
-                            entity,
-                            &CBlockUpdate::new(landing_pos, i32::from(placed.as_u16()).into()),
-                            &CUpdateBlock::new(landing_pos, BlockState::to_be_network_id(placed)),
-                        );
-                    }
-                } else {
-                    self.drop_as_item(true);
-                }
-                self.entity.remove();
+            if !self.handle_landing(&world, landing_pos, water_landing.is_some()) {
+                return;
             }
         } else {
             let pos = entity.block_pos.load();

@@ -18,6 +18,7 @@ pub struct RecipeBookDisplay<'a> {
     pub display: RecipeDisplayRef<'a>,
 }
 
+#[must_use]
 pub fn recipe_book_displays(dynamic: &[DynamicRecipe]) -> Vec<RecipeBookDisplay<'_>> {
     let mut displays = Vec::new();
     let mut id = 0;

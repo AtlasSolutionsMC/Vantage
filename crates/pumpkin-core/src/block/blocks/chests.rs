@@ -63,7 +63,7 @@ fn chests_allow_open(
     if spectator {
         return !std::iter::once(first)
             .chain(second)
-            .any(|chest| chest.has_loot_table());
+            .any(BlockEntity::has_loot_table);
     }
     !std::iter::once(first).chain(second).any(|chest| {
         chest
@@ -91,8 +91,8 @@ impl ScreenHandlerFactory for ChestScreenFactory {
                 let mut position = self.first.get_position().to_centered_f64();
                 if let Some(second) = &self.second {
                     let other = second.get_position().to_centered_f64();
-                    position.x = (position.x + other.x) / 2.0;
-                    position.z = (position.z + other.z) / 2.0;
+                    position.x = f64::midpoint(position.x, other.x);
+                    position.z = f64::midpoint(position.z, other.z);
                 }
                 player.send_system_message_raw(
                     &TextComponent::translate("container.isLocked", [self.get_display_name()]),

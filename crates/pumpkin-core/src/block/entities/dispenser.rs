@@ -154,7 +154,10 @@ impl DispenserBlockEntity {
         let mut remaining = Some(stack);
         let changed = self.update_stack(slot, &mut |current| {
             if current.is_empty() {
-                *current = remaining.take().unwrap();
+                let Some(stack) = remaining.take() else {
+                    return false;
+                };
+                *current = stack;
                 true
             } else {
                 let Some(stack) = remaining.as_mut() else {

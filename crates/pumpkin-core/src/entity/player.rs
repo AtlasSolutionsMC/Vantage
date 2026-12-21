@@ -8305,12 +8305,11 @@ impl Player {
             .flatten()
     }
 
-    /// Distinguish a plugin veto from a menu denied by the container itself.
-    pub(crate) fn try_open_handled_screen(
+    fn unlocked_container_name(
         &self,
         screen_handler_factory: &dyn ScreenHandlerFactory,
         block_pos: Option<BlockPos>,
-    ) -> Result<Option<u8>, ()> {
+    ) -> Option<TextComponent> {
         let container = block_pos.and_then(|pos| self.world().get_block_entity(&pos));
         // The chest menu checks both halves in their inventory order.
         let chest = container.as_ref().is_some_and(|be| {
@@ -8337,8 +8336,22 @@ impl Player {
                 pumpkin_data::sound::SoundCategory::Blocks,
                 &be.get_position().to_centered_f64(),
             );
-            return Ok(None);
+            return None;
         }
+
+        Some(display_name)
+    }
+
+    /// Distinguish a plugin veto from a menu denied by the container itself.
+    pub(crate) fn try_open_handled_screen(
+        &self,
+        screen_handler_factory: &dyn ScreenHandlerFactory,
+        block_pos: Option<BlockPos>,
+    ) -> Result<Option<u8>, ()> {
+        let Some(display_name) = self.unlocked_container_name(screen_handler_factory, block_pos)
+        else {
+            return Ok(None);
+        };
 
         if !self
             .current_screen_handler

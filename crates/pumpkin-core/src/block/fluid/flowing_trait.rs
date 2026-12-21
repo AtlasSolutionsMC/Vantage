@@ -133,14 +133,12 @@ pub trait FlowingFluid: Send + Sync {
         };
         let is_source =
             current_fluid_state.level == Level::L8 && current_fluid_state.falling != Falling::True;
-        let state_for_spreading: FlowingFluidProperties;
-
         // Update state if non-source
-        if !is_source && !waterlogged {
+        let state_for_spreading = if !is_source && !waterlogged {
             let new_fluid_state = self.get_new_liquid(world, fluid, block_pos);
-            let new_state_id = new_fluid_state
-                .map(|state| state.to_state_id(fluid))
-                .unwrap_or(Block::AIR.default_state.id);
+            let new_state_id = new_fluid_state.map_or(Block::AIR.default_state.id, |state| {
+                state.to_state_id(fluid)
+            });
             if new_state_id != current_block_state_id {
                 let delay =
                     new_fluid_state.map(|state| self.get_spread_delay(world, block_pos, state));
@@ -168,11 +166,11 @@ pub trait FlowingFluid: Send + Sync {
             let Some(new_state) = new_fluid_state else {
                 return;
             };
-            state_for_spreading = new_state;
+            new_state
         } else {
             // Sources use their current state
-            state_for_spreading = current_fluid_state;
-        }
+            current_fluid_state
+        };
 
         // Then, spread using the appropriate state
         self.try_flow(world, fluid, block_pos, &state_for_spreading);
