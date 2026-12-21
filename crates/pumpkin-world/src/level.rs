@@ -13,7 +13,7 @@ use crate::{
         palette::has_random_ticking_fluid,
     },
     generation::get_world_gen_with_all_settings,
-    tick::{OrderedTick, ScheduledTick, TickPriority, order},
+    tick::{OrderedTick, ScheduledTick, TickPriority, order, scheduler::ChunkTickScheduler},
     world::WorldPortalExt,
 };
 use arc_swap::ArcSwap;
@@ -786,10 +786,38 @@ impl Level {
             }
         }
 
-        ticks.block_ticks.sort_unstable();
-        ticks.fluid_ticks.sort_unstable();
-
+        self.limit_scheduled_ticks(&mut ticks.block_ticks, |chunk| &chunk.block_ticks);
+        self.limit_scheduled_ticks(&mut ticks.fluid_ticks, |chunk| &chunk.fluid_ticks);
         ticks
+    }
+
+    fn limit_scheduled_ticks<T: Eq + std::hash::Hash>(
+        &self,
+        ticks: &mut Vec<OrderedTick<&'static T>>,
+        queue: impl Fn(&ChunkData) -> &ChunkTickScheduler<&'static T>,
+    ) {
+        // ServerLevel has an independent per-level budget for each tick type.
+        const LIMIT: usize = 65_536;
+        ticks.sort_unstable();
+        if ticks.len() <= LIMIT {
+            return;
+        }
+        // Keep the original ordering and make deferred ticks visible to saves and deduplication.
+        for tick in ticks.drain(LIMIT..) {
+            let pos = tick.position.chunk_position();
+            if let Some(chunk) = self.loaded_chunks.get(&pos) {
+                queue(&chunk).schedule_tick(
+                    &ScheduledTick {
+                        position: tick.position,
+                        priority: tick.priority,
+                        value: tick.value,
+                        delay: 1,
+                    },
+                    tick.sub_tick_order,
+                );
+                self.chunks_with_scheduled_ticks.insert(pos);
+            }
+        }
     }
 
     pub fn clean_entity_chunk(self: &Arc<Self>, chunk: &Vector2<i32>) {
@@ -1499,6 +1527,43 @@ mod tests {
     use pumpkin_config::world::LevelConfig;
     use pumpkin_nbt::compound::NbtCompound;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn scheduled_tick_limits_are_independent_and_defer_overflow() {
+        let folder = TempDir::new().unwrap();
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )
+        .unwrap();
+        let origin = Vector2::new(0, 0);
+        level.loaded_chunks.insert(origin, ChunkData::empty_sync(0, 0));
+        let last = BlockPos::new(0, 256, 0);
+        level.schedule_block_tick(&Block::SAND, last, 1, TickPriority::Low);
+        for i in 0..=65_536 {
+            let pos = BlockPos::new(i % 16, i / 256, (i / 16) % 16);
+            if pos != last {
+                level.schedule_block_tick(&Block::SAND, pos, 1, TickPriority::Normal);
+            }
+            level.schedule_fluid_tick(&Fluid::WATER, pos, 1, TickPriority::Normal);
+        }
+        let active = FxHashSet::default();
+        let first = level.get_tick_data(&active, 0);
+        assert_eq!(first.block_ticks.len(), 65_536);
+        assert_eq!(first.fluid_ticks.len(), 65_536);
+        assert!(level.is_block_tick_scheduled(&last, &Block::SAND));
+        assert!(level.is_fluid_tick_scheduled(&last, &Fluid::WATER));
+        let next = level.get_tick_data(&active, 0);
+        assert_eq!(next.block_ticks.len(), 1);
+        assert_eq!(next.block_ticks[0].position, last);
+        assert_eq!(next.block_ticks[0].priority, TickPriority::Low);
+        assert_eq!(next.fluid_ticks.len(), 1);
+        assert_eq!(next.fluid_ticks[0].position, last);
+        assert!(!level.chunks_with_scheduled_ticks.contains(&origin));
+        level.shutdown().await;
+    }
 
     #[tokio::test]
     async fn cleaning_entity_chunk_keeps_it_cached_until_saved() {

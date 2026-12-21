@@ -4202,12 +4202,40 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             .client
             .java()
             .ok_or_else(|| wasmtime::Error::msg("Not a java player"))?;
-        if let Some(bytes) = crate::generated_packets::serialize_java_packet(
-            &packet,
-            pumpkin_data::packet::CURRENT_MC_VERSION,
-        ) {
-            client.try_enqueue_packet_data(bytes);
-        }
+        use pumpkin::plugin::java_packets::ClientboundPacket;
+        let bytes = match &packet {
+            ClientboundPacket::CPlaceGhostRecipe(_) => {
+                let recipes = player
+                    .world()
+                    .server
+                    .upgrade()
+                    .ok_or_else(|| wasmtime::Error::msg("Server unavailable for recipe lookup"))?
+                    .recipe_manager
+                    .get_dynamic_recipes_internal();
+                crate::generated_packets::serialize_java_packet_with_recipes(
+                    &packet,
+                    client.version.load(),
+                    &recipes,
+                )
+                .ok_or_else(|| wasmtime::Error::msg("Unknown, ambiguous or invalid ghost recipe"))?
+            }
+            ClientboundPacket::CRecipeBookAdd(_) => {
+                crate::generated_packets::serialize_java_packet(&packet, client.version.load())
+                    .ok_or_else(|| {
+                        wasmtime::Error::msg("Unsupported recipe book data for WIT 0.2")
+                    })?
+            }
+            _ => {
+                let Some(bytes) = crate::generated_packets::serialize_java_packet(
+                    &packet,
+                    pumpkin_data::packet::CURRENT_MC_VERSION,
+                ) else {
+                    return Ok(());
+                };
+                bytes
+            }
+        };
+        client.try_enqueue_packet_data(bytes);
         Ok(())
     }
 

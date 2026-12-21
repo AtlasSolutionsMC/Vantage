@@ -17,7 +17,7 @@ use pumpkin_data::{item_stack::ItemStack, screen::WindowType};
 use crate::{
     player::player_inventory::PlayerInventory,
     screen_handler::{InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour, ScreenProperty},
-    slot::NormalSlot,
+    slot::{NormalSlot, Slot},
     window_property::PropertyDelegate,
 };
 
@@ -192,6 +192,60 @@ impl GenericContainerScreenHandler {
     }
 }
 
+impl GenericContainerScreenHandler {
+    /// Move items into a normal slot under its inventory's write lock.
+    fn insert_into_slot(slot: &dyn Slot, stack: &mut ItemStack, allow_empty: bool) {
+        if stack.is_empty() || !slot.can_insert(stack) {
+            return;
+        }
+        let max = slot.get_max_item_count_for_stack(stack);
+        let inventory = slot.get_inventory();
+        let mut moved = 0;
+        let changed = inventory.update_stack(slot.get_index(), &mut |target| {
+            if target.is_empty() {
+                if !allow_empty {
+                    return false;
+                }
+                moved = max.min(stack.item_count);
+                *target = stack.copy_with_count(moved);
+            } else {
+                // A concurrent deposit may have filled an empty slot since the merge pass.
+                if !target.are_items_and_components_equal(stack) {
+                    return false;
+                }
+                moved = max.saturating_sub(target.item_count).min(stack.item_count);
+                if moved == 0 {
+                    return false;
+                }
+                target.increment(moved);
+            }
+            moved != 0
+        });
+        if changed {
+            stack.decrement(moved);
+            slot.mark_dirty();
+        }
+    }
+
+    fn transfer_to_slots(&self, stack: &mut ItemStack, start: usize, end: usize, reverse: bool) {
+        for allow_empty in [false, true] {
+            for offset in 0..(end - start) {
+                if stack.is_empty() {
+                    return;
+                }
+                let index = if reverse {
+                    end - 1 - offset
+                } else {
+                    start + offset
+                };
+                if self.behaviour.can_put_in_slot(index) {
+                    Self::insert_into_slot(self.behaviour.slots[index].as_ref(), stack, allow_empty);
+                }
+            }
+        }
+    }
+}
+
 impl ScreenHandler for GenericContainerScreenHandler {
     fn as_any(&self) -> &dyn Any {
         self
@@ -220,38 +274,53 @@ impl ScreenHandler for GenericContainerScreenHandler {
     ///
     /// - From container: Move to player inventory (end first)
     /// - From player inventory: Move to container (start first)
-    fn quick_move(&mut self, _player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
-        let mut stack_left = ItemStack::EMPTY.clone();
-        // Assuming bounds check passed for slot_index by caller or within quick_move spec
-        let slot = self.get_behaviour().slots[slot_index as usize].clone();
-
-        if slot.has_stack() {
-            let mut slot_stack = slot.get_stack();
-            stack_left = slot_stack.clone();
-
-            if slot_index < i32::from(self.rows * 9) {
-                // Move from inventory to player area (end)
-                if !self.insert_item(
-                    &mut slot_stack,
-                    (self.rows * 9).into(),
-                    self.get_behaviour().slots.len() as i32,
-                    true,
-                ) {
-                    return ItemStack::EMPTY.clone();
-                }
-            } else if !self.insert_item(&mut slot_stack, 0, (self.rows * 9).into(), false) {
-                // Move from player area to inventory (start)
-                return ItemStack::EMPTY.clone();
-            }
-
-            // Check the resulting state of the slot stack after insert_item
-            if slot_stack.is_empty() {
-                slot.set_stack(ItemStack::EMPTY.clone());
-            } else {
-                slot.set_stack(slot_stack);
-            }
+    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
+        let Some(slot) = usize::try_from(slot_index)
+            .ok()
+            .and_then(|index| self.behaviour.slots.get(index))
+            .cloned()
+        else {
+            return ItemStack::EMPTY.clone();
+        };
+        if self.is_spectator {
+            return ItemStack::EMPTY.clone();
         }
 
-        stack_left
+        // Reserve the source before changing any destination. Different viewers
+        // have separate menus but share the underlying container inventory.
+        let mut remaining = slot.take_stack(u8::MAX);
+        if remaining.is_empty() {
+            return ItemStack::EMPTY.clone();
+        }
+        slot.mark_dirty();
+        let original = remaining.clone();
+        let container_size = usize::from(self.rows) * usize::from(self.columns);
+        if (slot_index as usize) < container_size {
+            self.transfer_to_slots(
+                &mut remaining,
+                container_size,
+                self.behaviour.slots.len(),
+                true,
+            );
+        } else {
+            self.transfer_to_slots(&mut remaining, 0, container_size, false);
+        }
+        let moved = remaining.item_count != original.item_count;
+        if !remaining.is_empty() {
+            // A second viewer may already have filled the source. Restore what
+            // fits there and safely return any remainder to this player.
+            Self::insert_into_slot(slot.as_ref(), &mut remaining, true);
+            Self::insert_into_slot(slot.as_ref(), &mut remaining, false);
+            if !remaining.is_empty() {
+                player
+                    .get_inventory()
+                    .offer_or_drop_stack(remaining, player);
+            }
+        }
+        if moved {
+            original
+        } else {
+            ItemStack::EMPTY.clone()
+        }
     }
 }

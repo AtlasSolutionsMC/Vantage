@@ -785,6 +785,8 @@ impl MobEntity {
     pub(crate) fn finish_removal(&self, mob: &dyn Mob) {
         if !self.removal_cleanup_done.swap(true, Ordering::AcqRel) {
             self.clear_brain_memories();
+            self.goals_selector.discard();
+            self.target_selector.discard();
             mob.on_removed();
         }
     }
@@ -797,15 +799,22 @@ impl MobEntity {
 
     fn process_brain_memory_clear(&self) {
         while self.brain_memory_clear_requested.load(Ordering::Acquire) {
-            let mut brain = match self.brain.try_lock() {
+            let mut slot = match self.brain.try_lock() {
                 Ok(brain) => brain,
                 Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            let Some(brain) = brain.as_mut() else {
+            if self.removal_cleanup_done.load(Ordering::Acquire) {
+                self.take_brain_memory_clear_request();
+                // Behaviors can also own entity references outside the memory store.
+                let retired = slot.take();
+                drop(slot);
+                drop(retired);
                 return;
-            };
-            if self.take_brain_memory_clear_request() {
+            }
+            if self.take_brain_memory_clear_request()
+                && let Some(brain) = slot.as_mut()
+            {
                 brain.clear_memories();
             }
         }
@@ -843,7 +852,7 @@ impl MobEntity {
     }
 
     pub fn with_brain<R>(&self, mob: &dyn Mob, callback: impl FnOnce(&mut Brain) -> R) -> R {
-        let result = {
+        let (result, retired) = {
             let mut slot = self
                 .brain
                 .lock()
@@ -852,18 +861,32 @@ impl MobEntity {
             if self.take_brain_memory_clear_request() {
                 brain.clear_memories();
             }
-            callback(brain)
+            let result = callback(brain);
+            // Removal can occur inside the callback while the brain lock is held.
+            let retired = self
+                .removal_cleanup_done
+                .load(Ordering::Acquire)
+                .then(|| slot.take())
+                .flatten();
+            (result, retired)
         };
+        drop(retired);
         self.process_brain_memory_clear();
         result
     }
 
     /// Installs an already built brain, such as one restored from saved memories.
     pub fn set_brain(&self, brain: Brain) {
-        *self
+        let mut slot = self
             .brain
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(brain);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.removal_cleanup_done.load(Ordering::Acquire) {
+            drop(slot);
+            return;
+        }
+        *slot = Some(brain);
+        drop(slot);
         self.process_brain_memory_clear();
     }
 
@@ -1589,17 +1612,10 @@ impl MobEntity {
             return;
         }
 
-        if (**entity.custom_name.load()).is_some() {
-            return;
-        }
-
-        // Mobs like a converting zombie villager refuse to despawn (`removeWhenFarAway`).
-        if !mob.remove_when_far_away(nearest_dist_sq) {
-            return;
-        }
-
         let despawn_distance = f64::from(entity.entity_type.category.despawn_distance);
-        if nearest_dist_sq > despawn_distance * despawn_distance {
+        if nearest_dist_sq > despawn_distance * despawn_distance
+            && mob.remove_when_far_away(nearest_dist_sq)
+        {
             mob.get_entity().remove();
             return;
         }
@@ -1607,6 +1623,7 @@ impl MobEntity {
         if self.living_entity.no_action_time.load(Relaxed) > RANDOM_DESPAWN_IDLE_TICKS
             && mob.get_random().random_range(0..RANDOM_DESPAWN_CHANCE) == 0
             && nearest_dist_sq > no_despawn_distance * no_despawn_distance
+            && mob.remove_when_far_away(nearest_dist_sq)
         {
             mob.get_entity().remove();
         }

@@ -123,10 +123,66 @@ impl ObserverBlock {
         let opposite_facing_pos = block_pos.offset(facing.opposite().to_offset());
 
         world.update_neighbor(&opposite_facing_pos, block);
-        world.update_neighbors(&opposite_facing_pos, Some(facing));
+        world.update_block_neighbors_at(&opposite_facing_pos, block, Some(facing));
     }
 
     fn schedule_tick(world: &World, block_pos: &BlockPos) {
         world.schedule_block_tick(&Block::OBSERVER, *block_pos, 2, TickPriority::Normal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn watched_face_queues_one_delayed_pulse() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(8, 64, 8);
+        let props = ObserverLikeProperties::default(&Block::OBSERVER);
+        let state_id = props.to_state_id(&Block::OBSERVER);
+        world.set_block_state(
+            &pos,
+            state_id,
+            BlockFlags::NOTIFY_LISTENERS | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        let facing = props.facing.to_block_direction();
+        let notify = |direction: pumpkin_data::BlockDirection| {
+            let neighbor = pos.offset(direction.to_offset());
+            ObserverBlock.get_state_for_neighbor_update(GetStateForNeighborUpdateArgs {
+                world: &world,
+                block: &Block::OBSERVER,
+                state_id: world.get_block_state_id(&pos),
+                position: &pos,
+                direction,
+                neighbor_position: &neighbor,
+                neighbor_state_id: world.get_block_state_id(&neighbor),
+            });
+        };
+        notify(facing.opposite());
+        assert!(!world.is_block_tick_scheduled(&pos, &Block::OBSERVER));
+        notify(facing);
+        world.tick_chunks();
+        assert!(!ObserverLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
+        notify(facing);
+        world.tick_chunks();
+        assert!(ObserverLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
+        notify(facing);
+        world.tick_chunks();
+        assert!(ObserverLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
+        world.tick_chunks();
+        assert!(!ObserverLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
+        world.tick_chunks();
+        assert!(!world.is_block_tick_scheduled(&pos, &Block::OBSERVER));
+        world.level.shutdown().await;
+        Ok(())
     }
 }

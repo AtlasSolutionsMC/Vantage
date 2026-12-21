@@ -1,4 +1,5 @@
 pub mod absorption;
+pub mod bad_omen;
 pub mod freezing;
 pub mod heal_or_harm;
 pub mod hunger;
@@ -60,6 +61,7 @@ pub trait MobEffect: Send + Sync {
 }
 
 pub static ABSORPTION: absorption::AbsorptionMobEffect = absorption::AbsorptionMobEffect;
+pub static BAD_OMEN: bad_omen::BadOmenMobEffect = bad_omen::BadOmenMobEffect;
 pub static INSTANT_HEALTH: heal_or_harm::HealOrHarmMobEffect = heal_or_harm::HealOrHarmMobEffect {
     effect_type: &StatusEffect::INSTANT_HEALTH,
 };
@@ -82,6 +84,8 @@ pub static WIND_CHARGED: wind_charged::WindChargedMobEffect = wind_charged::Wind
 pub fn get_mob_effect(effect: &'static StatusEffect) -> Option<&'static dyn MobEffect> {
     if effect == &StatusEffect::ABSORPTION {
         Some(&ABSORPTION)
+    } else if effect == &StatusEffect::BAD_OMEN {
+        Some(&BAD_OMEN)
     } else if effect == &StatusEffect::INSTANT_HEALTH {
         Some(&INSTANT_HEALTH)
     } else if effect == &StatusEffect::INSTANT_DAMAGE {

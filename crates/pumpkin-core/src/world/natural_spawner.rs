@@ -67,11 +67,6 @@ impl MobCounts {
     }
 
     #[inline]
-    pub fn remove(&self, category: &'static MobCategory) {
-        self.0[category.id].fetch_sub(1, Relaxed);
-    }
-
-    #[inline]
     pub fn can_spawn(&self, category: &'static MobCategory) -> bool {
         self.0[category.id].load(Relaxed) < category.max
     }
@@ -227,20 +222,6 @@ impl LocalMobCapCalculator {
         }
     }
 
-    pub fn remove_mob(
-        &self,
-        chunk_pos: Vector2<i32>,
-        world: &World,
-        category: &'static MobCategory,
-    ) {
-        let players = self.get_players_near(world, chunk_pos);
-        for &player in players.iter() {
-            if let Some(count) = self.player_mob_counts.get(&player) {
-                count.remove(category);
-            }
-        }
-    }
-
     pub fn can_spawn(
         &self,
         category: &'static MobCategory,
@@ -306,18 +287,6 @@ impl PotentialCalculator {
         }
     }
 
-    pub fn remove_charge(&self, pos: &BlockPos, charge: f64) {
-        if charge != 0.0 {
-            let mut charges = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(idx) = charges.iter().position(|c| c.0 == *pos && c.1 == charge) {
-                charges.swap_remove(idx);
-            }
-        }
-    }
-
     pub fn get_potential_energy_change(&self, pos: &BlockPos, charge: f64) -> f64 {
         if charge == 0.0 {
             return 0.0;
@@ -378,18 +347,11 @@ impl SpawnState {
         self.spawnable_chunk_count = count;
     }
 
-    pub fn add_entity(&self, world: &World, entity: &dyn EntityBase) {
-        if let Some(mob) = entity.get_mob()
-            && (mob.get_mob_entity().persistence_required.load(Relaxed)
-                || mob.requires_custom_persistence())
-        {
-            return;
-        }
+    /// Vanilla charges each successful natural spawn to the chunk being processed,
+    /// even when the pack position crosses a chunk boundary.
+    fn after_spawn(&self, world: &World, entity: &dyn EntityBase, source_chunk: Vector2<i32>) {
         let base_entity = entity.get_entity();
         let entity_type = base_entity.entity_type;
-        if entity_type.category == &MobCategory::MISC {
-            return;
-        }
         let entity_pos = base_entity.block_pos.load();
         if let Some(cost) = world
             .environment_attributes()
@@ -397,43 +359,9 @@ impl SpawnState {
         {
             self.spawn_potential.add_charge(&entity_pos, cost.charge);
         }
-        if entity.get_mob().is_some() || entity_type.mob {
-            self.local_mob_cap_calculator.add_mob(
-                base_entity.chunk_pos.load(),
-                world,
-                entity_type.category,
-            );
-        }
+        self.local_mob_cap_calculator
+            .add_mob(source_chunk, world, entity_type.category);
         self.mob_category_counts.add(entity_type.category);
-    }
-
-    pub fn remove_entity(&self, world: &World, entity: &dyn EntityBase) {
-        if let Some(mob) = entity.get_mob()
-            && (mob.get_mob_entity().persistence_required.load(Relaxed)
-                || mob.requires_custom_persistence())
-        {
-            return;
-        }
-        let base_entity = entity.get_entity();
-        let entity_type = base_entity.entity_type;
-        if entity_type.category == &MobCategory::MISC {
-            return;
-        }
-        let entity_pos = base_entity.block_pos.load();
-        if let Some(cost) = world
-            .environment_attributes()
-            .get_natural_mob_spawn_cost(entity_type, &entity_pos)
-        {
-            self.spawn_potential.remove_charge(&entity_pos, cost.charge);
-        }
-        if entity.get_mob().is_some() || entity_type.mob {
-            self.local_mob_cap_calculator.remove_mob(
-                base_entity.chunk_pos.load(),
-                world,
-                entity_type.category,
-            );
-        }
-        self.mob_category_counts.remove(entity_type.category);
     }
 
     pub fn new(
@@ -914,19 +842,19 @@ pub fn spawn_category_for_position(
                     if is_valid_for_mob {
                         group_data =
                             finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
-                        cluster_size += 1;
-                        group_size += 1;
-                        let max_group_size_reached = entity
-                            .get_mob()
-                            .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
-                        entity.init_data_tracker();
-                        world.spawn_entity_non_save(entity);
-                        if cluster_size >= entity_type.limit_per_chunk {
-                            return;
-                        }
+                        if spawn_natural_creature(world, spawn_state, &entity, *chunk_pos) {
+                            cluster_size += 1;
+                            group_size += 1;
+                            let max_group_size_reached = entity
+                                .get_mob()
+                                .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
+                            if cluster_size >= entity_type.limit_per_chunk {
+                                return;
+                            }
 
-                        if max_group_size_reached {
-                            break;
+                            if max_group_size_reached {
+                                break;
+                            }
                         }
                     }
                 }
@@ -935,6 +863,22 @@ pub fn spawn_category_for_position(
             ll += 1;
         }
     }
+}
+
+/// Fire the spawn events before charging the natural-spawn budget.
+fn spawn_natural_creature(
+    world: &Arc<World>,
+    state: &SpawnState,
+    entity: &Arc<dyn EntityBase>,
+    source_chunk: Vector2<i32>,
+) -> bool {
+    use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
+
+    if !world.spawn_creature(entity.clone(), CreatureSpawnReason::Natural, None) {
+        return false;
+    }
+    state.after_spawn(world, entity.as_ref(), source_chunk);
+    true
 }
 
 #[must_use]
@@ -957,7 +901,15 @@ pub fn is_right_distance_to_player_and_spawn_point(
     chunk_pos: &Vector2<i32>,
     nearest_player_distance_sq: f64,
 ) -> bool {
-    if nearest_player_distance_sq <= 576.0 {
+    if nearest_player_distance_sq <= 576.0 || !world.is_in_build_limit(*pos) {
+        return false;
+    }
+
+    let chunk_x = get_section_cord(pos.0.x);
+    let chunk_z = get_section_cord(pos.0.z);
+    let target_chunk = Vector2::new(chunk_x, chunk_z);
+    // Pack walks can cross into an active chunk whose block data has not loaded yet.
+    if !world.level.is_chunk_loaded(&target_chunk) {
         return false;
     }
 
@@ -971,9 +923,6 @@ pub fn is_right_distance_to_player_and_spawn_point(
         }
     }
 
-    let chunk_x = get_section_cord(pos.0.x);
-    let chunk_z = get_section_cord(pos.0.z);
-    let target_chunk = Vector2::new(chunk_x, chunk_z);
     target_chunk == *chunk_pos
         || (world
             .active_chunks
@@ -1329,6 +1278,200 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_spawns_respect_cancellation_and_charge_the_source_chunk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::{java_sound_recipient, server};
+        use crate::plugin::{
+            BoxFuture, EventPriority, EventRwHandler,
+            api::events::entity::creature_spawn::CreatureSpawnEvent,
+        };
+        use crate::server::Server;
+        use pumpkin_data::dimension::Dimension;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct SpawnGate {
+            cancel: AtomicBool,
+            calls: AtomicUsize,
+        }
+        impl EventRwHandler<CreatureSpawnEvent> for SpawnGate {
+            fn handle<'a>(
+                &'a self,
+                _: &'a Arc<Server>,
+                event: &'a mut CreatureSpawnEvent,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    assert_eq!(event.spawn_reason, "natural");
+                    self.calls.fetch_add(1, Relaxed);
+                    event.cancelled = self.cancel.load(Relaxed);
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "Spawner")?;
+        player.get_entity().set_pos(Vector3::new(1.0, 64.0, 0.0));
+        player.gamemode.store(GameMode::Spectator);
+        let spectator_state = SpawnState::new(289, &world.entities, &world);
+        assert_eq!(
+            spectator_state
+                .local_mob_cap_calculator
+                .nearest_player_distance_sq(&world, 128.5, 64.0, 0.5),
+            None
+        );
+        assert!(!spectator_state.can_spawn_for_category_local(
+            &world,
+            &MobCategory::MONSTER,
+            Vector2::new(7, 0)
+        ));
+        player.gamemode.store(GameMode::Creative);
+        let state = SpawnState::new(289, &world.entities, &world);
+        let source = Vector2::new(7, 0);
+        let target = Vector2::new(8, 0);
+        let mob = from_type(
+            &EntityType::ZOMBIE,
+            Vector3::new(128.5, 64.0, 0.5),
+            &world,
+            Uuid::new_v4(),
+        );
+        let gate = Arc::new(SpawnGate {
+            cancel: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        server
+            .plugin_manager
+            .register_blocking(gate.clone(), EventPriority::Normal, None);
+        assert!(!spawn_natural_creature(&world, &state, &mob, source));
+        assert!(world.get_entity_by_id(mob.get_entity().entity_id).is_none());
+        assert_eq!(
+            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            0
+        );
+        gate.cancel.store(false, Relaxed);
+        assert!(spawn_natural_creature(&world, &state, &mob, source));
+        assert_eq!(gate.calls.load(Relaxed), 2);
+        assert_eq!(
+            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        let counts = &state.local_mob_cap_calculator.player_mob_counts;
+        assert_eq!(
+            counts
+                .get(&player.entity_id())
+                .ok_or("missing source count")?
+                .0[0]
+                .load(Relaxed),
+            1
+        );
+        assert!(
+            state
+                .local_mob_cap_calculator
+                .get_players_near(&world, target)
+                .is_empty()
+        );
+        let other = from_type(
+            &EntityType::ZOMBIE,
+            Vector3::new(4.0, 64.0, 0.0),
+            &world,
+            Uuid::new_v4(),
+        );
+        assert!(world.add_entity_silent(other));
+        let persistent = from_type(
+            &EntityType::ZOMBIE,
+            Vector3::new(5.0, 64.0, 0.0),
+            &world,
+            Uuid::new_v4(),
+        );
+        persistent
+            .get_mob()
+            .ok_or("missing mob")?
+            .get_mob_entity()
+            .set_persistence_required();
+        assert!(world.add_entity_silent(persistent));
+        world.remove_entity(mob.as_ref());
+        // The current cycle keeps its snapshot, including successful natural spawns.
+        assert_eq!(
+            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        let next_cycle = SpawnState::new(289, &world.entities, &world);
+        assert_eq!(
+            next_cycle.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        world.set_difficulty(Difficulty::Peaceful);
+        assert!(!check_spawn_rules(
+            &EntityType::ZOMBIE,
+            world.as_ref(),
+            &BlockPos::new(4, 64, 0),
+            false,
+            EntitySpawnReason::Natural,
+        ));
+        let mut info = (**world.level_info.load()).clone();
+        info.game_rules.spawn_mobs = false;
+        world.level_info.store(Arc::new(info));
+        world.tick_chunks();
+        assert_eq!(
+            world.spawn_state.load().mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1,
+            "the next tick rebuilds the budget from live nonpersistent mobs"
+        );
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn despawn_uses_non_spectator_players_and_explicit_persistence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support::{java_sound_recipient, server};
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::text::TextComponent;
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "Observer")?;
+        player.get_entity().set_pos(Vector3::new(129.0, 64.0, 0.0));
+        player.gamemode.store(GameMode::Spectator);
+        let make_mob = || {
+            let mob = from_type(
+                &EntityType::ZOMBIE,
+                Vector3::new(0.0, 64.0, 0.0),
+                &world,
+                Uuid::new_v4(),
+            );
+            assert!(world.add_entity_silent(mob.clone()));
+            mob
+        };
+        let named = make_mob();
+        named.set_custom_name(TextComponent::text("Command name"));
+        let mob = named.get_mob().ok_or("missing mob")?;
+        mob.get_mob_entity().check_despawn(mob);
+        assert!(!named.get_entity().is_removed());
+        player.gamemode.store(GameMode::Creative);
+        mob.get_mob_entity().check_despawn(mob);
+        assert!(
+            named.get_entity().is_removed(),
+            "a custom name alone does not set persistence"
+        );
+
+        let persistent = make_mob();
+        let mob = persistent.get_mob().ok_or("missing persistent mob")?;
+        let body = mob.get_mob_entity();
+        body.set_persistence_required();
+        body.living_entity.no_action_time.store(700, Relaxed);
+        body.check_despawn(mob);
+        assert!(!persistent.get_entity().is_removed());
+        assert_eq!(body.living_entity.no_action_time.load(Relaxed), 700);
+        player.get_entity().set_pos(Vector3::new(31.0, 64.0, 0.0));
+        body.check_despawn(mob);
+        assert_eq!(body.living_entity.no_action_time.load(Relaxed), 0);
+        server.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn wolf_pack_uses_first_spawn_biome_before_chunk_load()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1397,6 +1540,8 @@ mod tests {
     #[tokio::test]
     async fn pack_crossing_into_a_neighbor_requires_the_whole_chunk_inside_the_border()
     -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_world::chunk::ChunkData;
+
         let folder = tempfile::tempdir()?;
         let world = crate::entity::ai::test_support::world(&folder);
         let pos = BlockPos::new(96, 64, 0);
@@ -1409,7 +1554,18 @@ mod tests {
         world.worldborder.lock().map_err(|_| "border")?.new_diameter = 200.0;
         assert!(!allowed());
         world.worldborder.lock().map_err(|_| "border")?.new_diameter = 224.0;
+        assert!(!allowed(), "an active chunk may still be loading");
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(6, 0));
         assert!(allowed());
+        assert!(!is_right_distance_to_player_and_spawn_point(
+            &world,
+            &BlockPos::new(96, world.get_top_y() + 1, 0),
+            &Vector2::new(5, 0),
+            625.0
+        ));
         world.level.shutdown().await;
         Ok(())
     }
@@ -1419,11 +1575,17 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::world_in_dimension;
         use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::chunk::ChunkData;
 
         let folder = tempfile::tempdir()?;
         let world = world_in_dimension(&folder, Dimension::THE_NETHER.clone());
         let mut info = (**world.level_info.load()).clone();
         let pos = BlockPos::new(info.spawn_x, info.spawn_y, info.spawn_z);
+        let chunk = pos.chunk_position();
+        world
+            .level
+            .loaded_chunks
+            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
         let allowed = || {
             is_right_distance_to_player_and_spawn_point(&world, &pos, &pos.chunk_position(), 625.0)
         };

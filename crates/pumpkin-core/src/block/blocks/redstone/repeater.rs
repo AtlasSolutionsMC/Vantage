@@ -244,3 +244,64 @@ impl RepeaterBlock {
         Self::get_max_input_level_sides(self, world, pos, state_id, block, true) > 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn repeater_preserves_a_short_input_pulse_after_its_delay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(8, 64, 8);
+        let props = RepeaterProperties {
+            facing: HorizontalFacing::North,
+            delay: 2,
+            locked: false,
+            powered: false,
+        };
+        chunk.set_block_absolute_y(8, 63, 8, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(8, 64, 8, props.to_state_id(&Block::REPEATER));
+        chunk.set_block_absolute_y(8, 64, 7, Block::REDSTONE_BLOCK.default_state.id);
+        let notify = || {
+            BlockBehaviour::on_neighbor_update(
+                &RepeaterBlock,
+                OnNeighborUpdateArgs {
+                    world: &world,
+                    block: &Block::REPEATER,
+                    position: &pos,
+                    source_block: &Block::REDSTONE_BLOCK,
+                    notify: true,
+                },
+            );
+        };
+        let powered = || RepeaterProperties::from_state_id(world.get_block_state_id(&pos)).powered;
+        notify();
+        assert!(world.is_block_tick_scheduled(&pos, &Block::REPEATER));
+        chunk.set_block_absolute_y(8, 64, 7, Block::AIR.default_state.id);
+        notify();
+        for _ in 0..3 {
+            world.tick_chunks();
+            assert!(!powered());
+        }
+        world.tick_chunks();
+        assert!(powered());
+        for _ in 0..3 {
+            world.tick_chunks();
+            assert!(powered());
+        }
+        world.tick_chunks();
+        assert!(!powered());
+        world.level.shutdown().await;
+        Ok(())
+    }
+}

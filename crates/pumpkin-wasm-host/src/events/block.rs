@@ -341,9 +341,15 @@ impl ToFromWasmEvent for BlockIgniteEvent {
         Self {
             block_pos: from_wasm_block_position(data.block_pos),
             igniting_block: &pumpkin_data::Block::FIRE,
+            igniting_entity_id: None,
             player: None,
             cancelled: data.cancelled,
         }
+    }
+
+    fn apply_wasm_event(&mut self, data: Self::Wit, _state: &mut PluginHostState) {
+        self.block_pos = from_wasm_block_position(data.block_pos);
+        self.cancelled = data.cancelled;
     }
 }
 
@@ -1439,5 +1445,32 @@ impl ToFromWasmEvent for VaultDisplayItemEvent {
 
     fn from_wasm_event(_data: Self::Wit, _state: &mut PluginHostState) -> Self {
         panic!("Cannot construct VaultDisplayItemEvent from WASM");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockIgniteEvent, ToFromWasmEvent};
+    use crate::{
+        events::to_wasm_block_position, pumpkin::plugin::event::BlockIgniteEvent as WitIgnite,
+        state::PluginHostState,
+    };
+    use pumpkin_data::Block;
+    use pumpkin_util::math::position::BlockPos;
+
+    #[test]
+    fn wasm_ignite_update_preserves_native_source() {
+        let mut event = BlockIgniteEvent::new(BlockPos::new(1, 2, 3), &Block::STONE, None);
+        event.igniting_entity_id = Some(42);
+        let position = BlockPos::new(4, 5, 6);
+        let data = WitIgnite {
+            block_pos: to_wasm_block_position(position),
+            cancelled: true,
+        };
+        event.apply_wasm_event(data, &mut PluginHostState::new());
+        assert_eq!(event.block_pos, position);
+        assert!(event.cancelled);
+        assert_eq!(event.igniting_entity_id, Some(42));
+        assert!(std::ptr::eq(event.igniting_block, &Block::STONE));
     }
 }

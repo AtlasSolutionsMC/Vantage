@@ -951,8 +951,8 @@ impl Server {
         {
             error!("Failed to save level.dat for {name}: {err}");
         }
-        // Break the Level-to-World reference after the last unload callback.
-        world_to_unload.level.world_portal.store(Arc::new(None));
+        // Release world ownership only after the last unload callback and save.
+        world_to_unload.release_entity_registries();
 
         self.worlds.rcu(|w_list| {
             let mut new_list = (**w_list).clone();
@@ -1019,10 +1019,12 @@ impl Server {
         let dynamic_recipes = self.recipe_manager.get_dynamic_recipes_internal();
         for player in self.get_all_players() {
             if let crate::net::ClientPlatform::Java(java_client) = player.client.as_ref() {
-                let add_packet = pumpkin_protocol::java::client::play::CRecipeBookAdd::new(
+                let (known, highlighted) = player.recipe_book_display_ids(&dynamic_recipes);
+                let add_packet = pumpkin_protocol::java::client::play::CRecipeBookAdd::selected(
                     true,
                     &dynamic_recipes,
-                );
+                    &known,
+                ).with_highlights(&highlighted);
                 if let Ok(data) = java_client.serialize_packet(&add_packet) {
                     java_client.try_enqueue_packet(data);
                 }
@@ -1506,6 +1508,33 @@ impl Server {
         debug!("Awaiting tasks for server");
         self.tasks.wait().await;
         debug!("Done awaiting tasks for server");
+
+        // Network tasks normally disconnect their players before returning. Simulated
+        // players and any remaining sessions have no task to perform that cleanup.
+        let mut players = self.get_all_players();
+        players.extend(self.players.load().iter().cloned());
+        let mut seen = FxHashSet::default();
+        for player in players {
+            if !seen.insert(Arc::as_ptr(&player) as usize) {
+                continue;
+            }
+            let world = player.world();
+            let still_registered = world
+                .get_online_player_by_uuid(player.gameprofile.id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &player));
+            if still_registered {
+                player.remove().await;
+                if player.client.should_persist_player_data()
+                    && let Some(server) = world.server.upgrade()
+                {
+                    player.save_on_disconnect(&server).await;
+                }
+                self.remove_player(&player);
+            } else {
+                self.forget_player(&player);
+                player.client.clear_player();
+            }
+        }
 
         info!("Starting worlds");
         for world in self.worlds.load().iter() {

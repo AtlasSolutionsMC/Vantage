@@ -130,6 +130,61 @@ impl BlockEntity for DispenserBlockEntity {
 }
 
 impl DispenserBlockEntity {
+    /// Reserve one item without hiding the rest of the stack during dispensing.
+    pub(crate) fn take_selected(&self, slot: usize, expected: &ItemStack) -> Option<ItemStack> {
+        let mut taken = None;
+        self.update_stack(slot, &mut |current| {
+            if current.is_empty() || !current.are_items_and_components_equal(expected) {
+                return false;
+            }
+            taken = Some(current.split(1));
+            true
+        });
+        if taken.is_some() {
+            self.mark_dirty();
+        }
+        taken
+    }
+
+    /// Restore the remainder without replacing a stack inserted during dispensing.
+    pub(crate) fn restore_selected(&self, slot: usize, stack: ItemStack) -> ItemStack {
+        if stack.is_empty() {
+            return stack;
+        }
+        let mut remaining = Some(stack);
+        let changed = self.update_stack(slot, &mut |current| {
+            if current.is_empty() {
+                let Some(stack) = remaining.take() else {
+                    return false;
+                };
+                *current = stack;
+                true
+            } else {
+                let Some(stack) = remaining.as_mut() else {
+                    return false;
+                };
+                if !current.are_items_and_components_equal(stack) {
+                    return false;
+                }
+                let count = stack.item_count.min(
+                    current
+                        .get_max_stack_size()
+                        .saturating_sub(current.item_count),
+                );
+                current.increment(count);
+                stack.decrement(count);
+                if stack.is_empty() {
+                    remaining = None;
+                }
+                count > 0
+            }
+        });
+        if changed {
+            self.mark_dirty();
+        }
+        remaining.unwrap_or_else(|| ItemStack::EMPTY.clone())
+    }
+
     pub const INVENTORY_SIZE: usize = 9;
     pub const ID: &'static str = "minecraft:dispenser";
 
@@ -240,5 +295,49 @@ impl Clearable for DispenserBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         items.fill_with(|| ItemStack::EMPTY.clone());
         self.mark_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::item::Item;
+
+    #[test]
+    fn dispensing_preserves_a_concurrent_slot_replacement() {
+        let dispenser = DispenserBlockEntity::new(BlockPos::new(0, 64, 0));
+        let selected = ItemStack::new(10, &Item::DIAMOND);
+        dispenser.set_stack(0, selected.clone());
+        let detached = dispenser.take_selected(0, &selected).unwrap();
+        assert_eq!(detached.item_count, 1);
+        assert_eq!(dispenser.get_stack(0).item_count, 9);
+        dispenser.set_stack(0, ItemStack::new(4, &Item::DIRT));
+        let remainder = dispenser.restore_selected(0, detached);
+        assert_eq!(remainder.item_count, 1);
+        assert_eq!(remainder.item.id, Item::DIAMOND.id);
+        assert_eq!(dispenser.get_stack(0).item.id, Item::DIRT.id);
+        assert_eq!(dispenser.get_stack(0).item_count, 4);
+    }
+
+    #[test]
+    fn unused_item_returns_to_its_selected_stack() {
+        let dispenser = DispenserBlockEntity::new(BlockPos::new(0, 64, 0));
+        let selected = ItemStack::new(10, &Item::DIAMOND);
+        dispenser.set_stack(3, selected.clone());
+        let detached = dispenser.take_selected(3, &selected).unwrap();
+        assert!(dispenser.restore_selected(3, detached).is_empty());
+        assert_eq!(dispenser.get_stack(3).item_count, 10);
+    }
+
+    #[test]
+    fn changed_selection_is_not_detached() {
+        let dispenser = DispenserBlockEntity::new(BlockPos::new(0, 64, 0));
+        dispenser.set_stack(0, ItemStack::new(3, &Item::DIRT));
+        assert!(
+            dispenser
+                .take_selected(0, &ItemStack::new(1, &Item::DIAMOND))
+                .is_none()
+        );
+        assert_eq!(dispenser.get_stack(0).item_count, 3);
     }
 }

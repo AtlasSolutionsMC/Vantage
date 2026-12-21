@@ -26,6 +26,15 @@ pub trait FlowingFluid: Send + Sync {
         self.flow(world).tick_delay
     }
 
+    fn get_spread_delay(
+        &self,
+        world: &World,
+        _pos: &BlockPos,
+        _new_state: FlowingFluidProperties,
+    ) -> u8 {
+        self.get_flow_speed(world)
+    }
+
     fn get_source(&self, falling: bool) -> FlowingFluidProperties {
         self.get_flowing(Level::L8, falling)
     }
@@ -47,6 +56,25 @@ pub trait FlowingFluid: Send + Sync {
     }
 
     fn can_convert_to_source(&self, world: &Arc<World>) -> bool;
+
+    /// Fire the flow event before either replacing or forming the destination block.
+    fn allow_flow(
+        &self,
+        world: &Arc<World>,
+        source: &BlockPos,
+        pos: &BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        let event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
+            world.clone(),
+            *source,
+            *pos,
+            Block::from_state_id(state),
+        );
+        world
+            .fire_block_event(pos, world.get_block(pos), event)
+            .is_some()
+    }
 
     /// Runs before a spreading fluid breaks a block.
     fn before_destroying_block(&self, _world: &Arc<World>, _pos: &BlockPos) {}
@@ -105,39 +133,44 @@ pub trait FlowingFluid: Send + Sync {
         };
         let is_source =
             current_fluid_state.level == Level::L8 && current_fluid_state.falling != Falling::True;
-        let state_for_spreading: FlowingFluidProperties;
-
         // Update state if non-source
-        if !is_source && !waterlogged {
+        let state_for_spreading = if !is_source && !waterlogged {
             let new_fluid_state = self.get_new_liquid(world, fluid, block_pos);
-
-            if let Some(new_state) = new_fluid_state {
-                let new_state_id = new_state.to_state_id(fluid);
-
-                if new_state_id != current_block_state_id {
-                    world.set_block_state(block_pos, new_state_id, BlockFlags::NOTIFY_ALL);
-
-                    // Schedule next tick for this position
-                    let tick_delay = self.get_flow_speed(world);
-                    world.schedule_fluid_tick(fluid, *block_pos, tick_delay, TickPriority::Normal);
-                }
-
-                // Use the new state for spreading
-                state_for_spreading = new_state;
-            } else {
-                if !waterlogged {
-                    world.set_block_state(
+            let new_state_id = new_fluid_state.map_or(Block::AIR.default_state.id, |state| {
+                state.to_state_id(fluid)
+            });
+            if new_state_id != current_block_state_id {
+                let delay =
+                    new_fluid_state.map(|state| self.get_spread_delay(world, block_pos, state));
+                let event = crate::plugin::api::events::block::fluid_level_change::FluidLevelChangeEvent::new(
+                    *block_pos, world.clone(), new_state_id,
+                );
+                let Some(event) = world.fire_block_event(block_pos, block, event) else {
+                    return;
+                };
+                if world
+                    .set_block_state_if(
                         block_pos,
-                        Block::AIR.default_state.id,
+                        event.new_state_id,
                         BlockFlags::NOTIFY_ALL,
-                    );
+                        |id| id == current_block_state_id,
+                    )
+                    .is_none()
+                {
+                    return;
                 }
-                return; // Don't spread if fluid is gone
+                if let Some(delay) = delay {
+                    world.schedule_fluid_tick(fluid, *block_pos, delay, TickPriority::Normal);
+                }
             }
+            let Some(new_state) = new_fluid_state else {
+                return;
+            };
+            new_state
         } else {
             // Sources use their current state
-            state_for_spreading = current_fluid_state;
-        }
+            current_fluid_state
+        };
 
         // Then, spread using the appropriate state
         self.try_flow(world, fluid, block_pos, &state_for_spreading);
@@ -158,12 +191,21 @@ pub trait FlowingFluid: Send + Sync {
         props: &FlowingFluidProperties,
     ) {
         let below_pos = block_pos.down();
-        let is_hole = physics::can_be_replaced(world.get_block(&below_pos));
+        let is_hole = physics::can_hold_fluid(world, &below_pos, fluid)
+            && physics::can_pass_through_wall(world, block_pos, BlockDirection::Down)
+            && physics::can_replace_fluid(world, &below_pos, fluid, BlockDirection::Down);
 
         // Try to flow down first
         if is_hole {
             let falling_props = self.get_flowing(Level::L8, true);
-            self.spread_to(world, fluid, &below_pos, falling_props);
+            self.spread_to(
+                world,
+                fluid,
+                block_pos,
+                &below_pos,
+                BlockDirection::Down,
+                falling_props,
+            );
 
             // Check if we should also spread to sides
             if props.level == Level::L8 && props.falling == Falling::False {
@@ -172,6 +214,14 @@ pub trait FlowingFluid: Send + Sync {
                     self.flow_to_sides(world, fluid, block_pos, props);
                 }
             }
+            return;
+        }
+
+        // A flowing column continues downward through existing fluid without
+        // spreading sideways at each level.
+        if (props.level != Level::L8 || props.falling != Falling::False)
+            && physics::is_water_hole(world, block_pos, fluid)
+        {
             return;
         }
 
@@ -197,6 +247,7 @@ pub trait FlowingFluid: Send + Sync {
             if self
                 .get_effective_props(fluid, neighbor_id)
                 .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False)
+                && physics::can_pass_through_wall(world, block_pos, direction)
             {
                 count += 1;
             }
@@ -243,6 +294,9 @@ pub trait FlowingFluid: Send + Sync {
             let Some(neighbor_props) = self.get_effective_props(fluid, neighbor_state_id) else {
                 continue;
             };
+            if !physics::can_pass_through_wall(world, block_pos, direction) {
+                continue;
+            }
 
             // Count horizontal non-falling sources for infinite source formation
             if neighbor_props.level == Level::L8 && neighbor_props.falling == Falling::False {
@@ -281,7 +335,9 @@ pub trait FlowingFluid: Send + Sync {
         let above_pos = block_pos.up();
         let above_state_id = world.get_block_state_id(&above_pos);
 
-        if self.has_fluid_at(fluid, above_state_id) {
+        if self.has_fluid_at(fluid, above_state_id)
+            && physics::can_pass_through_wall(world, block_pos, BlockDirection::Up)
+        {
             return Some(self.get_flowing(Level::L8, true));
         }
 
@@ -303,6 +359,7 @@ pub trait FlowingFluid: Send + Sync {
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
+        source: &BlockPos,
         pos: &BlockPos,
         new_props: FlowingFluidProperties,
     ) {
@@ -348,26 +405,40 @@ pub trait FlowingFluid: Send + Sync {
         }
 
         // Before the replaced block breaks, so a cancel leaves it in place.
-        // TODO: pass the source position as `from`, not the target.
         let replaced = Block::from_state_id(current_state_id);
-        let event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
-            world.clone(),
-            *pos,
-            *pos,
-            Block::from_state_id(state_id),
-        );
-        if world.fire_block_event(pos, replaced, event).is_none() {
+        if !self.allow_flow(world, source, pos, state_id) {
             return;
         }
-        // Replace non-fluid blocks
-        if self.get_effective_props(fluid, current_state_id).is_none()
+        if replaced.is_waterloggable() {
+            if fluid.matches_type(&Fluid::WATER) {
+                super::waterlog_block(world, pos, current_state_id);
+            }
+            return;
+        }
+        // A cancelled break, or a change made during its callbacks, must not
+        // be overwritten by the arriving fluid.
+        let replacement = if self.get_effective_props(fluid, current_state_id).is_none()
             && replaced.id != Block::AIR.id
         {
             self.before_destroying_block(world, pos);
-            world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
+            if world
+                .break_block(pos, None, BlockFlags::NOTIFY_ALL)
+                .is_none()
+            {
+                return;
+            }
+            Fluid::fluid_state_of(current_state_id).1.block_state_id
+        } else {
+            current_state_id
+        };
+        if world
+            .set_block_state_if(pos, state_id, BlockFlags::NOTIFY_ALL, |id| {
+                id == replacement
+            })
+            .is_none()
+        {
+            return;
         }
-
-        world.set_block_state(pos, state_id, BlockFlags::NOTIFY_ALL);
 
         // Check for infinite source formation after placing new fluid
         if self.can_convert_to_source(world) {
@@ -420,6 +491,7 @@ pub trait FlowingFluid: Send + Sync {
             if self
                 .get_effective_props(fluid, neighbor_state_id)
                 .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False)
+                && physics::can_pass_through_wall(world, pos, direction)
             {
                 source_count += 1;
             }
@@ -452,10 +524,12 @@ pub trait FlowingFluid: Send + Sync {
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
+        source: &BlockPos,
         pos: &BlockPos,
+        _direction: BlockDirection,
         props: FlowingFluidProperties,
     ) {
-        self.apply_spread(world, fluid, pos, props);
+        self.apply_spread(world, fluid, source, pos, props);
     }
 
     /// Spreads fluid horizontally to adjacent positions using pathfinding.
@@ -487,7 +561,7 @@ pub trait FlowingFluid: Send + Sync {
         {
             let side_pos = block_pos.offset(direction.to_offset());
 
-            self.spread_to(world, fluid, &side_pos, props);
+            self.spread_to(world, fluid, block_pos, &side_pos, direction, props);
         }
     }
 }

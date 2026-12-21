@@ -83,14 +83,23 @@ impl TrackTargetGoal {
         self.target_mob = target.map(Arc::downgrade);
     }
 
-    fn can_navigate_to_entity(&mut self, mob: &dyn Mob) -> bool {
+    fn can_navigate_to_entity(&mut self, mob: &dyn Mob, target: &dyn EntityBase) -> bool {
         self.check_can_navigate_cooldown = to_goal_ticks(10 + mob.get_random().random_range(0..5));
-        // TODO: after implementing path
-        // Path inside `can_start`, claim `TARGET` only afterwards: the selector runs
-        // `can_replace_all` -> `can_start` -> claim -> `start`, so a failed path must not evict revenge.
-        // No navigator lock earlier in the tick (`has_malus` callers must not hold it).
-        // Selectors are `mem::take`n during the AI tick: never lock them from a goal.
-        false
+        let mob_entity = mob.get_mob_entity();
+        let target_pos = target.get_entity().block_pos.load();
+        // Vanilla checks the last node, including partial paths that finish
+        // within 1.5 blocks horizontally of the target.
+        mob_entity
+            .navigator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .create_path(&mob_entity.living_entity, target_pos.0.to_f64(), 0)
+            .and_then(|path| path.get_end_node().map(|node| node.pos))
+            .is_some_and(|end| {
+                let dx = f64::from(end.0.x) - f64::from(target_pos.0.x);
+                let dz = f64::from(end.0.z) - f64::from(target_pos.0.z);
+                dx * dx + dz * dz <= 2.25
+            })
     }
 
     const fn remembers_visible_target(&mut self, has_line_of_sight: bool) -> bool {
@@ -132,7 +141,7 @@ impl TrackTargetGoal {
             }
 
             if self.can_navigate_flag == UNSET {
-                self.can_navigate_flag = if self.can_navigate_to_entity(mob) {
+                self.can_navigate_flag = if self.can_navigate_to_entity(mob, target) {
                     CAN_TRACK
                 } else {
                     CANNOT_TRACK
@@ -225,7 +234,81 @@ impl Goal for TrackTargetGoal {
 
 #[cfg(test)]
 mod tests {
-    use super::{TrackTargetGoal, to_goal_ticks};
+    use super::{Goal, TrackTargetGoal, to_goal_ticks};
+    use crate::entity::{
+        Entity,
+        ai::{target_predicate::TargetPredicate, test_support::world},
+        living::LivingEntity,
+        mob::{Mob, MobEntity},
+    };
+    use pumpkin_data::{Block, entity::EntityType};
+    use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+    use pumpkin_world::chunk::ChunkData;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    struct TestMob(MobEntity);
+
+    impl Mob for TestMob {
+        fn get_mob_entity(&self) -> &MobEntity {
+            &self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn reach_checks_use_the_path_endpoint_and_refresh_the_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block_absolute_y(x, 63, z, Block::STONE.default_state.id);
+            }
+        }
+        // A two-block-thick enclosure leaves the target's own cell open.
+        for x in 9..=13 {
+            for z in 6..=10 {
+                if (x, z) == (11, 8) {
+                    continue;
+                }
+                for y in 64..=69 {
+                    chunk.set_block_absolute_y(x, y, z, Block::STONE.default_state.id);
+                }
+            }
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(BlockPos::new(0, 64, 0).chunk_position(), chunk);
+        let mob = TestMob(MobEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.0, 8.5),
+            &EntityType::ZOMBIE,
+        )));
+        mob.0.living_entity.entity.on_ground.store(true, Relaxed);
+        let reachable = LivingEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(6.5, 64.0, 8.5),
+            &EntityType::COW,
+        ));
+        let enclosed = LivingEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(11.5, 64.0, 8.5),
+            &EntityType::COW,
+        ));
+        let predicate = TargetPredicate::create_attackable().ignore_visibility();
+        let mut goal = TrackTargetGoal::new(false, true);
+        assert!(goal.can_track(&mob, Some(&reachable), &predicate));
+        assert!(mob.0.navigator.lock().unwrap().is_idle());
+        // Vanilla caches the result until its short reach timer expires.
+        assert!(goal.can_track(&mob, Some(&enclosed), &predicate));
+        goal.start(&mob);
+        assert!(!goal.can_track(&mob, Some(&enclosed), &predicate));
+        goal.check_can_navigate_cooldown = 1;
+        assert!(!goal.can_track(&mob, Some(&enclosed), &predicate));
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn forgets_unseen_target_after_vanilla_memory_window() {

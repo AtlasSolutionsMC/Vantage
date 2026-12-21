@@ -247,9 +247,13 @@ impl PlayerInventory {
 
         if self_stack.is_empty() {
             *self_stack = stack.copy_with_count(0);
+        } else if !self_stack.are_items_and_components_equal(&stack) {
+            return stack.item_count as usize;
         }
 
-        let count_left = self_stack.get_max_stack_size() - self_stack.item_count;
+        let count_left = self_stack
+            .get_max_stack_size()
+            .saturating_sub(self_stack.item_count);
         let count_min = stack_count.min(count_left);
 
         if count_min != 0 {
@@ -486,9 +490,15 @@ impl PlayerInventory {
                 break;
             }
 
-            let items_fit =
-                stack.get_max_stack_size() - self.get_stack(room_for_stack as usize).item_count;
-            if self.insert_stack(room_for_stack, &mut stack.split(items_fit)) && notify_client {
+            // The chosen slot may have changed since it was found. Insert the
+            // actual remainder under the slot lock before consuming any items.
+            let remaining = self.add_stack_to_slot(room_for_stack as usize, stack.clone()) as u8;
+            if remaining == stack.item_count {
+                player.drop_item(stack, false);
+                break;
+            }
+            stack.set_count(remaining);
+            if notify_client {
                 player.enqueue_slot_set_packet(&CSetPlayerInventory::new(
                     i32::from(room_for_stack).into(),
                     &self.get_stack(room_for_stack as usize).into(),
@@ -618,6 +628,26 @@ impl Inventory for PlayerInventory {
                 .put(slot, stack);
         } else {
             warn!("Failed to get Equipment Slot at {slot}");
+        }
+    }
+
+    fn update_stack(&self, slot: usize, update: &mut dyn FnMut(&mut ItemStack) -> bool) -> bool {
+        if slot < Self::MAIN_SIZE {
+            return crate::update_locked_stack(&self.main_inventory, slot, update);
+        }
+        let Some(slot) = self.equipment_slots.get(&slot) else {
+            return false;
+        };
+        let mut equipment = self
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stack = equipment.get(slot);
+        if update(&mut stack) {
+            equipment.put(slot, stack);
+            true
+        } else {
+            false
         }
     }
 

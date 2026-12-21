@@ -261,3 +261,68 @@ impl Behavior for PrepareRamNearestTarget {
         "PrepareRamNearestTarget"
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::entity::{
+        Entity,
+        ai::{
+            brain::{Brain, activity::ActivityData, behavior::Timed},
+            test_support::world as test_world,
+        },
+        mob::Mob,
+        passive::cow::CowEntity,
+    };
+    use pumpkin_data::{entity::EntityType, environment_attribute::Activity};
+
+    #[tokio::test]
+    async fn lifecycle_removed_brain_releases_cached_ram_target() {
+        for remove_during_brain_callback in [false, true] {
+            let folder = tempfile::tempdir().expect("temporary world");
+            let world = test_world(&folder);
+            let make_cow = || {
+                CowEntity::new(Entity::new(
+                    world.clone(),
+                    Vector3::new(0.5, 64.0, 0.5),
+                    &EntityType::COW,
+                ))
+            };
+            let owner = make_cow();
+            let target = make_cow();
+            let weak_target = Arc::downgrade(&target);
+            let mut behavior = PrepareRamNearestTarget::new(
+                |_| 1,
+                1,
+                2,
+                1.0,
+                TargetPredicate::create_attackable(),
+                1,
+                |_| Sound::EntityGoatPrepareRam,
+            );
+            behavior.ram_candidate = Some(RamCandidate {
+                start_position: BlockPos::ZERO,
+                target_position: BlockPos::ZERO,
+                target: target.clone(),
+            });
+            let mut brain = Brain::default();
+            brain.add_activity(ActivityData::with_pairs(
+                Activity::Core,
+                vec![(0, Box::new(Timed::new(behavior)))],
+            ));
+            owner.get_mob_entity().set_brain(brain);
+            assert!(world.add_entity_silent(owner.clone()));
+            drop(target);
+            assert!(weak_target.upgrade().is_some());
+
+            if remove_during_brain_callback {
+                owner.get_mob_entity().with_brain(owner.as_ref(), |_| {
+                    assert!(world.discard_entity(owner.as_ref()));
+                });
+            } else {
+                assert!(world.discard_entity(owner.as_ref()));
+            }
+            assert!(weak_target.upgrade().is_none());
+        }
+    }
+}

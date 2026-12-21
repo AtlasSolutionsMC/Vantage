@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use crate::block::{
     BlockBehaviour, CanPlaceAtArgs, GetStateForNeighborUpdateArgs, OnLandedUponArgs, OnPlaceArgs,
-    OnScheduledTickArgs, PathComputationType, RandomTickArgs,
+    OnScheduledTickArgs, PathComputationType, RandomTickArgs, push_entities_up,
 };
-use crate::world::World;
+use crate::entity::EntityBase;
+use crate::world::{World, game_event::GameEventContext};
 use pumpkin_data::block_properties::FarmlandLikeProperties;
+use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
@@ -24,13 +26,8 @@ pub struct FarmlandBlock;
 
 impl BlockBehaviour for FarmlandBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
-        // TODO: push up entities
         if !can_place_at(args.world.as_ref(), args.position) {
-            args.world.set_block_state(
-                args.position,
-                Block::DIRT.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
+            turn_to_base_block(args.world, args.position, None);
         }
     }
 
@@ -76,11 +73,7 @@ impl BlockBehaviour for FarmlandBlock {
                 );
                 let dim = entity.entity_dimension.load();
                 if can_trample && dim.width * dim.width * dim.height > 0.512 {
-                    args.world.set_block_state(
-                        &pos,
-                        Block::DIRT.default_state.id,
-                        BlockFlags::NOTIFY_ALL,
-                    );
+                    turn_to_base_block(args.world, &pos, Some(args.entity));
                 }
             }
         }
@@ -120,12 +113,7 @@ impl BlockBehaviour for FarmlandBlock {
                 .get_block(&args.position.up())
                 .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
             {
-                //TODO push entities up
-                args.world.set_block_state(
-                    args.position,
-                    Block::DIRT.default_state.id,
-                    BlockFlags::NOTIFY_ALL,
-                );
+                turn_to_base_block(args.world, args.position, None);
             }
         } else {
             let event =
@@ -152,6 +140,18 @@ impl BlockBehaviour for FarmlandBlock {
     fn is_pathfindable(&self, _state: &BlockState, _computation_type: PathComputationType) -> bool {
         false
     }
+}
+
+fn turn_to_base_block(world: &Arc<World>, pos: &BlockPos, source: Option<&dyn EntityBase>) {
+    let old_state = world.get_block_state(pos);
+    let dirt = Block::DIRT.default_state.id.to_state();
+    push_entities_up(world, old_state, dirt, pos);
+    world.set_block_state(pos, dirt.id, BlockFlags::NOTIFY_ALL);
+    world.emit_game_event_with_context(
+        GameEvent::BlockChange.name(),
+        pos.to_centered_f64(),
+        &GameEventContext::new(source, Some(dirt)),
+    );
 }
 
 fn can_place_at(world: &dyn BlockAccessor, block_pos: &BlockPos) -> bool {
@@ -182,4 +182,50 @@ fn is_water_nearby(world: &Arc<World>, block_pos: &BlockPos) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::{Entity, ai::test_support, item::ItemEntity};
+    use pumpkin_data::{entity::EntityType, item::Item, item_stack::ItemStack};
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn drying_farmland_raises_an_entity_before_replacing_the_block()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(1, 64, 1);
+        world.set_block_state(
+            &pos,
+            Block::FARMLAND.default_state.id,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        let item = Arc::new(ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(1.5, 64.9375, 1.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(1, &Item::DIAMOND),
+        ));
+        assert!(world.spawn_entity(item.clone()));
+
+        FarmlandBlock.random_tick(RandomTickArgs {
+            world: &world,
+            block: &Block::FARMLAND,
+            position: &pos,
+        });
+
+        assert_eq!(world.get_block(&pos), &Block::DIRT);
+        assert_eq!(item.get_entity().pos.load().y, 65.0);
+        world.level.shutdown().await;
+        Ok(())
+    }
 }

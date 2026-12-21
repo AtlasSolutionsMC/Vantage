@@ -16,8 +16,10 @@ pub struct FlyNodeEvaluator {
 impl FlyNodeEvaluator {
     #[must_use]
     pub fn new() -> Self {
+        let mut walk = WalkNodeEvaluator::new();
+        walk.is_flying = true;
         Self {
-            walk: WalkNodeEvaluator::new(),
+            walk,
             path_types_cache: FxHashMap::default(),
         }
     }
@@ -489,37 +491,7 @@ impl NodeEvaluator for FlyNodeEvaluator {
     }
 
     fn get_path_type(&mut self, context: &mut PathfindingContext, pos: Vector3<i32>) -> PathType {
-        let mut block_path_type = context.get_path_type_from_state(pos);
-        if block_path_type == PathType::Open && pos.y > context.min_y() {
-            let below_pos = Vector3::new(pos.x, pos.y - 1, pos.z);
-            let below_type = context.get_path_type_from_state(below_pos);
-            if below_type == PathType::DamageFire || below_type == PathType::Lava {
-                block_path_type = PathType::DamageFire;
-            } else if below_type == PathType::DamageOther {
-                block_path_type = PathType::DamageOther;
-            } else if below_type == PathType::Cocoa {
-                block_path_type = PathType::Cocoa;
-            } else if below_type == PathType::Fence {
-                if below_pos != context.mob_position() {
-                    block_path_type = PathType::Fence;
-                }
-            } else {
-                block_path_type = if below_type != PathType::Walkable
-                    && below_type != PathType::Open
-                    && below_type != PathType::Water
-                {
-                    PathType::Walkable
-                } else {
-                    PathType::Open
-                };
-            }
-        }
-
-        if block_path_type == PathType::Walkable || block_path_type == PathType::Open {
-            block_path_type = context.get_node_type_from_neighbors(pos, block_path_type);
-        }
-
-        block_path_type
+        self.walk.get_path_type(context, pos)
     }
 
     fn set_can_pass_doors(&mut self, can_pass: bool) {
@@ -552,6 +524,42 @@ impl NodeEvaluator for FlyNodeEvaluator {
 
     fn can_walk_over_fences(&self) -> bool {
         self.walk.can_walk_over_fences()
+    }
+}
+
+impl FlyNodeEvaluator {
+    pub(super) fn path_type_at(context: &mut PathfindingContext, pos: Vector3<i32>) -> PathType {
+        let mut block_path_type = context.get_path_type_from_state(pos);
+        if block_path_type == PathType::Open && pos.y > context.min_y() {
+            let below_pos = Vector3::new(pos.x, pos.y - 1, pos.z);
+            let below_type = context.get_path_type_from_state(below_pos);
+            if below_type == PathType::DamageFire || below_type == PathType::Lava {
+                block_path_type = PathType::DamageFire;
+            } else if below_type == PathType::DamageOther {
+                block_path_type = PathType::DamageOther;
+            } else if below_type == PathType::Cocoa {
+                block_path_type = PathType::Cocoa;
+            } else if below_type == PathType::Fence {
+                if below_pos != context.mob_position() {
+                    block_path_type = PathType::Fence;
+                }
+            } else {
+                block_path_type = if below_type != PathType::Walkable
+                    && below_type != PathType::Open
+                    && below_type != PathType::Water
+                {
+                    PathType::Walkable
+                } else {
+                    PathType::Open
+                };
+            }
+        }
+
+        if block_path_type == PathType::Walkable || block_path_type == PathType::Open {
+            block_path_type = context.get_node_type_from_neighbors(pos, block_path_type);
+        }
+
+        block_path_type
     }
 }
 

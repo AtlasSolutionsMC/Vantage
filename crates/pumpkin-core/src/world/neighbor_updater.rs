@@ -17,7 +17,6 @@ enum UpdateKind {
         position: BlockPos,
         source_position: BlockPos,
         source_block: BlockId,
-        include_fluid: bool,
     },
     Shape {
         position: BlockPos,
@@ -107,6 +106,24 @@ pub(super) fn update_neighbors_at(
     source_block: &Block,
     except: Option<BlockDirection>,
 ) {
+    update_neighbors(world, position, source_block, except);
+}
+
+pub(super) fn update_block_neighbors_at(
+    world: &Arc<World>,
+    position: &BlockPos,
+    source_block: &Block,
+    except: Option<BlockDirection>,
+) {
+    update_neighbors(world, position, source_block, except);
+}
+
+fn update_neighbors(
+    world: &Arc<World>,
+    position: &BlockPos,
+    source_block: &Block,
+    except: Option<BlockDirection>,
+) {
     let source_block = source_block.id;
     let source_position = *position;
     submit(
@@ -118,7 +135,6 @@ pub(super) fn update_neighbors_at(
                 position: position.offset(direction.to_offset()),
                 source_position,
                 source_block,
-                include_fluid: true,
             }),
     );
 }
@@ -130,7 +146,6 @@ pub(super) fn update_neighbor(world: &Arc<World>, position: &BlockPos, source_bl
             position: *position,
             source_position: *position,
             source_block: source_block.id,
-            include_fluid: false,
         }),
     );
 }
@@ -209,14 +224,8 @@ fn execute(update: QueuedUpdate<Arc<World>>) {
             position,
             source_position,
             source_block,
-            include_fluid,
         } => {
-            world.execute_neighbor_update(
-                &position,
-                &source_position,
-                source_block.to_block(),
-                include_fluid,
-            );
+            world.execute_neighbor_update(&position, &source_position, source_block.to_block());
         }
         UpdateKind::Shape {
             position,
@@ -255,7 +264,6 @@ mod tests {
             position: BlockPos(Vector3::new(x, 0, 0)),
             source_position: BlockPos(Vector3::new(x, 0, 0)),
             source_block: BlockId::AIR,
-            include_fluid: true,
         }
     }
 

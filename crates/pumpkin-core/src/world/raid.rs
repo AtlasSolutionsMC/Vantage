@@ -8,10 +8,12 @@ use pumpkin_data::entity::EntityType;
 use pumpkin_data::environment_attribute::EnvironmentAttribute;
 use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::tag::{PointOfInterestType, Taggable};
 use pumpkin_util::difficulty::Difficulty;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::poi::{Occupancy, PoiStorage};
 use pumpkin_world::world_info::data_files::{RaidSaveEntry, RaidsData};
 
 use crate::entity::EntityBase;
@@ -20,6 +22,32 @@ use crate::entity::player::Player;
 use crate::entity::r#type::from_type;
 use crate::world::World;
 use crate::world::bossbar::{Bossbar, BossbarColor, BossbarDivisions};
+
+fn raid_center(pois: &mut PoiStorage, position: BlockPos) -> BlockPos {
+    const RAID_CENTER_SEARCH_RADIUS: i32 = 64;
+    let records = pois.get_records_in_range(
+        &|poi_type| poi_type.has_tag(&PointOfInterestType::MINECRAFT_VILLAGE),
+        position,
+        RAID_CENTER_SEARCH_RADIUS,
+        Occupancy::IsOccupied,
+    );
+    if records.is_empty() {
+        return position;
+    }
+
+    let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+    for record in &records {
+        x += f64::from(record.pos.0.x);
+        y += f64::from(record.pos.0.y);
+        z += f64::from(record.pos.0.z);
+    }
+    let scale = 1.0 / records.len() as f64;
+    BlockPos::new(
+        (x * scale).floor() as i32,
+        (y * scale).floor() as i32,
+        (z * scale).floor() as i32,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RaidStatus {
@@ -919,21 +947,20 @@ impl Raids {
 
     #[must_use]
     pub fn get_raid_at(&self, pos: &BlockPos) -> Option<&Raid> {
-        let pos_f64 = pos.to_f64();
-        self.raid_map.values().find(|r| {
-            r.is_active()
-                && r.center.to_f64().squared_distance_to_vec(&pos_f64)
-                    <= Raid::VALID_RAID_RADIUS_SQR
-        })
+        self.get_nearby_raid(pos, Raid::VALID_RAID_RADIUS_SQR)
     }
 
     pub fn get_raid_at_mut(&mut self, pos: &BlockPos) -> Option<&mut Raid> {
         let pos_f64 = pos.to_f64();
-        self.raid_map.values_mut().find(|r| {
-            r.is_active()
-                && r.center.to_f64().squared_distance_to_vec(&pos_f64)
-                    <= Raid::VALID_RAID_RADIUS_SQR
-        })
+        self.raid_map
+            .values_mut()
+            .filter_map(|raid| {
+                let distance = raid.center.to_f64().squared_distance_to_vec(&pos_f64);
+                (raid.is_active() && distance < Raid::VALID_RAID_RADIUS_SQR)
+                    .then_some((distance, raid))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, raid)| raid)
     }
 
     #[must_use]
@@ -969,15 +996,14 @@ impl Raids {
         {
             return None;
         }
-        let raid_center_pos = raid_position;
-
-        let existing_id = self.raid_map.iter().find_map(|(&id, r)| {
-            let dist = r
-                .center
-                .to_f64()
-                .squared_distance_to_vec(&raid_center_pos.to_f64());
-            (r.is_active() && dist <= Raid::VALID_RAID_RADIUS_SQR).then_some(id)
-        });
+        let raid_center_pos = raid_center(
+            &mut world
+                .portal_poi
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            raid_position,
+        );
+        let existing_id = self.get_raid_at(&raid_center_pos).map(|raid| raid.id);
 
         // TODO: fire the cancellable `RaidTriggerEvent` before the callers take the raids lock.
         let id = existing_id.unwrap_or_else(|| {
@@ -1017,5 +1043,60 @@ impl Raids {
                 raid.remove_all_players(world);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::poi_type::PoiType;
+
+    #[test]
+    fn initial_center_uses_only_occupied_village_pois_and_floors() {
+        let path = std::env::temp_dir().join(format!("pumpkin_raid_pois_{}", Uuid::new_v4()));
+        let mut pois = PoiStorage::new(path);
+        let saved = BlockPos::new(1, 64, 0);
+        let home = BlockPos::new(0, 64, 0);
+        let meeting = BlockPos::new(9, 64, 0);
+        pois.add_poi(home, PoiType::Home);
+        pois.add_poi(meeting, PoiType::Meeting);
+        pois.add_poi(BlockPos::new(20, 64, 0), PoiType::Farmer);
+        assert!(pois.acquire_ticket(&home));
+        assert!(pois.acquire_ticket(&meeting));
+        assert_eq!(raid_center(&mut pois, saved), BlockPos::new(4, 64, 0));
+
+        assert!(pois.remove(&home));
+        assert!(pois.remove(&meeting));
+        assert_eq!(raid_center(&mut pois, saved), saved);
+        let negative_home = BlockPos::new(-10, 63, 0);
+        let negative_meeting = BlockPos::new(-1, 64, 0);
+        pois.add_poi(negative_home, PoiType::Home);
+        pois.add_poi(negative_meeting, PoiType::Meeting);
+        assert!(pois.acquire_ticket(&negative_home));
+        assert!(pois.acquire_ticket(&negative_meeting));
+        assert_eq!(raid_center(&mut pois, saved), BlockPos::new(-6, 63, 0));
+    }
+
+    #[test]
+    fn raid_lookup_uses_nearest_active_raid_inside_radius() {
+        let mut raids = Raids::default();
+        let origin = BlockPos::new(0, 64, 0);
+        let mut nearby = Raid::new(2, BlockPos::new(10, 64, 0), Difficulty::Normal);
+        nearby.set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
+        raids
+            .raid_map
+            .insert(1, Raid::new(1, BlockPos::new(90, 64, 0), Difficulty::Normal));
+        raids.raid_map.insert(2, nearby);
+        assert_eq!(raids.get_raid_at(&origin).map(|raid| raid.id), Some(2));
+        assert_eq!(
+            raids.get_raid_at(&origin).map(Raid::get_raid_omen_level),
+            Some(Raid::MAX_RAID_OMEN_LEVEL)
+        );
+        assert_eq!(raids.get_raid_at_mut(&origin).map(|raid| raid.id), Some(2));
+        assert!(raids.get_raid_at(&BlockPos::new(-86, 64, 0)).is_none());
+        assert!(raids.get_raid_at_mut(&BlockPos::new(-86, 64, 0)).is_none());
+        raids.get_mut(2).unwrap().active = false;
+        assert_eq!(raids.get_raid_at(&origin).map(|raid| raid.id), Some(1));
+        assert_eq!(raids.get_raid_at_mut(&origin).map(|raid| raid.id), Some(1));
     }
 }

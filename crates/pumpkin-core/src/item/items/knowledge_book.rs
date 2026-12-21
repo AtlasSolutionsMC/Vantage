@@ -7,8 +7,6 @@ use pumpkin_data::item::Item;
 use pumpkin_data::statistic::StatisticCategory;
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
 use pumpkin_nbt::tag::NbtTag;
-use pumpkin_protocol::codec::recipe::DynamicRecipe;
-use pumpkin_protocol::java::client::play::CRecipeBookAdd;
 use pumpkin_util::Hand;
 
 pub struct KnowledgeBookItem;
@@ -18,16 +16,6 @@ impl ItemMetadata for KnowledgeBookItem {
     fn ids() -> Box<[u16]> {
         Box::new([Item::KNOWLEDGE_BOOK.id])
     }
-}
-
-fn dynamic_recipe_id(recipe: &DynamicRecipe) -> &str {
-    recipe.recipe_id().unwrap_or_else(|| match recipe {
-        DynamicRecipe::Crafting(
-            pumpkin_protocol::codec::recipe::OwnedCraftingRecipe::Shaped { result, .. }
-            | pumpkin_protocol::codec::recipe::OwnedCraftingRecipe::Shapeless { result, .. },
-        ) => &result.item_id,
-        _ => "",
-    })
 }
 
 impl ItemBehaviour for KnowledgeBookItem {
@@ -83,24 +71,29 @@ impl ItemBehaviour for KnowledgeBookItem {
         let Some(server) = player.world().server.upgrade() else {
             return;
         };
-        let all_recipes = server.recipe_manager.get_dynamic_recipes_internal();
-        let mut matching_recipes = Vec::with_capacity(recipe_ids.len());
-
-        for recipe_id in &recipe_ids {
-            let stripped_target = recipe_id.strip_prefix("minecraft:").unwrap_or(recipe_id);
-            if let Some(found) = all_recipes.iter().find(|r| {
-                let id = dynamic_recipe_id(r);
-                id == recipe_id || id.strip_prefix("minecraft:").unwrap_or(id) == stripped_target
-            }) {
-                matching_recipes.push(found.clone());
-            } else {
-                tracing::error!("Invalid recipe: {recipe_id}");
-                return;
-            }
+        let dynamic = server.recipe_manager.get_dynamic_recipes_internal();
+        let displays = crate::server::recipe::recipe_book_displays(&dynamic);
+        let normalized: Vec<String> = recipe_ids
+            .iter()
+            .map(|id| {
+                if id.contains(':') {
+                    id.clone()
+                } else {
+                    format!("minecraft:{id}")
+                }
+            })
+            .collect();
+        if normalized
+            .iter()
+            .any(|id| !displays.iter().any(|display| display.recipe_id == id))
+        {
+            tracing::error!("Invalid recipe in knowledge book");
+            return;
         }
-
-        let packet = CRecipeBookAdd::new(false, &matching_recipes);
-        player.try_send_client_packet(&packet);
+        if let Some(player) = player.world().get_player_by_uuid(player.gameprofile.id) {
+            let ids: Vec<_> = normalized.iter().map(String::as_str).collect();
+            player.grant_recipes(&ids);
+        }
         player.increment_stat(
             StatisticCategory::Used,
             i32::from(Item::KNOWLEDGE_BOOK.id),

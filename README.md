@@ -40,6 +40,17 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
   - Piston retraction safeguards, push limits, and world border checks
   - Falling block support timing and concrete powder water interaction
 
+## Project Goals
+
+- **Vanilla Java Gameplay** — Match Minecraft Java Edition mechanics as closely as possible, with regression tests for behavior and timing.
+- **Efficiency** — Measure and improve CPU usage, memory consumption, tick latency, and world storage while preserving gameplay behavior.
+- **Java Plugin Compatibility** — Explore future support for Java plugins that declare `folia: true`. Compatibility also depends on the APIs and threading behavior each plugin uses.
+- **Built-in Anti-Cheat** — Plan to develop AltasAC as a bundled plugin based on Grim, with a focus on reducing ESP and wallhack effectiveness and limiting unnecessary exposure of other players' information. AI-assisted maintenance is planned.
+
+## Writing Credits
+
+README writing assisted by GPT-6.3 Astra and GPT-6 Luna.
+
 ## Building from Source
 
 Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
@@ -95,7 +106,7 @@ cargo build --release
 
 ## License & Attribution
 
-- **README Writing**: Assisted by GPT-6.3 Astra and GPT-6 Luna.
+
 * **Vantage & Pumpkin Server**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
 * **Upstream Project**: Based on [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) by Pumpkin-MC and contributors.
 * **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE).

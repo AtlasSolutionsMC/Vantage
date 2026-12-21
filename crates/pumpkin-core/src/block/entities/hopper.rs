@@ -125,7 +125,7 @@ impl BlockEntity for HopperBlockEntity {
             && let Some(entity) = world.get_block_entity(&self.position)
             && let Some(hopper) = entity.as_any().downcast_ref::<Self>()
         {
-            hopper.try_move_items(properties, world);
+            hopper.try_move_items(properties, || hopper.suck_in_items(world), world);
         }
     }
 
@@ -402,13 +402,18 @@ impl HopperBlockEntity {
         Self::put_back(source, slot, one_item).map_or(Ok(false), Err)
     }
 
-    fn try_move_items(&self, state: HopperLikeProperties, world: &Arc<World>) {
+    fn try_move_items(
+        &self,
+        state: HopperLikeProperties,
+        suck: impl FnOnce() -> bool,
+        world: &Arc<World>,
+    ) {
         // Emptiness before the cooldown check, so a just inserted item isn't ejected this tick.
         let has_items = !self.is_empty();
         if self.cooldown_time.load(Ordering::Relaxed) <= 0 && state.enabled {
             let mut success = has_items && self.eject_items(world, state.facing);
             if !self.inventory_full() {
-                success |= self.suck_in_items(world);
+                success |= suck();
             }
             if success {
                 // Vanilla `setCooldown(8)`: overrides a cooldown an insert set during this move.
@@ -417,6 +422,58 @@ impl HopperBlockEntity {
                 self.mark_dirty();
             }
         }
+    }
+
+    pub fn entity_inside(
+        &self,
+        world: &Arc<World>,
+        state_id: BlockStateId,
+        entity: &dyn EntityBase,
+    ) {
+        let Some(item) = entity.get_item_entity() else {
+            return;
+        };
+        if item
+            .get_item_stack()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || !entity
+                .get_entity()
+                .bounding_box
+                .load()
+                .intersects(&SUCK_AABB.at_pos(self.position))
+        {
+            return;
+        }
+        self.try_move_items(
+            HopperLikeProperties::from_state_id(state_id),
+            || self.try_pickup_item_entity(world, item),
+            world,
+        );
+    }
+
+    fn try_pickup_item_entity(&self, world: &Arc<World>, item: &ItemEntity) -> bool {
+        let item_id = {
+            let stack = item
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stack.is_empty() {
+                return false;
+            }
+            stack.item.registry_key
+        };
+        if world.cancelled_by_plugin(|| {
+            InventoryPickupItemEvent::new(
+                self.position,
+                item.get_entity().entity_id,
+                item_id.to_string(),
+            )
+        }) {
+            return false;
+        }
+        Self::pickup_item_entity(self, item)
     }
 
     fn inventory_full(&self) -> bool {
@@ -493,25 +550,7 @@ impl HopperBlockEntity {
                 let Some(item_entity) = entity_base.get_item_entity() else {
                     continue;
                 };
-                let (is_empty, item_id) = {
-                    let stack = item_entity
-                        .get_item_stack()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (stack.is_empty(), stack.item.registry_key)
-                };
-                if is_empty
-                    || world.cancelled_by_plugin(|| {
-                        InventoryPickupItemEvent::new(
-                            self.position,
-                            item_entity.get_entity().entity_id,
-                            item_id.to_string(),
-                        )
-                    })
-                {
-                    continue;
-                }
-                if Self::pickup_item_entity(self, item_entity) {
+                if self.try_pickup_item_entity(world, item_entity) {
                     return true;
                 }
             }
@@ -804,6 +843,74 @@ impl Clearable for HopperBlockEntity {
 mod tests {
     use super::*;
     use pumpkin_data::{Block, BlockDirection, item::Item};
+
+    #[tokio::test]
+    async fn contact_respects_cooldown_power_and_partial_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{Entity, ai::test_support};
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let pos = BlockPos::new(1, 64, 1);
+        let hopper = HopperBlockEntity::new(pos);
+        let item = ItemEntity::new(
+            Entity::new(
+                world.clone(),
+                Vector3::new(1.5, 64.8, 1.5),
+                &EntityType::ITEM,
+            ),
+            ItemStack::new(10, &Item::DIAMOND),
+        );
+        let enabled = Block::HOPPER.default_state.id;
+        let disabled = HopperLikeProperties {
+            facing: FacingHopper::Down,
+            enabled: false,
+        }
+        .to_state_id(&Block::HOPPER);
+
+        hopper.cooldown_time.store(1, Ordering::Relaxed);
+        hopper.entity_inside(&world, enabled, &item);
+        hopper.cooldown_time.store(0, Ordering::Relaxed);
+        hopper.entity_inside(&world, disabled, &item);
+        assert!(hopper.is_empty());
+        assert_eq!(
+            item.get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .item_count,
+            10
+        );
+
+        hopper.set_stack(0, ItemStack::new(63, &Item::DIAMOND));
+        for slot in 1..HopperBlockEntity::INVENTORY_SIZE {
+            hopper.set_stack(slot, ItemStack::new(64, &Item::DIRT));
+        }
+        hopper.entity_inside(&world, enabled, &item);
+        assert_eq!(hopper.get_stack(0).item_count, 64);
+        assert_eq!(
+            item.get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .item_count,
+            9
+        );
+        assert_eq!(hopper.cooldown_time.load(Ordering::Relaxed), 0);
+
+        hopper.set_stack(0, ItemStack::EMPTY.clone());
+        hopper.entity_inside(&world, enabled, &item);
+        assert_eq!(hopper.get_stack(0).item_count, 9);
+        assert!(item.get_entity().is_removed());
+        assert_eq!(hopper.cooldown_time.load(Ordering::Relaxed), 8);
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn hopper_state_yields_its_properties() {

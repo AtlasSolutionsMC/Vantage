@@ -589,11 +589,8 @@ impl PathNavigation {
     pub fn set_progress(&mut self, goal: NavigatorGoal) {
         self.is_idle.store(false, Ordering::Relaxed);
         self.speed_modifier = goal.speed;
-        self.last_stuck_check = self.tick_count;
-        self.last_stuck_check_pos = goal.current_progress;
         self.has_pending_path = true;
         self.current_goal = Some(goal);
-        self.reset_stuck_timeout();
     }
 
     pub const fn set_speed(&mut self, speed: f64) {
@@ -634,17 +631,23 @@ impl PathNavigation {
     ) -> bool {
         self.has_pending_path = false;
         self.current_goal = None;
-        let Some(mut new_path) = path else {
+        let Some(new_path) = path else {
             self.path = None;
             self.is_idle.store(true, Ordering::Relaxed);
             return false;
         };
-        if new_path.same_as(self.path.as_ref())
-            && let Some(existing) = &self.path
-        {
-            new_path.set_next_node_index(existing.get_next_node_index());
+        let changed = !new_path.same_as(self.path.as_ref());
+        if changed {
+            self.install_path(new_path, entity);
+        } else if let Some(installed) = &mut self.path {
+            installed.world_change = Some(new_path.world_change.unwrap_or_else(|| {
+                let world = entity.entity.world.load();
+                (
+                    world.uuid,
+                    world.navigation_change_sequence.load(Ordering::Acquire),
+                )
+            }));
         }
-        self.install_path(new_path, entity);
         if self.path.as_ref().is_none_or(Path::is_done) {
             self.is_idle.store(true, Ordering::Relaxed);
             return false;
@@ -657,8 +660,10 @@ impl PathNavigation {
             return false;
         }
         self.speed_modifier = speed;
-        self.last_stuck_check = self.tick_count;
-        self.last_stuck_check_pos = mob_pos;
+        if changed {
+            self.last_stuck_check = self.tick_count;
+            self.last_stuck_check_pos = mob_pos;
+        }
         self.is_idle.store(false, Ordering::Relaxed);
         true
     }
@@ -858,10 +863,14 @@ impl PathNavigation {
             return None;
         }
         let mut target = BlockPos::floored_v(destination);
-        if matches!(self.evaluator, EvaluatorKind::Walk(_))
-            && !self.can_path_to_targets_below_surface
-        {
-            target = Self::find_surface_position(&world, target);
+        if matches!(self.evaluator, EvaluatorKind::Walk(_)) {
+            // GroundPathNavigation never loads or searches an unavailable target chunk.
+            if !world.level.is_chunk_loaded(&target.chunk_position()) {
+                return None;
+            }
+            if !self.can_path_to_targets_below_surface {
+                target = Self::find_surface_position(&world, target);
+            }
         }
         if self.target_pos == Some(target)
             && let Some(path) = &self.path
@@ -947,8 +956,17 @@ impl PathNavigation {
             if let Some(goal) = self.current_goal {
                 // Vanilla moveTo(Path): an equivalent route keeps the installed path and its progress.
                 match self.create_path(entity, goal.destination, 1) {
-                    Some(path) if path.same_as(self.path.as_ref()) => {}
-                    path => self.path = path,
+                    Some(path) if path.same_as(self.path.as_ref()) => {
+                        if let Some(installed) = &mut self.path {
+                            installed.world_change = path.world_change;
+                        }
+                    }
+                    Some(path) => {
+                        self.install_path(path, entity);
+                        self.last_stuck_check = self.tick_count;
+                        self.last_stuck_check_pos = goal.current_progress;
+                    }
+                    None => self.path = None,
                 }
                 if self.path.as_ref().is_some_and(|path| !path.is_done()) {
                     self.trim_path(entity);
@@ -1531,6 +1549,12 @@ impl FlyingPathNavigation {
 }
 
 impl PathNavigationTrait for FlyingPathNavigation {
+    fn is_stable_destination(&self, world: &World, pos: &BlockPos) -> bool {
+        world
+            .get_block_state(pos)
+            .is_collision_face_full(pumpkin_data::BlockDirection::Up)
+    }
+
     fn set_progress(&mut self, goal: NavigatorGoal) {
         self.inner.set_progress(goal);
     }
@@ -1630,7 +1654,10 @@ impl PathNavigationTrait for FlyingPathNavigation {
                         ))
             } else {
                 path.get_next_entity_pos(width).is_some_and(|target| {
-                    entity.entity.block_pos.load() == BlockPos::floored_v(target)
+                    mob_pos.y > target.y
+                        && !entity.entity.on_ground.load(Ordering::Relaxed)
+                        && mob_pos.x.floor() == target.x.floor()
+                        && mob_pos.z.floor() == target.z.floor()
                 })
             };
             if reached {
@@ -1641,7 +1668,7 @@ impl PathNavigationTrait for FlyingPathNavigation {
             }
         }
         self.inner.is_idle.store(self.is_done(), Ordering::Relaxed);
-        self.inner.target(entity)
+        self.inner.ground_target(entity)
     }
 
     fn move_to_coords(
@@ -2036,7 +2063,7 @@ impl PathNavigationTrait for WaterBoundPathNavigation {
     fn set_can_float(&mut self, _can_float: bool) {}
 
     fn can_float(&self) -> bool {
-        true
+        self.inner.can_float
     }
 
     fn can_navigate_ground(&self) -> bool {
@@ -2411,6 +2438,10 @@ impl AmphibiousPathNavigation {
 }
 
 impl PathNavigationTrait for AmphibiousPathNavigation {
+    fn is_stable_destination(&self, world: &World, pos: &BlockPos) -> bool {
+        !world.get_block_state(&pos.down()).is_air()
+    }
+
     fn set_progress(&mut self, goal: NavigatorGoal) {
         self.inner.set_progress(goal);
     }
@@ -2474,60 +2505,48 @@ impl PathNavigationTrait for AmphibiousPathNavigation {
 
     #[allow(clippy::too_many_lines)]
     fn tick(&mut self, entity: &LivingEntity) -> Option<NavigationTarget> {
-        if entity.entity.touching_water.load(Ordering::Relaxed) {
-            self.inner.tick_count += 1;
-            self.inner.update_path(entity);
-
-            let mob_pos = Vector3::new(
-                entity.entity.pos.load().x,
-                entity.entity.pos.load().y + f64::from(entity.entity.height()) * 0.5,
-                entity.entity.pos.load().z,
-            );
-            self.inner.do_stuck_detection(mob_pos, entity);
-
-            if self.is_done() {
-                self.inner.stop();
-            } else if let Some(path) = &mut self.inner.path
-                && let Some(next_block) = path.get_next_node_pos()
-            {
-                let current_pos = entity.entity.pos.load();
-                let x_distance = (current_pos.x - (f64::from(next_block.0.x) + 0.5)).abs();
-                let y_distance = (current_pos.y - f64::from(next_block.0.y)).abs();
-                let z_distance = (current_pos.z - (f64::from(next_block.0.z) + 0.5)).abs();
-                let width = entity.entity.width();
-                self.inner.max_distance_to_waypoint = PathNavigation::waypoint_margin(width);
-                let reach = f64::from(self.inner.max_distance_to_waypoint);
-                let close_enough =
-                    x_distance < reach && z_distance < reach && y_distance < NODE_REACH_Y;
-
-                let in_liquid = entity.entity.touching_water.load(Ordering::Relaxed)
-                    || entity.entity.touching_lava.load(Ordering::Relaxed);
-                let world = entity.entity.world.load();
-                let height = entity.entity.height();
-                let followed: &Path = path;
-                let corner_cut = followed
-                    .get_next_node()
-                    .is_some_and(|node| PathNavigation::can_cut_corner(node.path_type))
-                    && PathNavigation::should_target_next_node_in_direction(
-                        mob_pos,
-                        followed,
-                        || {
-                            in_liquid
-                                && followed.get_next_entity_pos(width).is_some_and(|next| {
-                                    PathNavigation::can_move_directly(
-                                        &world, mob_pos, next, height, false,
-                                    )
-                                })
-                        },
-                    );
-                if close_enough || corner_cut {
-                    path.advance();
-                }
-            }
-            self.inner.is_idle.store(self.is_done(), Ordering::Relaxed);
-        } else {
-            self.inner.tick_ground(entity)?;
+        self.inner.tick_count += 1;
+        self.inner.update_path(entity);
+        let Some(path) = self.inner.path.as_ref().filter(|path| !path.is_done()) else {
+            self.inner.is_idle.store(true, Ordering::Relaxed);
+            return None;
+        };
+        let current_pos = entity.entity.pos.load();
+        let height = entity.entity.height();
+        let width = entity.entity.width();
+        let mob_pos = current_pos.add_raw(0.0, f64::from(height) * 0.5, 0.0);
+        self.inner.max_distance_to_waypoint = PathNavigation::waypoint_margin(width);
+        let reach = f64::from(self.inner.max_distance_to_waypoint);
+        let reached = path.get_next_node_pos().is_some_and(|next| {
+            ((current_pos.x - (f64::from(next.0.x) + 0.5)).abs() < reach
+                && (current_pos.z - (f64::from(next.0.z) + 0.5)).abs() < reach
+                && (current_pos.y - f64::from(next.0.y)).abs() < NODE_REACH_Y)
+                || (path.get_next_node().is_some_and(|node| {
+                    PathNavigation::can_cut_corner(node.path_type)
+                        && (self.inner.cuts_water_border_corners
+                            || node.path_type != PathType::WaterBorder)
+                }) && PathNavigation::should_target_next_node_in_direction(
+                    mob_pos,
+                    path,
+                    || {
+                        entity.entity.is_in_liquid()
+                            && path.get_next_entity_pos(width).is_some_and(|next| {
+                                PathNavigation::can_move_directly(
+                                    &entity.entity.world.load(),
+                                    mob_pos,
+                                    next,
+                                    height,
+                                    false,
+                                )
+                            })
+                    },
+                ))
+        });
+        if reached && let Some(path) = &mut self.inner.path {
+            path.advance();
         }
+        self.inner.do_stuck_detection(mob_pos, entity);
+        self.inner.is_idle.store(self.is_done(), Ordering::Relaxed);
         self.inner.target(entity)
     }
 
@@ -2629,7 +2648,7 @@ impl PathNavigationTrait for AmphibiousPathNavigation {
     fn set_can_float(&mut self, _can_float: bool) {}
 
     fn can_float(&self) -> bool {
-        true
+        self.inner.can_float
     }
 
     fn can_navigate_ground(&self) -> bool {
@@ -2783,6 +2802,159 @@ mod tests {
         world.level.shutdown().await;
         assert!(steering_target.is_none());
         assert!(navigation.is_done());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn water_and_flying_navigation_use_specialized_path_types_in_bounding_boxes() -> TestResult
+    {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(3, 64, 3, Block::WATER.default_state.id);
+        chunk.set_block_absolute_y(4, 64, 3, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(3, 64, 6, Block::OAK_FENCE.default_state.id);
+        chunk.set_block_absolute_y(6, 63, 3, Block::LILY_PAD.default_state.id);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+
+        let frog = living(world.clone(), &EntityType::FROG);
+        let mut amphibious = AmphibiousPathNavigation::frog();
+        amphibious.inner.prepare_evaluator(&frog);
+        let EvaluatorKind::Amphibious(evaluator) = &mut amphibious.inner.evaluator else {
+            return Err("missing amphibious evaluator".into());
+        };
+        assert_eq!(
+            evaluator.walk.get_cached_path_type(Vector3::new(3, 64, 3)),
+            PathType::WaterBorder
+        );
+        assert_eq!(
+            evaluator.walk.get_cached_path_type(Vector3::new(6, 64, 3)),
+            PathType::Open
+        );
+        amphibious.inner.evaluator.done();
+
+        let parrot = living(world.clone(), &EntityType::PARROT);
+        let mut flying = FlyingPathNavigation::new();
+        flying.inner.prepare_evaluator(&parrot);
+        let EvaluatorKind::Fly(evaluator) = &mut flying.inner.evaluator else {
+            return Err("missing flying evaluator".into());
+        };
+        assert_eq!(
+            evaluator.get_cached_path_type(Vector3::new(3, 65, 6)),
+            PathType::Fence
+        );
+        flying.inner.evaluator.done();
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn navigation_destination_stability_depends_on_navigation_mode() -> TestResult {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(2, 64, 2, Block::GLASS.default_state.id);
+        chunk.set_block_absolute_y(6, 64, 2, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(4, 64, 2, Block::WATER.default_state.id);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let flying = FlyingPathNavigation::new();
+        let water = WaterBoundPathNavigation::new(false);
+        let amphibious = AmphibiousPathNavigation::new(false);
+        let glass = BlockPos::new(2, 64, 2);
+        let above_water = BlockPos::new(4, 65, 2);
+        assert!(flying.is_stable_destination(&world, &glass));
+        assert!(!flying.is_stable_destination(&world, &BlockPos::new(2, 65, 2)));
+        assert!(water.is_stable_destination(&world, &glass));
+        assert!(!water.is_stable_destination(&world, &BlockPos::new(6, 64, 2)));
+        assert!(water.is_stable_destination(&world, &above_water));
+        assert!(amphibious.is_stable_destination(&world, &above_water));
+        assert!(!amphibious.is_stable_destination(&world, &BlockPos::new(2, 64, 2)));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn water_and_amphibious_navigation_ignore_float_setting() {
+        let mut water = WaterBoundPathNavigation::new(false);
+        let mut amphibious = AmphibiousPathNavigation::new(false);
+        water.set_can_float(true);
+        amphibious.set_can_float(true);
+        assert!(!water.can_float());
+        assert!(!amphibious.can_float());
+    }
+
+    #[tokio::test]
+    async fn amphibious_land_following_keeps_the_water_navigation_height() -> TestResult {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(2, 63, 2, Block::OAK_SLAB.default_state.id);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let frog = living(world.clone(), &EntityType::FROG);
+        frog.entity.pos.store(Vector3::new(2.5, 66.0, 2.5));
+        frog.entity.on_ground.store(false, Ordering::Relaxed);
+        let target = BlockPos::new(2, 64, 2);
+        let mut navigation = AmphibiousPathNavigation::frog();
+        assert!(navigation.move_to_path(
+            Some(Path::new(vec![Node::new(target)], target, true)),
+            1.0,
+            &frog
+        ));
+        let steering = navigation
+            .tick(&frog)
+            .ok_or("missing amphibious steering")?;
+        assert_eq!(steering.position.y, 64.0);
+        assert_eq!(
+            navigation.get_path().map(Path::get_next_node_index),
+            Some(0)
+        );
+        navigation.stop();
+        frog.entity.pos.store(Vector3::new(2.5, -1000.0, 2.5));
+        navigation.set_progress(NavigatorGoal::new(
+            frog.entity.pos.load(),
+            target.0.to_f64(),
+            1.0,
+        ));
+        assert!(navigation.tick(&frog).is_none());
+        assert!(navigation.is_idle());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flying_navigation_steers_to_the_floor_shape_below_a_waypoint() -> TestResult {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(3, 63, 0, Block::OAK_SLAB.default_state.id);
+        world.level.loaded_chunks.insert(Vector2::new(0, 0), chunk);
+        let parrot = living(world.clone(), &EntityType::PARROT);
+        let target = BlockPos::new(3, 64, 0);
+        let mut navigation = FlyingPathNavigation::new();
+        assert!(navigation.move_to_path(
+            Some(Path::new(vec![Node::new(target)], target, true)),
+            1.0,
+            &parrot
+        ));
+        let steering = navigation.tick(&parrot).ok_or("missing flying steering")?;
+        assert_eq!(steering.position.y, 63.5);
+        world.level.shutdown().await;
         Ok(())
     }
 
@@ -3178,6 +3350,16 @@ mod tests {
     -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        for x in 0..=9 {
+            for z in 0..=2 {
+                chunk.set_block_absolute_y(x, 63, z, pumpkin_data::Block::STONE.default_state.id);
+            }
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(BlockPos::new(0, 64, 0).chunk_position(), chunk);
         let living = living(world.clone(), &EntityType::COW);
         living.entity.on_ground.store(true, Ordering::Relaxed);
         let mut navigation = GroundPathNavigation::new();
@@ -3232,6 +3414,10 @@ mod tests {
     async fn wall_climber_resolves_pending_search_before_using_its_fallback() -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
+        world.level.loaded_chunks.insert(
+            BlockPos::new(0, 64, 0).chunk_position(),
+            pumpkin_world::chunk::ChunkData::empty_sync(0, 0),
+        );
         let living = living(world.clone(), &EntityType::SPIDER);
         living.entity.on_ground.store(true, Ordering::Relaxed);
         let mut navigation = WallClimberNavigation::new();
@@ -3311,16 +3497,22 @@ mod tests {
         recomputed_nodes[1].g = 3.5;
         recomputed_nodes[2].f = 9.0;
         let recomputed = Path::new(recomputed_nodes, new_target, false);
-        assert!(navigation.move_to_path(Some(recomputed.clone()), 1.0, &living));
+        world.navigation_change_sequence.store(7, Ordering::Release);
+        navigation.inner.tick_count = 17;
+        assert!(navigation.move_to_path(Some(recomputed.clone()), 2.0, &living));
         assert_eq!(
             navigation.get_path().map(Path::get_next_node_index),
             Some(1),
             "equivalent route must preserve next_node_index"
         );
-        assert_eq!(navigation.get_target_pos(), Some(new_target));
+        assert_eq!(navigation.get_target_pos(), Some(target));
+        assert_eq!(navigation.get_path().map(Path::get_target), Some(target));
+        assert_eq!(navigation.inner.last_stuck_check, 0);
+        assert_eq!(navigation.get_speed_modifier(), 2.0);
         assert_eq!(
-            navigation.get_path().map(Path::get_target),
-            Some(new_target)
+            navigation.get_path().and_then(|path| path.world_change),
+            Some((world.uuid, 7)),
+            "an equivalent explicit route supersedes older block changes"
         );
 
         navigation
@@ -3333,6 +3525,201 @@ mod tests {
         );
         assert!(navigation.is_idle());
 
+        let changed = Path::new(
+            vec![Node::new(BlockPos::new(0, 64, 0)), Node::new(new_target)],
+            new_target,
+            true,
+        );
+        assert!(navigation.move_to_path(Some(changed), 1.0, &living));
+        assert_eq!(navigation.inner.last_stuck_check, 17);
+        assert_eq!(navigation.get_target_pos(), Some(new_target));
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_navigation_requests_still_detect_a_stationary_mob() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block_absolute_y(x, 63, z, pumpkin_data::Block::STONE.default_state.id);
+            }
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(BlockPos::new(0, 64, 0).chunk_position(), chunk);
+        let living = living(world.clone(), &EntityType::COW);
+        living.entity.on_ground.store(true, Ordering::Relaxed);
+        living.set_speed(0.2);
+        let mut navigation = GroundPathNavigation::new();
+        for _ in 0..102 {
+            assert!(navigation.move_to_coords(7.5, 64.0, 0.5, 1.0, &living));
+            navigation.tick(&living);
+        }
+        assert!(navigation.is_stuck());
+        assert!(navigation.is_idle());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ground_paths_respect_door_state_and_navigation_permissions() -> TestResult {
+        use pumpkin_data::{Block, Property, block_properties::DoubleBlockHalf};
+        use pumpkin_world::chunk::ChunkData;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        let stone = Block::STONE.default_state.id;
+        // An enclosed corridor makes the door the only route to the target.
+        for x in 0..=9 {
+            for z in 1..=3 {
+                chunk.set_block_absolute_y(x, 63, z, stone);
+                chunk.set_block_absolute_y(x, 66, z, stone);
+                if z != 2 || x == 0 || x == 9 {
+                    for y in 64..=65 {
+                        chunk.set_block_absolute_y(x, y, z, stone);
+                    }
+                }
+            }
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(BlockPos::new(0, 64, 0).chunk_position(), chunk.clone());
+        let living = living(world.clone(), &EntityType::COW);
+        living.entity.pos.store(Vector3::new(2.5, 64.0, 2.5));
+        living.entity.on_ground.store(true, Ordering::Relaxed);
+
+        for (block, open, can_open, can_pass, reachable) in [
+            (&Block::OAK_DOOR, false, false, true, false),
+            (&Block::OAK_DOOR, false, true, true, true),
+            (&Block::OAK_DOOR, true, false, true, true),
+            (&Block::OAK_DOOR, true, true, false, false),
+            (&Block::IRON_DOOR, false, true, true, false),
+            (&Block::IRON_DOOR, true, false, true, true),
+        ] {
+            let lower = block
+                .with_property(block.default_state.id, Property::Open(open))
+                .ok_or("missing door open property")?;
+            let lower = block
+                .with_property(lower, Property::DoubleBlockHalf(DoubleBlockHalf::Lower))
+                .ok_or("missing lower door half")?;
+            let upper = block
+                .with_property(lower, Property::DoubleBlockHalf(DoubleBlockHalf::Upper))
+                .ok_or("missing upper door half")?;
+            chunk.set_block_absolute_y(4, 64, 2, lower);
+            chunk.set_block_absolute_y(4, 65, 2, upper);
+            let mut navigation = GroundPathNavigation::new();
+            navigation.set_can_open_doors(can_open);
+            navigation.set_can_pass_doors(can_pass);
+            let path = navigation.create_path(&living, Vector3::new(7.5, 64.0, 2.5), 0);
+            assert_eq!(
+                path.is_some_and(|path| path.can_reach()),
+                reachable,
+                "{} open={open}, can_open={can_open}, can_pass={can_pass}",
+                block.name
+            );
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ground_search_does_not_load_or_search_an_unavailable_target_chunk() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let living = living(world.clone(), &EntityType::COW);
+        living.entity.on_ground.store(true, Ordering::Relaxed);
+        let mut navigation = GroundPathNavigation::new();
+        let destination = Vector3::new(6.5, 64.0, 0.5);
+        assert!(navigation.create_path(&living, destination, 0).is_none());
+        assert!(
+            !world
+                .level
+                .is_chunk_loaded(&BlockPos::new(6, 64, 0).chunk_position())
+        );
+
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        for x in 0..=7 {
+            for z in 0..=1 {
+                chunk.set_block_absolute_y(x, 63, z, pumpkin_data::Block::STONE.default_state.id);
+            }
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(BlockPos::new(0, 64, 0).chunk_position(), chunk);
+        assert!(
+            navigation
+                .create_path(&living, destination, 0)
+                .is_some_and(|path| path.can_reach())
+        );
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_obstacle_refreshes_a_registered_mobs_route() -> TestResult {
+        use crate::entity::passive::cow::CowEntity;
+        use pumpkin_data::Block;
+        use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        let chunk_pos = BlockPos::new(0, 64, 0).chunk_position();
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block_absolute_y(x, 63, z, Block::STONE.default_state.id);
+            }
+        }
+        world.level.loaded_chunks.insert(chunk_pos, chunk);
+        Arc::make_mut(&mut world.active_chunks.write().unwrap()).insert(chunk_pos);
+        let cow = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.0, 2.5),
+            &EntityType::COW,
+        ));
+        let living = &cow.mob_entity.living_entity;
+        living.entity.on_ground.store(true, Ordering::Relaxed);
+        assert!(world.add_entity_silent(cow.clone()));
+        {
+            let mut navigation = cow.mob_entity.navigator.lock().unwrap();
+            navigation.move_to_coords(7.5, 64.0, 2.5, 1.0, living);
+            navigation.tick(living);
+            assert!(navigation.get_path().is_some_and(|path| {
+                path.get_nodes()
+                    .iter()
+                    .any(|node| node.pos == BlockPos::new(4, 64, 2))
+            }));
+        }
+        world.level_time.lock().unwrap().world_age = 21;
+        for y in 64..=66 {
+            world.set_block_state(
+                &BlockPos::new(4, y, 2),
+                Block::STONE.default_state.id,
+                BlockFlags::NOTIFY_LISTENERS
+                    | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK
+                    | BlockFlags::UPDATE_KNOWN_SHAPE,
+            );
+        }
+        world.level_time.lock().unwrap().world_age = 42;
+        {
+            let mut navigation = cow.mob_entity.navigator.lock().unwrap();
+            navigation.tick(living);
+            let path = navigation.get_path().ok_or("missing refreshed route")?;
+            assert!(path.can_reach());
+            assert!(
+                path.get_nodes()
+                    .iter()
+                    .any(|node| node.pos.0.x == 4 && node.pos.0.z != 2)
+            );
+        }
         world.level.shutdown().await;
         Ok(())
     }

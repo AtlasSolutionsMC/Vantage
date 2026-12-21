@@ -39,9 +39,12 @@ impl FallingBlock {
 
     #[must_use]
     pub fn can_fall_through(state: &BlockState, block: &Block) -> bool {
-        // Vanilla also checks liquid(), but only water, lava and bubble columns set it and
-        // those are replaceable. is_liquid() would also match waterlogged blocks.
-        state.is_air() || block.has_tag(&tag::Block::MINECRAFT_FIRE) || state.replaceable()
+        // The stored liquid flag also covers waterlogged solids. Vanilla's
+        // `liquid()` does not treat those blocks as free space.
+        state.is_air()
+            || block.has_tag(&tag::Block::MINECRAFT_FIRE)
+            || (state.is_liquid() && !state.is_waterlogged())
+            || state.replaceable()
     }
 
     #[must_use]
@@ -146,5 +149,137 @@ impl BlockBehaviour for FallingBlock {
         }
         let state = args.world.get_block_state(args.position);
         FallingEntity::replace_spawn(args.world, *args.position, state.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+    use rustc_hash::FxHashSet;
+
+    #[test]
+    fn falling_through_liquid_excludes_waterlogged_solids() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let waterlogged = Block::OAK_SLAB
+            .set_waterlogged(Block::OAK_SLAB.default_state.id, true)
+            .ok_or("slab cannot be waterlogged")?
+            .to_state();
+        assert!(FallingBlock::can_fall_through(
+            Block::WATER.default_state,
+            &Block::WATER
+        ));
+        assert!(FallingBlock::can_fall_through(
+            Block::LAVA.default_state,
+            &Block::LAVA
+        ));
+        assert!(!FallingBlock::can_fall_through(
+            waterlogged,
+            &Block::OAK_SLAB
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn falling_support_removal_waits_two_ticks() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(8, 65, 8);
+        chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+        world.set_block_state(&pos, Block::SAND.default_state.id, BlockFlags::NOTIFY_ALL);
+        let step = || {
+            world
+                .level
+                .get_tick_data(&FxHashSet::default(), 0)
+                .block_ticks
+        };
+        assert!(step().is_empty());
+        let placed = step();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].position, pos);
+        FallingBlock.on_scheduled_tick(OnScheduledTickArgs {
+            world: &world,
+            block: &Block::SAND,
+            position: &pos,
+        });
+        assert_eq!(world.get_block(&pos), &Block::SAND);
+
+        world.set_block_state(
+            &pos.down(),
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert!(step().is_empty());
+        let due = step();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].position, pos);
+        // A restored support prevents the queued fall.
+        world.set_block_state(
+            &pos.down(),
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        FallingBlock.on_scheduled_tick(OnScheduledTickArgs {
+            world: &world,
+            block: &Block::SAND,
+            position: &pos,
+        });
+        assert_eq!(world.get_block(&pos), &Block::SAND);
+        assert!(world.entities.load().is_empty());
+
+        // Drain any update scheduled by restoring the support before removing it again.
+        step();
+        step();
+        world.set_block_state(
+            &pos.down(),
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert!(step().is_empty());
+        assert_eq!(step().len(), 1);
+        FallingBlock.on_scheduled_tick(OnScheduledTickArgs {
+            world: &world,
+            block: &Block::SAND,
+            position: &pos,
+        });
+        assert_eq!(world.get_block(&pos), &Block::AIR);
+        assert_eq!(world.entities.load().len(), 1);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concrete_powder_hardens_on_neighbor_shape_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(8, 65, 8);
+        chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+        world.set_block_state(
+            &pos,
+            Block::WHITE_CONCRETE_POWDER.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert_eq!(world.get_block(&pos), &Block::WHITE_CONCRETE_POWDER);
+        world.set_block_state(
+            &pos.offset(BlockDirection::East.to_offset()),
+            Block::WATER.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert_eq!(world.get_block(&pos), &Block::WHITE_CONCRETE);
+        world.level.shutdown().await;
+        Ok(())
     }
 }

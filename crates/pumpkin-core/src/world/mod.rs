@@ -29,6 +29,8 @@ mod active_chunks;
 pub mod brightness;
 pub mod chunker;
 mod entity_index;
+#[cfg(test)]
+mod entity_lifecycle_tests;
 pub(crate) use entity_index::EntityIndex;
 pub mod cat_spawner;
 pub mod entity_islands;
@@ -104,9 +106,9 @@ use pumpkin_data::{
     world::{RAW, WorldEvent},
 };
 use pumpkin_data::{BlockDirection, BlockState, HorizontalFacingExt, translation};
+use pumpkin_inventory::Inventory;
 use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 use pumpkin_inventory::screen_handler::InventoryPlayer;
-use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
 use pumpkin_protocol::bedrock::client::set_actor_data::{
     CCreakingPropertySchema, CSetActorData, PropertySyncData,
@@ -119,7 +121,7 @@ use pumpkin_protocol::java::client::play::{
     PlayerSpawnData,
 };
 use pumpkin_protocol::java::client::play::{
-    CPlayerSpawnPosition, CRecipeBookAdd, CRecipeBookSettings, CSystemChatMessage,
+    CPlayerSpawnPosition, CRecipeBookAdd, CSystemChatMessage,
 };
 use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_protocol::{
@@ -401,6 +403,9 @@ pub struct World {
     pub block_entities: DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>>,
     /// Moving blocks, for their tick order and collisions.
     pub(crate) moving_blocks: redstone::moving_blocks::MovingBlocks,
+    /// Recent torch shutoffs used to detect burnout in this level.
+    pub(crate) redstone_torch_toggles:
+        std::sync::Mutex<crate::block::blocks::redstone::redstone_torch::TorchToggles>,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
     wet_vein_retries: crossbeam::queue::SegQueue<ChunkPos>,
     /// Persistent custom data for the world (matching Bukkit's `PersistentDataHolder`)
@@ -622,6 +627,7 @@ impl World {
             server,
             block_entities: DashMap::new(),
             moving_blocks: redstone::moving_blocks::MovingBlocks::default(),
+            redstone_torch_toggles: std::sync::Mutex::default(),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             wet_vein_retries: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
@@ -999,12 +1005,6 @@ impl World {
         }
         drop(active_chunks);
         drop(tracker);
-        let spawnable_chunks = self.count_natural_spawn_chunks(
-            players
-                .iter()
-                .filter(|player| spectators_generate_chunks || !player.is_spectator())
-                .map(|player| player.get_entity().chunk_pos.load()),
-        );
         for &pos in &loaded_for_poi {
             self.index_test_instance_pois(pos);
         }
@@ -1086,12 +1086,6 @@ impl World {
                     .remove(&pos);
             }
         }
-
-        self.spawn_state.store(Arc::new(SpawnState::new(
-            spawnable_chunks,
-            &self.entities,
-            self,
-        )));
     }
 
     fn process_poi_chunks(&self) {
@@ -1184,7 +1178,35 @@ impl World {
     pub async fn shutdown(&self) -> Result<(), String> {
         let result = self.save_for_shutdown().await;
         self.close_storage().await;
+        self.release_entity_registries();
         result
+    }
+
+    /// Releases the ownership cycles between a closed world and its entities.
+    /// Call only after the final save and unload callbacks have completed.
+    pub(crate) fn release_entity_registries(&self) {
+        let entities = self.entities.swap(Arc::new(Vec::new()));
+        for entity in entities.iter() {
+            let base = entity.get_entity();
+            if base
+                .removal_reason
+                .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
+                .is_ok()
+            {
+                base.removed.store(true, Ordering::Release);
+            }
+            if let Some(mob) = entity.get_mob() {
+                mob.get_mob_entity().finish_removal(mob);
+            }
+        }
+        self.entity_tracker.entity_map.clear();
+        // Block listeners can retain a vibration's source entity, which in turn owns the world.
+        self.block_entities.clear();
+        self.players.store(Arc::new(Vec::new()));
+        self.players_in_credits.store(Arc::new(Vec::new()));
+        while self.pending_portal_teleports.pop().is_some() {}
+        while self.pending_mounts.pop().is_some() {}
+        self.level.world_portal.store(Arc::new(None));
     }
 
     pub(crate) async fn save_for_shutdown(&self) -> Result<(), String> {
@@ -3312,21 +3334,16 @@ impl World {
         }
         self.pending_block_ticks_this_tick.clear();
 
-        // 2. Parallel Fluid Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .fluid_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let fluid = world.get_fluid(&pos);
-                    if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
-                        pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
-                    }
-                }
-            });
+        // Earlier scheduled updates can replace the fluid at a later tick's position.
+        for scheduled_tick in &tick_data.fluid_ticks {
+            let pos = scheduled_tick.position;
+            let fluid = self.get_fluid(&pos);
+            if fluid.matches_type(scheduled_tick.value)
+                && let Some(handler) = self.block_registry.get_pumpkin_fluid(fluid.id)
+            {
+                handler.on_scheduled_tick(self, fluid, &pos);
+            }
+        }
 
         // 3. Parallel Random Ticks via Rayon
         let world = self.clone();
@@ -3369,7 +3386,19 @@ impl World {
             });
 
         // 4. Calculate Spawn List (Sequential setup)
-        let spawn_state = self.spawn_state.load();
+        // Snapshot the current entities after scheduled ticks, immediately before natural
+        // spawning. Only successful natural spawns update this tick's budget afterward.
+        let spectators_generate_chunks =
+            self.level_info.load().game_rules.spectators_generate_chunks;
+        let spawnable_chunks = self.count_natural_spawn_chunks(
+            self.players
+                .load()
+                .iter()
+                .filter(|player| spectators_generate_chunks || !player.is_spectator())
+                .map(|player| player.get_entity().chunk_pos.load()),
+        );
+        let spawn_state = Arc::new(SpawnState::new(spawnable_chunks, &self.entities, self));
+        self.spawn_state.store(spawn_state.clone());
         let (spawn_mobs, spawn_monsters, peaceful) = {
             let lock = self.level_info.load();
             (
@@ -5251,12 +5280,14 @@ impl World {
             && server.advanced_config.recipe.send_recipes
             && java_client.version.load() >= JavaMinecraftVersion::V_1_21_2
         {
-            let settings_packet = CRecipeBookSettings::default_closed();
+            let settings_packet = player.recipe_book_settings_packet();
             if let Ok(data) = java_client.serialize_packet(&settings_packet) {
                 java_client.send_packet_now(data).await;
             }
             let dynamic_recipes = server.recipe_manager.get_dynamic_recipes();
-            let add_packet = CRecipeBookAdd::new(true, &dynamic_recipes);
+            let (known, highlighted) = player.recipe_book_display_ids(&dynamic_recipes);
+            let add_packet = CRecipeBookAdd::selected(true, &dynamic_recipes, &known)
+                .with_highlights(&highlighted);
             if let Ok(data) = java_client.serialize_packet(&add_packet) {
                 java_client.send_packet_now(data).await;
             }
@@ -5501,7 +5532,7 @@ impl World {
             .map_or_else(|| self.clone(), |s| s.find_respawn_dimension());
 
         // Copy spawn info from default world level_info to avoid holding lock across await
-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
+        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch) = {
             let info = default_world.level_info.load();
             (
                 info.spawn_x,
@@ -5509,7 +5540,6 @@ impl World {
                 info.spawn_z,
                 info.spawn_yaw,
                 info.spawn_pitch,
-                info.game_rules.keep_inventory,
             )
         };
 
@@ -5737,9 +5767,10 @@ impl World {
 
         // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
         player.set_client_loaded(false);
-        if !keep_inventory {
+        // Death already handled inventory drops or retention in the source world.
+        // Clearing here would also erase items added after death by plugins.
+        if !alive && !player.keep_level_on_respawn.swap(false, Ordering::Relaxed) {
             player.set_experience(0, 0.0, 0);
-            player.inventory.clear();
         }
 
         player.get_entity().set_pos(position);
@@ -6838,7 +6869,6 @@ impl World {
     pub fn spawn_entity_non_save(&self, entity: Arc<dyn EntityBase>) {
         let _base_entity = entity.get_entity();
         self.entity_tracker.add_entity(&entity, self);
-        self.spawn_state.load().add_entity(self, entity.as_ref());
 
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -6997,7 +7027,7 @@ impl World {
         }
 
         // Atomically reserve the UUID against concurrent spawns, existing entities, and online
-        // players before touching `spawn_state` or `entity_tracker`. Keeping insertion into
+        // players before touching `entity_tracker`. Keeping insertion into
         // `self.entities` last guarantees `remove_entity` cannot outrun tracker registration.
         let Some(pending_guard) =
             self.entity_index
@@ -7023,7 +7053,6 @@ impl World {
         // The entity stays live-only: it is written to its chunk's saved data on
         // unload (see `save_entities_by_chunk`), never at spawn, so it can't be both live and
         // serialized at once (which would double it on the next reload).
-        self.spawn_state.load().add_entity(self, entity.as_ref());
         self.entity_tracker.add_entity(&entity, self);
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -7078,7 +7107,6 @@ impl World {
             base_entity.remove_passenger(passenger.get_entity().entity_id);
         }
 
-        self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
         self.entities.rcu(|current_entities| {
             let mut new_entities = (**current_entities).clone();
@@ -7165,7 +7193,6 @@ impl World {
                 base.removed.store(true, Ordering::Release);
             }
             self.entity_tracker.remove_entity(entity.as_ref(), self);
-            self.spawn_state.load().remove_entity(self, entity.as_ref());
             if let Some(mob) = entity.get_mob() {
                 mob.get_mob_entity().finish_removal(mob);
             }
@@ -7477,7 +7504,12 @@ impl World {
             );
         }
 
-        if !flags.contains(BlockFlags::SKIP_BLOCK_ADDED_CALLBACK) && is_new_block {
+        // Torch onPlace also notifies neighbors when only its lit state changes.
+        let place_torch_state = !is_new_block
+            && (new_block == &Block::REDSTONE_TORCH || new_block == &Block::REDSTONE_WALL_TORCH);
+        if !flags.contains(BlockFlags::SKIP_BLOCK_ADDED_CALLBACK)
+            && (is_new_block || place_torch_state)
+        {
             self.on_block_placed(
                 position,
                 new_block,
@@ -7565,7 +7597,7 @@ impl World {
         }
     }
 
-    /// Runs the placed callbacks for a block and its fluid, like vanilla `BlockState.onPlace`.
+    /// Runs the placed callbacks for a block. Only liquid blocks have a fluid placement callback.
     pub(crate) fn on_block_placed(
         self: &Arc<Self>,
         position: &BlockPos,
@@ -7582,15 +7614,19 @@ impl World {
             replaced_block_state_id,
             moved,
         );
-        let new_fluid = self.get_fluid(position);
-        self.block_registry.on_placed_fluid(
-            self,
-            new_fluid,
-            block_state_id,
-            position,
-            replaced_block_state_id,
-            moved,
-        );
+        if (new_block == &Block::WATER || new_block == &Block::LAVA)
+            && self.get_block(position) == new_block
+        {
+            let new_fluid = self.get_fluid(position);
+            self.block_registry.on_placed_fluid(
+                self,
+                new_fluid,
+                block_state_id,
+                position,
+                replaced_block_state_id,
+                moved,
+            );
+        }
     }
 
     pub fn break_block(
@@ -7658,6 +7694,19 @@ impl World {
         cause: Option<&Arc<Player>>,
         mining: bool,
     ) -> Option<&'static BlockState> {
+        if broken_block == &Block::TNT
+            && let Some(player) = cause
+        {
+            crate::block::blocks::tnt::TNTBlock::player_will_destroy(
+                self,
+                position,
+                broken_block_state,
+                player,
+            );
+            if self.get_block_state_id(position) != broken_block_state.id {
+                return None;
+            }
+        }
         let broken_block_state =
             crate::block::blocks::decorated_pot::DecoratedPotBlock::player_will_destroy(
                 self,
@@ -8784,6 +8833,16 @@ impl World {
         neighbor_updater::update_neighbors_at(self, block_pos, source_block, except);
     }
 
+    /// Sends block neighbor changes without performing shape updates.
+    pub(crate) fn update_block_neighbors_at(
+        self: &Arc<Self>,
+        block_pos: &BlockPos,
+        source_block: &Block,
+        except: Option<BlockDirection>,
+    ) {
+        neighbor_updater::update_block_neighbors_at(self, block_pos, source_block, except);
+    }
+
     /// Updates neighboring blocks of a block
     pub fn update_neighbors(
         self: &Arc<Self>,
@@ -8803,14 +8862,8 @@ impl World {
         position: &BlockPos,
         source_position: &BlockPos,
         source_block: &Block,
-        include_fluid: bool,
     ) {
-        let (block, fluid) = if include_fluid {
-            let (block, fluid) = self.get_block_and_fluid(position);
-            (block, Some(fluid))
-        } else {
-            (self.get_block(position), None)
-        };
+        let block = self.get_block(position);
 
         let mut event = crate::plugin::api::events::block::block_physics::BlockPhysicsEvent::new(
             self.clone(),
@@ -8834,10 +8887,13 @@ impl World {
             });
         }
 
-        if let Some(fluid) = fluid
-            && let Some(pumpkin_fluid) = self.block_registry.get_pumpkin_fluid(fluid.id)
-        {
-            pumpkin_fluid.on_neighbor_update(self, fluid, position, false);
+        // LiquidBlock receives neighborChanged as a block. Waterlogged solids receive
+        // their fluid scheduling through their own updateShape implementation.
+        if (block == &Block::WATER || block == &Block::LAVA) && self.get_block(position) == block {
+            let fluid = self.get_fluid(position);
+            if let Some(pumpkin_fluid) = self.block_registry.get_pumpkin_fluid(fluid.id) {
+                pumpkin_fluid.on_neighbor_update(self, fluid, position, false);
+            }
         }
     }
 
@@ -9034,6 +9090,19 @@ impl World {
         flags: BlockFlags,
     ) {
         let (block, block_state_id) = self.get_block_and_state_id(block_pos);
+
+        // LiquidBlock.updateShape schedules when either fluid state is a source.
+        if block == &Block::WATER || block == &Block::LAVA {
+            let (fluid, state) = Fluid::fluid_state_of(block_state_id);
+            if state.is_source || Fluid::fluid_state_of(neighbor_state_id).1.is_source {
+                self.schedule_fluid_tick(
+                    fluid,
+                    *block_pos,
+                    fluid.flow_in(self.dimension.fast_lava).tick_delay,
+                    TickPriority::Normal,
+                );
+            }
+        }
 
         if flags.contains(BlockFlags::SKIP_REDSTONE_WIRE_STATE_REPLACEMENT)
             && *block == Block::REDSTONE_WIRE
@@ -11990,6 +12059,149 @@ mod tests {
         assert!(called.get());
         assert!(world.level.reserve_vein_owner(&north).is_some());
         assert!(world.level.reserve_vein_owner(&owner).is_some());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_fluid_ticks_do_not_advance_replacements()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Fluid, TickPriority};
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let water = BlockPos::new(4, 64, 4);
+        let lava = BlockPos::new(12, 64, 12);
+        let chunk = pumpkin_world::chunk::ChunkData::empty_sync(0, 0);
+        chunk.set_block_absolute_y(4, 64, 4, Block::WATER.default_state.id);
+        chunk.set_block_absolute_y(12, 64, 12, Block::LAVA.default_state.id);
+        world
+            .level
+            .loaded_chunks
+            .insert(water.chunk_position(), chunk);
+        world.schedule_fluid_tick(&Fluid::LAVA, water, 1, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::WATER, water, 2, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::WATER, lava, 1, TickPriority::Normal);
+        world.schedule_fluid_tick(&Fluid::LAVA, lava, 2, TickPriority::Normal);
+        world.tick_chunks();
+        for pos in [water, lava] {
+            assert_eq!(world.get_block(&pos.down()).id, Block::AIR.id);
+        }
+        world.tick_chunks();
+        assert_eq!(world.get_block(&water.down()).id, Block::WATER.id);
+        assert_eq!(world.get_block(&lava.down()).id, Block::LAVA.id);
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fluid_ticks_follow_liquid_and_waterlogged_block_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_data::{BlockDirection, block_properties::WaterLikeProperties, fluid::Fluid};
+        use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let rail = BlockPos::new(8, 64, 8);
+        let source = BlockPos::new(4, 64, 4);
+        let flowing = BlockPos::new(12, 64, 12);
+        let slab = flowing.east();
+        let wet_rail = Block::POWERED_RAIL
+            .set_waterlogged(Block::POWERED_RAIL.default_state.id, true)
+            .ok_or("powered rail cannot be waterlogged")?;
+        let wet_slab = Block::OAK_SLAB
+            .set_waterlogged(Block::OAK_SLAB.default_state.id, true)
+            .ok_or("slab cannot be waterlogged")?;
+        let chunk = ChunkData::empty_sync(0, 0);
+        for (pos, state) in [
+            (rail.down(), Block::STONE.default_state.id),
+            (rail, wet_rail),
+            (source, Block::WATER.default_state.id),
+            (
+                flowing,
+                WaterLikeProperties { level: 1 }.to_state_id(&Block::WATER),
+            ),
+            (flowing.north(), Block::STONE.default_state.id),
+            (slab, wet_slab),
+        ] {
+            chunk.set_block_absolute_y(pos.0.x as usize, pos.0.y, pos.0.z as usize, state);
+        }
+        world
+            .level
+            .loaded_chunks
+            .insert(rail.chunk_position(), chunk);
+
+        // Block-only notifications reach the rail, but water is scheduled by its shape update.
+        world.update_block_neighbors_at(&rail.north(), &Block::REDSTONE_BLOCK, None);
+        world.update_neighbors_at(&rail.north(), &Block::REDSTONE_BLOCK, None);
+        assert_eq!(world.get_block_state_id(&rail), wet_rail);
+        assert!(!world.is_fluid_tick_scheduled(&rail, &Fluid::WATER));
+        world.replace_with_state_for_neighbor_update(
+            &rail,
+            BlockDirection::North,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        assert!(world.is_fluid_tick_scheduled(&rail, &Fluid::WATER));
+
+        // A liquid block itself receives block neighbor changes, including redstone updates.
+        world.update_block_neighbors_at(&source.north(), &Block::REDSTONE_BLOCK, None);
+        assert!(world.is_fluid_tick_scheduled(&source, &Fluid::WATER));
+
+        // Flowing liquid shapes schedule only when the current or neighboring fluid is a source.
+        world.replace_with_state_for_neighbor_update(
+            &flowing,
+            BlockDirection::North,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        assert!(!world.is_fluid_tick_scheduled(&flowing, &Fluid::WATER));
+        world.replace_with_state_for_neighbor_update(
+            &flowing,
+            BlockDirection::East,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        assert!(world.is_fluid_tick_scheduled(&flowing, &Fluid::WATER));
+
+        // Removing the support drops the rail and restores its contained water immediately.
+        world.set_block_state(
+            &rail.down(),
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        assert_eq!(world.get_block(&rail), &Block::WATER);
+        assert!(world.is_fluid_tick_scheduled(&rail, &Fluid::WATER));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn placing_a_waterlogged_solid_does_not_run_liquid_placement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_data::{BlockDirection, fluid::Fluid};
+        use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let pos = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
+        let wet_slab = Block::OAK_SLAB
+            .set_waterlogged(Block::OAK_SLAB.default_state.id, true)
+            .ok_or("slab cannot be waterlogged")?;
+        world.set_block_state(
+            &pos,
+            wet_slab,
+            BlockFlags::NOTIFY_LISTENERS | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        assert_eq!(world.get_block_state_id(&pos), wet_slab);
+        assert!(!world.is_fluid_tick_scheduled(&pos, &Fluid::WATER));
+        world.replace_with_state_for_neighbor_update(
+            &pos,
+            BlockDirection::Down,
+            BlockFlags::NOTIFY_LISTENERS,
+        );
+        assert!(world.is_fluid_tick_scheduled(&pos, &Fluid::WATER));
         world.level.shutdown().await;
         Ok(())
     }

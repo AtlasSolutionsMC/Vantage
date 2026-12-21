@@ -14,6 +14,9 @@ pub struct BlockIgniteEvent {
     /// The block that ignited this block.
     pub igniting_block: &'static Block,
 
+    /// The direct entity source, when present. `igniting_block` is air for entity ignition.
+    pub igniting_entity_id: Option<i32>,
+
     /// The player that ignited the block, if any.
     pub player: Option<Arc<Player>>,
 }
@@ -28,6 +31,7 @@ impl BlockIgniteEvent {
         Self {
             block_pos,
             igniting_block,
+            igniting_entity_id: None,
             player,
             cancelled: false,
         }

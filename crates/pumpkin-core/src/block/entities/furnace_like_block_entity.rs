@@ -14,6 +14,33 @@ pub(crate) const fn is_cooking_block(id: BlockId) -> bool {
     )
 }
 
+pub(crate) fn cooking_output(
+    items: &[ItemStack; 3],
+    recipe: &CookingRecipe,
+    limit: u8,
+) -> Option<ItemStack> {
+    if items[0].is_empty() {
+        return None;
+    }
+    let mut output = ItemStack::from(&recipe.result);
+    for (component, value) in recipe.result.components {
+        output.patch.push((*component, Some(value.clone_dyn())));
+    }
+    let existing = &items[2];
+    if output.is_empty()
+        || (!existing.is_empty() && !existing.are_items_and_components_equal(&output))
+    {
+        return None;
+    }
+    let count = if existing.is_empty() {
+        0
+    } else {
+        existing.item_count
+    };
+    (count.checked_add(output.item_count)? <= limit.min(output.get_max_stack_size()))
+        .then_some(output)
+}
+
 /// Trait for extracting smelting experience from cooking block entities.
 pub trait CookingBlockEntityBase:
     Sync + Send + Inventory + PropertyDelegate + BlockEntity + Clearable
@@ -146,69 +173,42 @@ macro_rules! impl_cooking_block_entity_base {
                     return false;
                 };
 
-                let is_top_items_empty = items[0].is_empty();
-                let side_item_stack = &items[2];
-
-                if side_item_stack.is_empty() {
-                    return !is_top_items_empty;
-                }
-
-                if let Some(recipe_output_item) = pumpkin_data::item::Item::from_registry_key(
-                    recipe
-                        .result
-                        .id
-                        .strip_prefix("minecraft:")
-                        .unwrap_or(&recipe.result.id),
-                ) && !is_top_items_empty
-                    && recipe_output_item.id == side_item_stack.item.id
-                    && side_item_stack.item_count < max_count
-                    && side_item_stack.item_count < side_item_stack.get_max_stack_size()
-                {
-                    return true;
-                }
-                false
+                $crate::block::entities::furnace_like_block_entity::cooking_output(
+                    &items, recipe, max_count,
+                )
+                .is_some()
             }
+
             fn craft_recipe(&self, recipe: Option<&pumpkin_data::recipes::CookingRecipe>) -> bool {
-                let can_accept_output =
-                    self.can_accept_recipe_output(recipe, self.get_max_count_per_stack());
-                if let Some(recipe) = recipe {
-                    if can_accept_output {
-                        let Ok(mut items) = self.items.try_write() else {
-                            return false;
-                        };
-                        let Some(output_item) = pumpkin_data::item::Item::from_registry_key(
-                            recipe
-                                .result
-                                .id
-                                .strip_prefix("minecraft:")
-                                .unwrap_or(&recipe.result.id),
-                        ) else {
-                            return false;
-                        };
-                        let output_item_stack = ItemStack::new(recipe.result.count, output_item);
+                let Some(recipe) = recipe else { return false };
+                let max_count = self.get_max_count_per_stack();
+                let Ok(mut items) = self.items.try_write() else {
+                    return false;
+                };
+                let Some(output) =
+                    $crate::block::entities::furnace_like_block_entity::cooking_output(
+                        &items, recipe, max_count,
+                    )
+                else {
+                    return false;
+                };
+                if items[2].is_empty() {
+                    items[2] = output;
+                } else {
+                    items[2].increment(output.item_count);
+                }
+                // Track recipe usage for XP calculation (vanilla RecipesUsed format)
+                self.add_recipe_used(recipe);
 
-                        if items[2].are_equal(ItemStack::EMPTY) {
-                            items[2] = output_item_stack;
-                        } else if items[2].are_items_and_components_equal(&output_item_stack) {
-                            items[2].increment(1);
-                        }
-
-                        // Track recipe usage for XP calculation (vanilla RecipesUsed format)
-                        self.add_recipe_used(recipe);
-
-                        if items[0].item.id == pumpkin_data::item::Item::WET_SPONGE.id
-                            && !items[1].is_empty()
-                            && items[1].item.id == pumpkin_data::item::Item::BUCKET.id
-                        {
-                            items[1] = ItemStack::new(1, &pumpkin_data::item::Item::WATER_BUCKET);
-                        }
-
-                        items[0].decrement(1);
-                        return true;
-                    }
+                if items[0].item.id == pumpkin_data::item::Item::WET_SPONGE.id
+                    && !items[1].is_empty()
+                    && items[1].item.id == pumpkin_data::item::Item::BUCKET.id
+                {
+                    items[1] = ItemStack::new(1, &pumpkin_data::item::Item::WATER_BUCKET);
                 }
 
-                false
+                items[0].decrement(1);
+                true
             }
         }
     };
@@ -868,6 +868,44 @@ pub fn build_furnace_actor(
 mod tests {
     use super::*;
     use pumpkin_util::math::position::BlockPos;
+
+    #[test]
+    fn output_rejects_different_components_and_overflow() {
+        use crate::block::entities::furnace::FurnaceBlockEntity;
+        use pumpkin_data::{
+            item::Item,
+            recipes::{CookingRecipeType, RECIPES_COOKING},
+        };
+
+        let CookingRecipeType::Smelting(recipe) = RECIPES_COOKING
+            .iter()
+            .find(|r| matches!(r, CookingRecipeType::Smelting(_)))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let mut recipe = recipe.clone();
+        recipe.result.id = "minecraft:diamond";
+        recipe.result.count = 2;
+        let furnace = FurnaceBlockEntity::new(BlockPos::new(0, 0, 0));
+        furnace.set_stack(0, ItemStack::new(1, &Item::IRON_ORE));
+        furnace.set_stack(2, ItemStack::new(63, &Item::DIAMOND));
+        assert!(!furnace.can_accept_recipe_output(Some(&recipe), 64));
+        assert!(!furnace.craft_recipe(Some(&recipe)));
+        assert_eq!(furnace.get_stack(0).item_count, 1);
+        furnace.set_stack(2, ItemStack::new(62, &Item::DIAMOND));
+        assert!(furnace.craft_recipe(Some(&recipe)));
+        assert_eq!(furnace.get_stack(2).item_count, 64);
+        let mut altered = ItemStack::new(1, &Item::DIAMOND);
+        altered.set_data_component(pumpkin_data::data_component_impl::CustomNameImpl {
+            name: pumpkin_util::text::TextComponent::text("Named"),
+        });
+        furnace.set_stack(2, altered);
+        furnace.set_stack(0, ItemStack::new(1, &Item::IRON_ORE));
+        assert!(!furnace.can_accept_recipe_output(Some(&recipe), 64));
+        assert!(!furnace.craft_recipe(Some(&recipe)));
+        assert_eq!(furnace.get_stack(0).item_count, 1);
+    }
 
     #[test]
     fn furnace_actor_builder() {

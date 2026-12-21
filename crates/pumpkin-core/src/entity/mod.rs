@@ -5727,10 +5727,6 @@ impl Entity {
 
         // Tear down `source_world` registration in the same order as `World::discard_entity`.
         source_world
-            .spawn_state
-            .load()
-            .remove_entity(source_world, old_arc.as_ref());
-        source_world
             .entity_tracker
             .remove_entity(old_arc.as_ref(), source_world);
         source_world.entities.rcu(|current_entities| {

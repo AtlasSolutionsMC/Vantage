@@ -142,6 +142,12 @@ impl FireBlock {
             if world.fire_block_event(pos, block, event).is_none() {
                 return;
             }
+            if block == &Block::TNT && !TNTBlock::allow_prime(world, pos, "FIRE") {
+                return;
+            }
+            if world.get_block_state_id(pos) != state_id {
+                return;
+            }
             let old_block = block;
             if rand::rng().random_range(0..(age + 10) as i32) < 5
                 && !Self::is_near_rain(world.as_ref(), pos)

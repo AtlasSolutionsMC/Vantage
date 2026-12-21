@@ -23,6 +23,7 @@ pub struct Hunt {
     condition: TargetCondition,
     only: Option<MobFilter>,
     gate: Option<MobFilter>,
+    continue_gate: Option<MobFilter>,
     predicate: Option<TargetPredicateFn>,
     unseen_memory_ticks: Option<i32>,
     range_scale: f64,
@@ -39,6 +40,7 @@ impl Hunt {
             condition: TargetCondition::Always,
             only: None,
             gate: None,
+            continue_gate: None,
             predicate: None,
             unseen_memory_ticks: None,
             range_scale: 1.0,
@@ -70,6 +72,13 @@ impl Hunt {
     #[must_use]
     pub const fn gated_by(mut self, gate: MobFilter) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// See [`ActiveTargetGoal::continuing_while`].
+    #[must_use]
+    pub const fn continuing_while(mut self, gate: MobFilter) -> Self {
+        self.continue_gate = Some(gate);
         self
     }
 
@@ -107,6 +116,9 @@ impl Hunt {
         }
         if let Some(gate) = self.gate {
             goal = goal.gated_by(gate);
+        }
+        if let Some(gate) = self.continue_gate {
+            goal = goal.continuing_while(gate);
         }
         if let Some(ticks) = self.unseen_memory_ticks {
             goal = goal.forget_unseen_after(ticks);

@@ -237,6 +237,22 @@ impl EffectParticle {
     }
 }
 
+/// Vanilla checks the number of non-passengers only on one in four eligible ticks.
+fn cramming_damage_due(
+    max_cramming: i64,
+    pushable: &[Arc<dyn EntityBase>],
+    roll: impl FnOnce() -> u32,
+) -> bool {
+    max_cramming > 0
+        && pushable.len() as i64 >= max_cramming
+        && roll() == 0
+        && pushable
+            .iter()
+            .filter(|entity| !entity.is_passenger())
+            .count() as i64
+            >= max_cramming
+}
+
 pub(crate) fn is_allowed_by_team_rules(
     own_team: Option<&crate::world::scoreboard::Team>,
     their_team: Option<&crate::world::scoreboard::Team>,
@@ -2479,6 +2495,20 @@ impl LivingEntity {
     }
 
     pub(crate) fn push_entities(&self, dyn_self: &dyn EntityBase) {
+        // ArmorStand overrides LivingEntity.pushEntities. Only rideable carts are
+        // pushed, and only when their positions are within the vanilla distance.
+        if self.entity.entity_type == &EntityType::ARMOR_STAND {
+            let world = self.entity.world.load();
+            let bounds = self.entity.bounding_box.load();
+            let pos = self.entity.pos.load();
+            for cart in world.get_entities_of_type_at_box(&bounds, |ty| ty == &EntityType::MINECART)
+            {
+                if cart.get_entity().pos.load().squared_distance_to_vec(&pos) <= 0.2 {
+                    cart.push(dyn_self);
+                }
+            }
+            return;
+        }
         if dyn_self.get_mob().is_some_and(|mob| !mob.pushes_entities()) {
             return;
         }
@@ -2512,17 +2542,8 @@ impl LivingEntity {
             GameRuleValue::Int(value) => value,
             GameRuleValue::Bool(_) => 0,
         };
-        if max_cramming > 0
-            && pushable.len() as i64 > max_cramming - 1
-            && rand::random::<u32>().is_multiple_of(4)
-        {
-            let count = pushable
-                .iter()
-                .filter(|entity| !entity.is_passenger())
-                .count();
-            if count as i64 > max_cramming - 1 {
-                dyn_self.damage(dyn_self, 6.0, DamageType::CRAMMING);
-            }
+        if cramming_damage_due(max_cramming, &pushable, || rand::random_range(0..4)) {
+            dyn_self.damage(dyn_self, 6.0, DamageType::CRAMMING);
         }
 
         for entity in pushable {
@@ -3303,6 +3324,13 @@ impl LivingEntity {
             .compare_exchange(false, true, Relaxed, Relaxed)
             .is_ok()
         {
+            if let Some(player) = dyn_self.get_player() {
+                player.keep_level_on_respawn.store(
+                    world.level_info.load().game_rules.keep_inventory
+                        || player.gamemode.load() == GameMode::Spectator,
+                    Relaxed,
+                );
+            }
             if let Some(mob) = dyn_self.get_mob() {
                 mob.on_die(cause.or(source));
             }
@@ -3391,7 +3419,7 @@ impl LivingEntity {
 
             // Award experience
             if perished
-                && params.killed_by_player.unwrap_or(false)
+                && (dyn_self.get_player().is_some() || params.killed_by_player.unwrap_or(false))
                 && world.level_info.load().game_rules.mob_drops
                 && dyn_self.should_drop_experience()
             {
@@ -3523,6 +3551,8 @@ impl LivingEntity {
             let death_message = Self::get_death_message(dyn_self, damage_type, source, cause);
             let mut final_death_message = death_message;
             if let Some(player) = dyn_self.get_player() {
+                // Use the rule captured when death began, including spectator retention.
+                let mut keep_inventory = player.keep_level_on_respawn.load(Relaxed);
                 if let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
                     && let Some(server) = world.server.upgrade()
                 {
@@ -3532,14 +3562,16 @@ impl LivingEntity {
                             final_death_message.clone(),
                             0,
                         );
+                    event.keep_inventory = keep_inventory;
                     event = server.plugin_manager.fire_blocking(&server, event);
                     if event.cancelled {
                         return;
                     }
                     final_death_message = event.death_message;
+                    keep_inventory = event.keep_inventory;
                 }
 
-                player.handle_killed(&final_death_message);
+                player.handle_killed_with_inventory_rule(&final_death_message, keep_inventory);
             }
 
             if show_death_messages && let Some(server) = world.server.upgrade() {
@@ -6625,6 +6657,119 @@ mod ai_step_tests {
     }
 
     #[tokio::test]
+    async fn entity_collision_armor_stand_only_pushes_close_rideable_carts() -> TestResult {
+        use crate::entity::decoration::armor_stand::ArmorStandEntity;
+        use crate::entity::vehicle::minecart::{AbstractMinecart, MinecartType};
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = Arc::new(ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        )));
+        let near = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.8, 64.0, 0.5),
+            MinecartType::Rideable,
+        ));
+        let far = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(1.1, 64.0, 0.5),
+            MinecartType::Rideable,
+        ));
+        let chest = Arc::new(AbstractMinecart::new(
+            world.clone(),
+            Vector3::new(0.7, 64.0, 0.5),
+            MinecartType::Chest,
+        ));
+        let cow = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        cow.get_entity().set_pos(Vector3::new(0.6, 64.0, 0.5));
+        assert!(world.add_entity_silent(stand.clone()));
+        assert!(world.add_entity_silent(near.clone()));
+        assert!(world.add_entity_silent(far.clone()));
+        assert!(world.add_entity_silent(chest.clone()));
+        assert!(world.add_entity_silent(cow.clone()));
+
+        stand
+            .get_living_entity()
+            .ok_or("missing living entity")?
+            .push_entities(stand.as_ref());
+        let near_velocity = near.get_entity().velocity.load();
+        let far_velocity = far.get_entity().velocity.load();
+        let chest_velocity = chest.get_entity().velocity.load();
+        let cow_velocity = cow.get_entity().velocity.load();
+        world.level.shutdown().await;
+
+        let zero = Vector3::new(0.0, 0.0, 0.0);
+        assert_ne!(near_velocity, zero);
+        assert_eq!(far_velocity, zero);
+        assert_eq!(chest_velocity, zero);
+        assert_eq!(cow_velocity, zero);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entity_collision_separates_mobs_and_respects_no_physics() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let first = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        let second = Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0))));
+        second.get_entity().set_pos(Vector3::new(0.1, 64.0, 0.0));
+        assert!(world.add_entity_silent(first.clone()));
+        assert!(world.add_entity_silent(second.clone()));
+
+        first.mob.living_entity.push_entities(first.as_ref());
+        let first_velocity = first.get_entity().velocity.load();
+        let second_velocity = second.get_entity().velocity.load();
+        let zero = Vector3::new(0.0, 0.0, 0.0);
+        first.get_entity().velocity.store(zero);
+        second.get_entity().velocity.store(zero);
+        second
+            .get_entity()
+            .no_physics
+            .store(true, Ordering::Relaxed);
+        first.mob.living_entity.push_entities(first.as_ref());
+        let ghost_first = first.get_entity().velocity.load();
+        let ghost_second = second.get_entity().velocity.load();
+        world.level.shutdown().await;
+
+        assert!(first_velocity.x < 0.0);
+        assert!(second_velocity.x > 0.0);
+        assert_eq!(first_velocity.x, -second_velocity.x);
+        assert_eq!(ghost_first, zero);
+        assert_eq!(ghost_second, zero);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cramming_requires_a_successful_roll_and_enough_non_passengers() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let entities: Vec<Arc<dyn EntityBase>> = (0..3)
+            .map(|_| {
+                Arc::new(probe(world.clone(), Arc::new(AtomicUsize::new(0)))) as Arc<dyn EntityBase>
+            })
+            .collect();
+        entities[0]
+            .get_entity()
+            .add_passenger_silently(entities[0].clone(), entities[2].clone());
+        assert!(entities[2].is_passenger());
+
+        assert!(!super::cramming_damage_due(0, &entities, || panic!(
+            "disabled"
+        )));
+        assert!(!super::cramming_damage_due(4, &entities, || panic!(
+            "below threshold"
+        )));
+        assert!(!super::cramming_damage_due(2, &entities, || 1));
+        assert!(super::cramming_damage_due(2, &entities, || 0));
+        assert!(!super::cramming_damage_due(3, &entities, || 0));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn follow_range_updates_resize_the_search_budget_even_when_reverted() -> TestResult {
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
@@ -7658,5 +7803,80 @@ mod equipment_enchantment_tests {
         bow.enchant(&Enchantment::PUNCH, 2);
         assert_eq!(EnchantmentHelper::modify_melee_knockback(&bow, 0.0), 0.0);
         assert!(EnchantmentHelper::modify_knockback(&bow, 0.0) > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod raid_omen_tests {
+    use pumpkin_data::{
+        dimension::Dimension, effect::StatusEffect, poi_type::PoiType, potion::Effect,
+    };
+    use pumpkin_util::{
+        Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3,
+    };
+
+    use crate::entity::ai::test_support;
+    use crate::world::raid::Raid;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bad_omen_converts_on_its_last_tick_only_when_eligible() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let player = server
+            .spawn_simulated_player(&world, "OmenTest", Vector3::new(0.5, 64.0, 0.5), GameMode::Survival)
+            .await?;
+        let player = player.player();
+        let home = BlockPos::new(0, 64, 0);
+        {
+            let mut pois = world.portal_poi.lock().unwrap();
+            assert!(pois.add_poi(home, PoiType::Home));
+            assert!(pois.acquire_ticket(&home));
+        }
+        let omen = |duration| Effect {
+            effect_type: &StatusEffect::BAD_OMEN,
+            duration,
+            amplifier: 2,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+            blend: true,
+        };
+        world.set_difficulty(Difficulty::Peaceful);
+        assert!(player.add_effect(omen(10)));
+        player.living_entity.tick_effects();
+        assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
+        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 9);
+
+        world.set_difficulty(Difficulty::Normal);
+        let raid_position = BlockPos::new(64, 64, 0);
+        world.raids.lock().unwrap().raid_map.insert(
+            1,
+            Raid::new(1, raid_position, Difficulty::Normal),
+        );
+        player.living_entity.entity.set_pos(Vector3::new(64.5, 64.0, 0.5));
+        player.living_entity.tick_effects();
+        assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
+        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 8);
+
+        player.living_entity.entity.set_pos(Vector3::new(0.5, 64.0, 0.5));
+        world.raids.lock().unwrap().get_mut(1).unwrap()
+            .set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
+        player.living_entity.tick_effects();
+        assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
+        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 7);
+
+        world.raids.lock().unwrap().get_mut(1).unwrap().set_raid_omen_level(4);
+        player.remove_effect(&StatusEffect::BAD_OMEN);
+        assert!(player.add_effect(omen(1)));
+        player.living_entity.tick_effects();
+        assert!(!player.has_effect(&StatusEffect::BAD_OMEN));
+        assert_eq!(
+            player.get_effect(&StatusEffect::RAID_OMEN).map(|effect| (effect.duration, effect.amplifier)),
+            Some((600, 2)),
+        );
+        assert_eq!(player.get_raid_omen_position(), Some(home));
+        world.level.shutdown().await;
+        Ok(())
     }
 }

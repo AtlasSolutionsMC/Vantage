@@ -90,6 +90,11 @@ pub trait BehaviorControl: Send + Sync {
     fn try_start(&mut self, tick: &mut BrainTick<'_>) -> bool;
     fn tick_or_stop(&mut self, tick: &mut BrainTick<'_>);
     fn do_stop(&mut self, tick: &mut BrainTick<'_>);
+    /// Resume a compound behavior after its queued effects have been applied.
+    fn resume(&mut self, _tick: &mut BrainTick<'_>) {}
+    fn is_suspended(&self) -> bool {
+        false
+    }
     fn debug_string(&self) -> String;
 }
 

@@ -1,5 +1,4 @@
 use pumpkin_data::BlockDirection;
-use pumpkin_data::tag::{self, Taggable};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::entity::ai::pathfinder::{
@@ -35,10 +34,12 @@ impl AmphibiousNodeEvaluator {
 
     #[must_use]
     pub fn frog(prefers_shallow_swimming: bool) -> Self {
-        Self {
+        let mut evaluator = Self {
             frog: true,
             ..Self::new(prefers_shallow_swimming)
-        }
+        };
+        evaluator.walk.is_frog = true;
+        evaluator
     }
 
     fn is_vertical_neighbor_valid(vertical_node: Option<&Node>, pos: &Node) -> bool {
@@ -156,34 +157,7 @@ impl NodeEvaluator for AmphibiousNodeEvaluator {
     }
 
     fn get_path_type(&mut self, context: &mut PathfindingContext, pos: Vector3<i32>) -> PathType {
-        if self.frog
-            && context
-                .world()
-                .get_block(&BlockPos(pos.add_raw(0, -1, 0)))
-                .has_tag(&tag::Block::MINECRAFT_FROG_PREFER_JUMP_TO)
-        {
-            return PathType::Open;
-        }
-        let block_path_type = context.get_path_type_from_state(pos);
-        if block_path_type == PathType::Water {
-            for dir in [
-                BlockDirection::Down,
-                BlockDirection::Up,
-                BlockDirection::North,
-                BlockDirection::South,
-                BlockDirection::West,
-                BlockDirection::East,
-            ] {
-                let neighbor_pos = pos + dir.to_offset();
-                let path_type = context.get_path_type_from_state(neighbor_pos);
-                if path_type == PathType::Blocked {
-                    return PathType::WaterBorder;
-                }
-            }
-            PathType::Water
-        } else {
-            self.walk.get_path_type(context, pos)
-        }
+        self.walk.get_path_type(context, pos)
     }
 
     fn set_can_pass_doors(&mut self, can_pass: bool) {

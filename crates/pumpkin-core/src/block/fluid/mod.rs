@@ -15,11 +15,63 @@ use super::{BlockIsReplacing, registry::BlockActionResult};
 use crate::entity::{EntityBase, player::Player};
 use crate::{server::Server, world::World};
 use pumpkin_data::BlockDirection;
-use pumpkin_data::BlockStateId;
+use pumpkin_data::{
+    Block, BlockStateId,
+    game_event::GameEvent,
+    sound::{Sound, SoundCategory},
+    tag::{self, Taggable},
+};
 use pumpkin_data::{fluid::Fluid, item::Item};
 use pumpkin_protocol::java::server::play::SUseItemOn;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
+
+/// Places water in a container block, including the extinguishing behavior of candles and campfires.
+pub(crate) fn waterlog_block(world: &Arc<World>, pos: &BlockPos, state: BlockStateId) -> bool {
+    let block = Block::from_state_id(state);
+    if !block.is_waterloggable() || block.is_waterlogged(state) {
+        return false;
+    }
+    let Some(mut waterlogged) = block.set_waterlogged(state, true) else {
+        return false;
+    };
+    let extinguish = if block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
+        let mut props =
+            pumpkin_data::block_properties::CampfireLikeProperties::from_state_id(state);
+        let lit = props.lit;
+        props.lit = false;
+        props.waterlogged = true;
+        waterlogged = props.to_state_id(block);
+        lit.then_some(Sound::EntityGenericExtinguishFire)
+    } else if block.has_tag(&tag::Block::MINECRAFT_CANDLES) {
+        let mut props = pumpkin_data::block_properties::CandleLikeProperties::from_state_id(state);
+        let lit = props.lit;
+        props.lit = false;
+        props.waterlogged = true;
+        waterlogged = props.to_state_id(block);
+        lit.then_some(Sound::BlockCandleExtinguish)
+    } else {
+        None
+    };
+    if world
+        .set_block_state_if(pos, waterlogged, BlockFlags::NOTIFY_ALL, |id| id == state)
+        .is_none()
+    {
+        return false;
+    }
+    if let Some(sound) = extinguish {
+        world.play_sound(sound, SoundCategory::Blocks, &pos.to_centered_f64());
+        world.emit_game_event(GameEvent::BlockChange.name(), pos.to_centered_f64());
+    }
+    world.schedule_fluid_tick(
+        &Fluid::WATER,
+        *pos,
+        Fluid::WATER.flow.tick_delay,
+        TickPriority::Normal,
+    );
+    true
+}
 
 /// Fires `BlockFormEvent` and places the listener's block if the fluid is unchanged.
 /// Returns `None` once placed, else whether the fluid is still there.

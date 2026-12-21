@@ -2,7 +2,10 @@ use crate::world::portal::TeleportTransition;
 pub mod advancement;
 pub mod client_move;
 pub mod client_push;
+#[cfg(test)]
+mod container_death_tests;
 mod shoulders;
+pub mod recipe_book;
 pub mod simulated_player;
 pub mod statistics;
 
@@ -802,6 +805,8 @@ pub struct Player {
     pub experience_progress: AtomicCell<f32>,
     /// The player's total experience points.
     pub experience_points: AtomicI32,
+    /// The keep-inventory rule at the time of death also preserves experience.
+    pub(crate) keep_level_on_respawn: AtomicBool,
     pub item_cooldowns: std::sync::Mutex<HashMap<String, ItemCooldown>>,
     pub experience_pick_up_delay: Mutex<u32>,
     pub chunk_sender: Mutex<crate::net::ChunkSender>,
@@ -833,6 +838,7 @@ pub struct Player {
     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
+    pub recipe_book: Mutex<recipe_book::PlayerRecipeBook>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
     disconnecting_simulated: AtomicBool,
     pub enchantment_seed: AtomicI32,
@@ -1078,6 +1084,7 @@ impl Player {
                     .clone()
                     .new_player_advancement(gameprofile.id),
             )),
+            recipe_book: Mutex::default(),
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
@@ -1156,6 +1163,7 @@ impl Player {
             experience_level: AtomicI32::new(0),
             experience_progress: AtomicCell::new(0.0),
             experience_points: AtomicI32::new(0),
+            keep_level_on_respawn: AtomicBool::new(false),
             item_cooldowns: std::sync::Mutex::new(HashMap::new()),
             chunk_sender: Mutex::new(crate::net::ChunkSender::new()),
             chunk_listener: Mutex::new(world.level.chunk_listener.add_global_chunk_listener()),
@@ -4163,7 +4171,6 @@ impl Player {
         // experience handling
         self.tick_experience();
         self.tick_health();
-        self.tick_raid_omen();
         self.tick_maps(server);
 
         // Anti-spam counter decay
@@ -6892,54 +6899,6 @@ impl Player {
         }
     }
 
-    // TODO: port vanilla `BadOmenMobEffect` (peaceful/raid level checks, player pos, no fallback).
-    pub fn tick_raid_omen(&self) {
-        if self.is_spectator() {
-            return;
-        }
-
-        if let Some(bad_omen) = self.get_effect(&StatusEffect::BAD_OMEN)
-            && !self.has_effect(&StatusEffect::RAID_OMEN)
-        {
-            let world = self.world();
-            if !world.dimension.can_start_raid {
-                return;
-            }
-            let player_pos = self.living_entity.entity.block_pos.load();
-            let pos_f64 = self.living_entity.entity.pos.load();
-
-            let village_pos = world
-                .is_village(&player_pos)
-                .then_some(player_pos)
-                .or_else(|| {
-                    world.raids.try_lock().ok().and_then(|raids| {
-                        raids
-                            .get_nearby_raid(&player_pos, 64.0 * 64.0)
-                            .map(|r| r.center)
-                    })
-                });
-
-            if let Some(pos) = village_pos {
-                if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
-                    let bad_omen_amplifier = bad_omen.amplifier;
-                    p.living_entity.remove_effect(&StatusEffect::BAD_OMEN);
-                    p.set_raid_omen_position(pos);
-                    let effect = Effect {
-                        effect_type: &StatusEffect::RAID_OMEN,
-                        duration: 600,
-                        amplifier: bad_omen_amplifier,
-                        ambient: false,
-                        show_particles: true,
-                        show_icon: true,
-                        blend: true,
-                    };
-                    p.add_effect(effect);
-                }
-                world.play_sound(Sound::BlockBellResonate, SoundCategory::Neutral, &pos_f64);
-            }
-        }
-    }
-
     pub fn set_health(&self, health: f32) {
         self.living_entity.set_health(health);
         self.send_health();
@@ -7213,6 +7172,17 @@ impl Player {
     }
 
     pub fn handle_killed(&self, death_msg: &TextComponent) {
+        let keep = self.world().level_info.load().game_rules.keep_inventory
+            || self.gamemode.load() == GameMode::Spectator;
+        self.keep_level_on_respawn.store(keep, Ordering::Relaxed);
+        self.handle_killed_with_inventory_rule(death_msg, keep);
+    }
+
+    pub(super) fn handle_killed_with_inventory_rule(
+        &self,
+        death_msg: &TextComponent,
+        keep_inventory: bool,
+    ) {
         self.release_shoulders();
         self.trigger_advancement(
             crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerKilled,
@@ -7229,7 +7199,14 @@ impl Player {
             BlockPos::floored_v(self.position()),
         ));
 
-        let keep_inventory = { self.world().level_info.load().game_rules.keep_inventory };
+        // Close transient menus before taking the inventory. This returns the
+        // cursor and crafting inputs without touching persistent container slots.
+        // As on Paper, the death event has already had a chance to change the rule.
+        self.close_handled_screen();
+        self.player_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_closed(self);
 
         if !keep_inventory {
             let (main_inv, equipment) = {
@@ -8182,6 +8159,11 @@ impl Player {
                 .current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let player_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
+                self.player_screen_handler.clone();
+            if Arc::ptr_eq(&current_handler_guard, &player_handler) {
+                return;
+            }
             let handler = current_handler_guard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8212,11 +8194,33 @@ impl Player {
     }
 
     pub fn on_handled_screen_closed(&self) {
-        let current_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> = self
-            .current_screen_handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        self.close_screen_with_sync_id(None);
+    }
+
+    pub(crate) fn close_screen_with_sync_id(&self, sync_id: Option<i32>) {
+        let player_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
+            self.player_screen_handler.clone();
+        let current_screen_handler = {
+            let mut current = self
+                .current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(sync_id) = sync_id
+                && i32::from(current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sync_id()) != sync_id
+            {
+                return;
+            }
+            // An unqualified close has no open menu once the player handler is
+            // active. Explicit client closes of the player inventory use ID 0.
+            if sync_id.is_none() && Arc::ptr_eq(&current, &player_screen_handler) {
+                return;
+            }
+            // Detach before invoking close hooks so a reentrant close cannot
+            // process this menu twice or overwrite a menu opened by a plugin.
+            std::mem::replace(&mut *current, player_screen_handler.clone())
+        };
+        self.open_container_pos.store(None);
+        self.bedrock_mount_screen.store(None);
 
         let window_type = {
             let mut handler = current_screen_handler
@@ -8226,6 +8230,13 @@ impl Player {
             handler.on_closed(self);
             wt
         };
+
+        if !Arc::ptr_eq(&player_screen_handler, &current_screen_handler) {
+            player_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .copy_shared_slots(current_screen_handler);
+        }
 
         let world = self.living_entity.entity.world.load();
         let server = world.server.upgrade();
@@ -8240,23 +8251,6 @@ impl Player {
             server.plugin_manager.fire_blocking(&server, event);
         }
 
-        let player_screen_handler: Arc<std::sync::Mutex<dyn ScreenHandler>> =
-            self.player_screen_handler.clone();
-
-        if !Arc::ptr_eq(&player_screen_handler, &current_screen_handler) {
-            player_screen_handler
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .copy_shared_slots(current_screen_handler);
-        }
-
-        *self
-            .current_screen_handler
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            self.player_screen_handler.clone();
-        self.open_container_pos.store(None);
-        self.bedrock_mount_screen.store(None);
     }
 
     pub fn on_screen_handler_opened<T: ScreenHandler + ?Sized>(
@@ -8306,13 +8300,29 @@ impl Player {
         screen_handler_factory: &dyn ScreenHandlerFactory,
         block_pos: Option<BlockPos>,
     ) -> Option<u8> {
-        let custom_name = block_pos
-            .and_then(|pos| self.world().get_block_entity(&pos))
-            .and_then(|be| be.get_custom_name());
-        let display_name = custom_name.unwrap_or_else(|| screen_handler_factory.get_display_name());
+        self.try_open_handled_screen(screen_handler_factory, block_pos)
+            .ok()
+            .flatten()
+    }
 
-        if let Some(pos) = block_pos
-            && let Some(be) = self.world().get_block_entity(&pos)
+    fn unlocked_container_name(
+        &self,
+        screen_handler_factory: &dyn ScreenHandlerFactory,
+        block_pos: Option<BlockPos>,
+    ) -> Option<TextComponent> {
+        let container = block_pos.and_then(|pos| self.world().get_block_entity(&pos));
+        // The chest menu checks both halves in their inventory order.
+        let chest = container.as_ref().is_some_and(|be| {
+            be.as_any().is::<crate::block::entities::chest::ChestBlockEntity>()
+                || be.as_any().is::<crate::block::entities::trapped_chest::TrappedChestBlockEntity>()
+        });
+        let display_name = container
+            .as_ref()
+            .filter(|_| !chest)
+            .and_then(|be| be.get_custom_name())
+            .unwrap_or_else(|| screen_handler_factory.get_display_name());
+
+        if let Some(be) = container.filter(|_| !chest)
             && let Some(lock) = be.get_lock()
             && self.gamemode.load() != GameMode::Spectator
             && !lock.unlocks_with(&self.inventory.held_item())
@@ -8324,10 +8334,24 @@ impl Player {
             self.world().play_sound(
                 pumpkin_data::sound::Sound::BlockChestLocked,
                 pumpkin_data::sound::SoundCategory::Blocks,
-                &pos.to_centered_f64(),
+                &be.get_position().to_centered_f64(),
             );
             return None;
         }
+
+        Some(display_name)
+    }
+
+    /// Distinguish a plugin veto from a menu denied by the container itself.
+    pub(crate) fn try_open_handled_screen(
+        &self,
+        screen_handler_factory: &dyn ScreenHandlerFactory,
+        block_pos: Option<BlockPos>,
+    ) -> Result<Option<u8>, ()> {
+        let Some(display_name) = self.unlocked_container_name(screen_handler_factory, block_pos)
+        else {
+            return Ok(None);
+        };
 
         if !self
             .current_screen_handler
@@ -8356,7 +8380,7 @@ impl Player {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(window_type) = screen_handler_temp.window_type() else {
                     screen_handler_temp.on_closed(self);
-                    return None;
+                    return Ok(None);
                 };
                 (screen_handler_temp.sync_id(), window_type)
             };
@@ -8377,7 +8401,7 @@ impl Player {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .on_closed(self);
-                    return None;
+                    return Err(());
                 }
             }
 
@@ -8402,7 +8426,7 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = screen_handler;
             self.open_container_pos.store(block_pos);
-            Some(self.screen_handler_sync_id.load(Ordering::Relaxed))
+            Ok(Some(self.screen_handler_sync_id.load(Ordering::Relaxed)))
         } else {
             if self.is_spectator() {
                 self.send_system_message_raw(
@@ -8411,7 +8435,7 @@ impl Player {
                     true,
                 );
             }
-            None
+            Ok(None)
         }
     }
 
@@ -9728,6 +9752,7 @@ impl EntityBase for Player {
 
         // Store food level, saturation, exhaustion, and tick timer
         self.hunger_manager.write_nbt(nbt);
+        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_nbt(nbt);
 
         let air_supply = self
             .breath_manager
@@ -9914,6 +9939,7 @@ impl EntityBase for Player {
         );
 
         self.hunger_manager.read_nbt_non_mut(nbt);
+        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_nbt(nbt);
 
         if let Some(air) = nbt
             .get_short("Air")
@@ -9992,6 +10018,11 @@ impl EntityBase for Player {
 
     fn get_experience_reward(&self, _killer: Option<&dyn EntityBase>) -> u32 {
         // vanilla: min(level * 7, 100)
+        if self.world().level_info.load().game_rules.keep_inventory
+            || self.gamemode.load() == GameMode::Spectator
+        {
+            return 0;
+        }
         let level = self.experience_level.load(Ordering::Relaxed);
         level.saturating_mul(7).clamp(0, 100) as u32
     }
@@ -10997,11 +11028,6 @@ impl InventoryPlayer for Player {
             },
         );
         self.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::RecipeUnlocked {
-                recipe_id: format!("minecraft:{key}"),
-            },
-        );
-        self.trigger_advancement(
             crate::entity::player::advancement::trigger::AdvancementTrigger::InventoryChanged,
         );
     }
@@ -11082,6 +11108,228 @@ mod tests {
     };
     use tokio::sync::Notify;
     use uuid::Uuid;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn death_inventory_respects_rules_events_and_respawn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            entity::ai::test_support, plugin::api::events::entity::entity_death::PlayerDeathEvent,
+        };
+        use pumpkin_data::{
+            damage::DamageType, dimension::Dimension, enchantment::Enchantment, item::Item,
+            item_stack::ItemStack,
+        };
+        use pumpkin_inventory::Inventory;
+        use std::sync::{Mutex, atomic::AtomicI32};
+
+        struct DeathInventoryHandler {
+            mode: AtomicI32,
+            defaults: Mutex<Vec<bool>>,
+        }
+        impl EventRwHandler<PlayerDeathEvent> for DeathInventoryHandler {
+            fn handle<'a>(
+                &'a self,
+                _: &'a Arc<Server>,
+                event: &'a mut PlayerDeathEvent,
+            ) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    self.defaults.lock().unwrap().push(event.keep_inventory);
+                    match self.mode.load(Ordering::Relaxed) {
+                        1 => event.keep_inventory = true,
+                        2 => event.keep_inventory = false,
+                        _ => {}
+                    }
+                })
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let handler = Arc::new(DeathInventoryHandler {
+            mode: AtomicI32::new(1),
+            defaults: Mutex::new(Vec::new()),
+        });
+        server
+            .plugin_manager
+            .register_blocking(handler.clone(), EventPriority::Normal, None);
+        let set_keep_inventory = |keep| {
+            world.level_info.rcu(|info| {
+                let mut next = (**info).clone();
+                next.game_rules.keep_inventory = keep;
+                next
+            });
+        };
+        let drops = || {
+            let mut stacks: Vec<_> = world
+                .entities
+                .load()
+                .iter()
+                .filter_map(|entity| {
+                    let item = entity.get_item_entity()?;
+                    let stack = item.get_item_stack().lock().unwrap();
+                    Some((stack.item.id, stack.item_count))
+                })
+                .collect();
+            stacks.sort_unstable();
+            stacks
+        };
+        let make_player = |name, mode| {
+            let server = server.clone();
+            let world = world.clone();
+            async move {
+                server
+                    .spawn_simulated_player(&world, name, Vector3::new(0.5, 64.0, 0.5), mode)
+                    .await
+            }
+        };
+
+        set_keep_inventory(false);
+        let retained = make_player("Retained", GameMode::Survival).await?;
+        let retained = retained.player();
+        let mut cursed = ItemStack::new(1, &Item::DIAMOND_SWORD);
+        cursed.enchant(&Enchantment::VANISHING_CURSE, 1);
+        retained
+            .inventory()
+            .set_stack(0, ItemStack::new(12, &Item::STONE));
+        retained.inventory().set_stack(1, cursed.clone());
+        retained
+            .inventory()
+            .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
+        retained.living_entity.set_health(0.0);
+        retained
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert!(drops().is_empty());
+        assert_eq!(retained.inventory().get_stack(0).item_count, 12);
+        assert!(retained.inventory().get_stack(1).are_equal(&cursed));
+        assert_eq!(
+            retained.inventory().get_stack(39).item.id,
+            Item::IRON_HELMET.id
+        );
+        retained
+            .inventory()
+            .set_stack(2, ItemStack::new(3, &Item::ARROW));
+        world.respawn_player(retained, false).await;
+        assert_eq!(retained.inventory().get_stack(0).item_count, 12);
+        assert!(retained.inventory().get_stack(1).are_equal(&cursed));
+        assert_eq!(retained.inventory().get_stack(2).item_count, 3);
+        assert_eq!(
+            retained.inventory().get_stack(39).item.id,
+            Item::IRON_HELMET.id
+        );
+
+        set_keep_inventory(true);
+        handler.mode.store(2, Ordering::Relaxed);
+        let dropped = make_player("Dropped", GameMode::Survival).await?;
+        let dropped = dropped.player();
+        dropped
+            .inventory()
+            .set_stack(0, ItemStack::new(12, &Item::STONE));
+        dropped.inventory().set_stack(1, cursed);
+        dropped
+            .inventory()
+            .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
+        dropped
+            .inventory()
+            .set_stack(40, ItemStack::new(5, &Item::ARROW));
+        dropped.living_entity.set_health(0.0);
+        dropped
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        for slot in [0, 1, 39, 40] {
+            assert!(dropped.inventory().get_stack(slot).is_empty());
+        }
+        let mut expected = vec![
+            (Item::STONE.id, 12),
+            (Item::IRON_HELMET.id, 1),
+            (Item::ARROW.id, 5),
+        ];
+        expected.sort_unstable();
+        assert_eq!(drops(), expected);
+        dropped
+            .inventory()
+            .set_stack(2, ItemStack::new(3, &Item::ARROW));
+        set_keep_inventory(false);
+        world.respawn_player(dropped, false).await;
+        assert_eq!(dropped.inventory().get_stack(2).item_count, 3);
+        assert_eq!(drops(), expected);
+
+        handler.mode.store(0, Ordering::Relaxed);
+        let spectator = make_player("Spectator", GameMode::Spectator).await?;
+        let spectator = spectator.player();
+        spectator
+            .inventory()
+            .set_stack(0, ItemStack::new(7, &Item::STONE));
+        spectator.living_entity.set_health(0.0);
+        spectator
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+        world.respawn_player(spectator, false).await;
+        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+        assert_eq!(drops(), expected);
+
+        let experience_dropped = || {
+            world
+                .entities
+                .load()
+                .iter()
+                .filter_map(|entity| {
+                    entity
+                        .cast_any()
+                        .downcast_ref::<crate::entity::experience_orb::ExperienceOrbEntity>()
+                        .map(|orb| orb.experience_amount())
+                })
+                .sum::<u32>()
+        };
+        set_keep_inventory(true);
+        let default_keep = make_player("DefaultKeep", GameMode::Survival).await?;
+        let default_keep = default_keep.player();
+        default_keep.set_experience(5, 0.0, 0);
+        default_keep
+            .inventory()
+            .set_stack(0, ItemStack::new(4, &Item::STONE));
+        default_keep.living_entity.set_health(0.0);
+        default_keep
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert_eq!(experience_dropped(), 0);
+        set_keep_inventory(false);
+        world.respawn_player(default_keep, false).await;
+        assert_eq!(default_keep.get_experience_level(), 5);
+        assert_eq!(default_keep.inventory().get_stack(0).item_count, 4);
+
+        set_keep_inventory(false);
+        let default_drop = make_player("DefaultDrop", GameMode::Survival).await?;
+        let default_drop = default_drop.player();
+        let mut cursed_helmet = ItemStack::new(1, &Item::IRON_HELMET);
+        cursed_helmet.enchant(&Enchantment::VANISHING_CURSE, 1);
+        default_drop.set_experience(5, 0.0, 0);
+        default_drop.inventory().set_stack(39, cursed_helmet);
+        default_drop
+            .inventory()
+            .set_stack(40, ItemStack::new(2, &Item::ARROW));
+        default_drop.living_entity.set_health(0.0);
+        default_drop
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert!(default_drop.inventory().get_stack(39).is_empty());
+        assert!(default_drop.inventory().get_stack(40).is_empty());
+        expected.push((Item::ARROW.id, 2));
+        expected.sort_unstable();
+        assert_eq!(drops(), expected);
+        assert_eq!(experience_dropped(), 35);
+        set_keep_inventory(true);
+        world.respawn_player(default_drop, false).await;
+        assert_eq!(default_drop.get_experience_level(), 0);
+        assert_eq!(
+            *handler.defaults.lock().unwrap(),
+            vec![false, true, true, true, false]
+        );
+        server.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn teleport_on_bed_leave_finishes_the_wake_once() -> Result<(), Box<dyn std::error::Error>>

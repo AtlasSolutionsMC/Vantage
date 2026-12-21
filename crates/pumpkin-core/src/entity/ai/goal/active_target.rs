@@ -87,6 +87,7 @@ pub struct ActiveTargetGoal {
     target_predicate: TargetPredicate,
     condition: TargetCondition,
     gate: Option<MobFilter>,
+    continue_gate: Option<MobFilter>,
     target_filter: Option<MobFilter>,
     selector: Option<TargetPredicateFn>,
 }
@@ -121,6 +122,7 @@ impl ActiveTargetGoal {
             target_predicate,
             condition: TargetCondition::Always,
             gate: None,
+            continue_gate: None,
             target_filter: None,
             selector: None,
         }
@@ -133,10 +135,17 @@ impl ActiveTargetGoal {
         self
     }
 
-    /// Extra condition for starting and for continuing, e.g. an angry, unspent bee.
+    /// Extra condition for starting the search.
     #[must_use]
     pub fn gated_by(mut self: Box<Self>, gate: MobFilter) -> Box<Self> {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Some target goals also check a condition while continuing.
+    #[must_use]
+    pub fn continuing_while(mut self: Box<Self>, gate: MobFilter) -> Box<Self> {
+        self.continue_gate = Some(gate);
         self
     }
 
@@ -201,6 +210,7 @@ impl ActiveTargetGoal {
             target_predicate,
             condition: TargetCondition::Always,
             gate: None,
+            continue_gate: None,
             target_filter: None,
             selector: None,
         })
@@ -280,7 +290,7 @@ impl Goal for ActiveTargetGoal {
         if self.track_target_goal.was_cancelled() {
             return false;
         }
-        if self.gate.is_some_and(|gate| !gate(mob)) {
+        if self.continue_gate.is_some_and(|gate| !gate(mob)) {
             self.target = None;
             return false;
         }
@@ -317,5 +327,79 @@ impl Goal for ActiveTargetGoal {
 
     fn controls(&self) -> Controls {
         self.track_target_goal.controls()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActiveTargetGoal, Goal};
+    use crate::entity::{
+        Entity,
+        ai::test_support::world,
+        mob::{Mob, MobEntity},
+        passive::cow::CowEntity,
+    };
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+    use pumpkin_world::chunk::ChunkData;
+
+    struct TestMob(MobEntity);
+
+    impl Mob for TestMob {
+        fn get_mob_entity(&self) -> &MobEntity {
+            &self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn search_gate_does_not_stop_a_valid_target_unless_continuation_requires_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        world.level.loaded_chunks.insert(
+            BlockPos::new(0, 64, 0).chunk_position(),
+            ChunkData::empty_sync(0, 0),
+        );
+        let mob = TestMob(MobEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.0, 2.5),
+            &EntityType::ZOMBIE,
+        )));
+        let near = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(4.5, 64.0, 2.5),
+            &EntityType::COW,
+        ));
+        let far = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(7.5, 64.0, 2.5),
+            &EntityType::COW,
+        ));
+        assert!(world.add_entity_silent(near));
+        assert!(world.add_entity_silent(far.clone()));
+
+        let mut goal = ActiveTargetGoal::with_default(&mob.0, &EntityType::COW, true)
+            .every(0)
+            .gated_by(|mob| mob.get_mob_entity().is_attacking())
+            .selecting(|_, target, _| target.entity.pos.load().x > 5.0);
+        assert!(!goal.can_start(&mob));
+        mob.0.set_attacking(true);
+        assert!(goal.can_start(&mob));
+        goal.start(&mob);
+        assert_eq!(
+            mob.0
+                .get_target()
+                .map(|target| target.get_entity().entity_id),
+            Some(far.mob_entity.living_entity.entity.entity_id),
+        );
+
+        mob.0.set_attacking(false);
+        assert!(goal.should_continue(&mob));
+        goal = goal.continuing_while(|mob| mob.get_mob_entity().is_attacking());
+        assert!(!goal.should_continue(&mob));
+        goal.stop(&mob);
+        assert!(mob.0.get_target().is_none());
+        world.level.shutdown().await;
+        Ok(())
     }
 }

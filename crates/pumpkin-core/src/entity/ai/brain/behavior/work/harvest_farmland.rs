@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockStateId, Property};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::resource_location::ToResourceLocation;
 use pumpkin_world::world::BlockFlags;
 use rand::{Rng, RngExt};
 
@@ -15,6 +17,7 @@ use super::super::super::memory::{MemoryModuleId, MemoryStatus, types};
 use super::super::timed::Behavior;
 use crate::entity::EntityBase;
 use crate::entity::passive::villager::{VillagerEntity, VillagerProfession};
+use crate::plugin::api::events::entity::EntityChangeBlockEvent;
 use crate::world::World;
 use crate::world::game_event::GameEventContext;
 
@@ -137,12 +140,7 @@ impl Behavior for HarvestFarmland {
 
             if is_crop_block(block) && is_max_age(block, state.id) {
                 tick.defer(move |mob| {
-                    if world
-                        .break_block_if_state(&farmland_pos, state.id, BlockFlags::NOTIFY_ALL, None)
-                        .is_some()
-                    {
-                        emit_crop_event(&world, farmland_pos, mob, GameEvent::BlockDestroy);
-                    }
+                    harvest_crop(&world, mob, farmland_pos, state.id);
                 });
             } else if state.is_air() && block_below == &Block::FARMLAND && villager.has_farm_seeds()
             {
@@ -184,6 +182,36 @@ fn emit_crop_event(world: &World, pos: BlockPos, source: &dyn EntityBase, event:
     );
 }
 
+fn harvest_crop(world: &Arc<World>, mob: &dyn EntityBase, pos: BlockPos, state: BlockStateId) {
+    let replacement = Fluid::fluid_state_of(state).1.block_state_id;
+    if world.get_block_state_id(&pos) != state
+        || cancelled_block_change(world, mob, pos, replacement)
+    {
+        return;
+    }
+    if world
+        .break_block_if_state(&pos, state, BlockFlags::NOTIFY_ALL, Some(mob))
+        .is_some()
+    {
+        emit_crop_event(world, pos, mob, GameEvent::BlockDestroy);
+    }
+}
+
+fn cancelled_block_change(
+    world: &World,
+    mob: &dyn EntityBase,
+    pos: BlockPos,
+    state: BlockStateId,
+) -> bool {
+    world.cancelled_by_plugin(|| {
+        EntityChangeBlockEvent::new(
+            mob.get_entity().entity_id,
+            pos,
+            Block::from_state_id(state).to_resource_location(),
+        )
+    })
+}
+
 fn plant_seed(world: &Arc<World>, pos: BlockPos, villager: &VillagerEntity) {
     let seed = villager
         .inventory
@@ -205,7 +233,20 @@ fn plant_seed(world: &Arc<World>, pos: BlockPos, villager: &VillagerEntity) {
         return;
     };
 
-    if world.get_block(&pos.down()) != &Block::FARMLAND
+    if !world.get_block(&pos).is_air()
+        || world.get_block(&pos.down()) != &Block::FARMLAND
+        || cancelled_block_change(world, villager, pos, block.default_state.id)
+    {
+        return;
+    }
+    let seed_still_present = villager
+        .inventory
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(index)
+        .is_some_and(|slot| !slot.is_empty() && slot.uid == uid && slot.item.id == item_id);
+    if !seed_still_present
+        || world.get_block(&pos.down()) != &Block::FARMLAND
         || world
             .set_block_state_if(&pos, block.default_state.id, BlockFlags::NOTIFY_ALL, |id| {
                 Block::from_state_id(id).is_air()
@@ -216,7 +257,6 @@ fn plant_seed(world: &Arc<World>, pos: BlockPos, villager: &VillagerEntity) {
     }
     emit_crop_event(world, pos, villager, GameEvent::BlockPlace);
     world.play_sound(Sound::ItemCropPlant, SoundCategory::Blocks, &pos.to_f64());
-
     let mut inventory = villager
         .inventory
         .lock()
@@ -276,4 +316,97 @@ fn valid_pos(block_pos: BlockPos, world: &World) -> bool {
     let block_below = world.get_block(&block_pos.down());
     (is_crop_block(block) && is_max_age(block, state.id))
         || (state.is_air() && block_below == &Block::FARMLAND)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_data::item::Item;
+    use pumpkin_data::item_stack::ItemStack;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    use super::*;
+    use crate::entity::Entity;
+    use crate::entity::ai::test_support::server;
+    use crate::plugin::{BoxFuture, EventRwHandler, api::events::EventPriority};
+    use crate::server::Server;
+
+    struct VetoCropChange {
+        veto: AtomicBool,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl EventRwHandler<EntityChangeBlockEvent> for VetoCropChange {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut EntityChangeBlockEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(event.new_block.clone());
+                event.cancelled = self.veto.load(Ordering::Relaxed);
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crop_changes_respect_veto_and_consume_only_successfully_planted_seeds() {
+        let folder = tempfile::tempdir().unwrap();
+        let server = server(&folder).await.unwrap();
+        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let crop = BlockPos::new(8, 64, 8);
+        world.set_block_state(
+            &crop.down(),
+            Block::FARMLAND.default_state.id,
+            BlockFlags::empty(),
+        );
+        let villager = VillagerEntity::new(Entity::new(
+            world.clone(),
+            crop.to_centered_f64(),
+            &EntityType::VILLAGER,
+        ));
+        villager.inventory.lock().unwrap()[0] = ItemStack::new(3, &Item::WHEAT_SEEDS);
+        let listener = Arc::new(VetoCropChange {
+            veto: AtomicBool::new(true),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        server
+            .plugin_manager
+            .register_blocking(listener.clone(), EventPriority::Normal, None);
+
+        plant_seed(&world, crop, &villager);
+        assert!(world.get_block(&crop).is_air());
+        assert_eq!(villager.inventory_count(&Item::WHEAT_SEEDS), 3);
+        listener.veto.store(false, Ordering::Relaxed);
+        plant_seed(&world, crop, &villager);
+        assert_eq!(world.get_block(&crop), &Block::WHEAT);
+        assert_eq!(villager.inventory_count(&Item::WHEAT_SEEDS), 2);
+        plant_seed(&world, crop, &villager);
+        assert_eq!(villager.inventory_count(&Item::WHEAT_SEEDS), 2);
+
+        let mature = Block::WHEAT
+            .states
+            .iter()
+            .find(|state| is_max_age(&Block::WHEAT, state.id))
+            .unwrap()
+            .id;
+        world.set_block_state(&crop, mature, BlockFlags::empty());
+        listener.veto.store(true, Ordering::Relaxed);
+        harvest_crop(&world, villager.as_ref(), crop, mature);
+        assert_eq!(world.get_block_state_id(&crop), mature);
+        listener.veto.store(false, Ordering::Relaxed);
+        harvest_crop(&world, villager.as_ref(), crop, mature);
+        assert!(world.get_block(&crop).is_air());
+        harvest_crop(&world, villager.as_ref(), crop, mature);
+        assert_eq!(listener.seen.lock().unwrap().len(), 4);
+        assert_eq!(villager.inventory_count(&Item::WHEAT_SEEDS), 2);
+        server.shutdown().await;
+    }
 }

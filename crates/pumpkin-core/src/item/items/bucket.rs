@@ -553,44 +553,8 @@ fn try_place_liquid(
     }
 
     if can_waterlog_target {
-        let state_id = if target_block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
-            let mut props = pumpkin_data::block_properties::CampfireLikeProperties::from_state_id(
-                target_state.id,
-            );
-            if props.lit {
-                world.play_sound(
-                    Sound::EntityGenericExtinguishFire,
-                    SoundCategory::Blocks,
-                    &place_pos.to_centered_f64(),
-                );
-                world.emit_game_event(GameEvent::BlockChange.name(), place_pos.to_centered_f64());
-                props.lit = false;
-            }
-            props.waterlogged = true;
-            props.to_state_id(target_block)
-        } else if target_block.has_tag(&tag::Block::MINECRAFT_CANDLES) {
-            let mut props = pumpkin_data::block_properties::CandleLikeProperties::from_state_id(
-                target_state.id,
-            );
-            if props.lit {
-                world.play_sound(
-                    Sound::BlockCandleExtinguish,
-                    SoundCategory::Blocks,
-                    &place_pos.to_centered_f64(),
-                );
-                world.emit_game_event(GameEvent::BlockChange.name(), place_pos.to_centered_f64());
-                props.lit = false;
-            }
-            props.waterlogged = true;
-            props.to_state_id(target_block)
-        } else {
-            target_block
-                .set_waterlogged(target_state.id, true)
-                .unwrap_or(target_state.id)
-        };
-        world.set_block_state(&place_pos, state_id, BlockFlags::NOTIFY_ALL);
-        world.schedule_fluid_tick(&Fluid::WATER, place_pos, 5, TickPriority::Normal);
-        return Some(place_pos);
+        return crate::block::fluid::waterlog_block(world, &place_pos, target_state.id)
+            .then_some(place_pos);
     }
 
     if !target_state.is_air() && !target_state.is_liquid() {

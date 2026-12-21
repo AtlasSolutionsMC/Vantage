@@ -262,3 +262,93 @@ impl<'a> PistonHandler<'a> {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn piston_push_limit_and_immovable_block() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(1, 64, 8);
+        chunk.set_block_absolute_y(1, 64, 8, Block::PISTON.default_state.id);
+        for x in 2..=13 {
+            chunk.set_block_absolute_y(x, 64, 8, Block::STONE.default_state.id);
+        }
+        let mut handler = PistonHandler::new(&world, pos, BlockDirection::East, true);
+        assert!(handler.calculate_push());
+        assert_eq!(handler.moved_blocks.len(), MAX_MOVABLE_BLOCKS);
+        assert!(handler.broken_blocks.is_empty());
+        chunk.set_block_absolute_y(14, 64, 8, Block::STONE.default_state.id);
+        assert!(!handler.calculate_push());
+        chunk.set_block_absolute_y(14, 64, 8, Block::OBSIDIAN.default_state.id);
+        assert!(!handler.calculate_push());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_slime_and_honey_do_not_attach() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        let pos = BlockPos::new(4, 64, 8);
+        let slime = BlockPos::new(5, 64, 8);
+        let attached = BlockPos::new(5, 65, 8);
+        let honey = BlockPos::new(5, 64, 9);
+        chunk.set_block_absolute_y(4, 64, 8, Block::PISTON.default_state.id);
+        chunk.set_block_absolute_y(5, 64, 8, Block::SLIME_BLOCK.default_state.id);
+        chunk.set_block_absolute_y(5, 65, 8, Block::STONE.default_state.id);
+        chunk.set_block_absolute_y(5, 64, 9, Block::HONEY_BLOCK.default_state.id);
+        let mut handler = PistonHandler::new(&world, pos, BlockDirection::East, true);
+        assert!(handler.calculate_push());
+        assert_eq!(handler.moved_blocks.len(), 2);
+        assert!(handler.moved_blocks.contains(&slime));
+        assert!(handler.moved_blocks.contains(&attached));
+        assert!(!handler.moved_blocks.contains(&honey));
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn piston_push_stops_at_world_border() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        let chunk = ChunkData::empty_sync(0, 0);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), chunk.clone());
+        {
+            let mut border = world
+                .worldborder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            border.center_x = 8.0;
+            border.center_z = 8.0;
+            border.new_diameter = 4.0;
+        }
+        let pos = BlockPos::new(7, 64, 8);
+        chunk.set_block_absolute_y(7, 64, 8, Block::PISTON.default_state.id);
+        chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
+        let mut handler = PistonHandler::new(&world, pos, BlockDirection::East, true);
+        assert!(handler.calculate_push());
+        chunk.set_block_absolute_y(9, 64, 8, Block::STONE.default_state.id);
+        assert!(!handler.calculate_push());
+        world.level.shutdown().await;
+        Ok(())
+    }
+}

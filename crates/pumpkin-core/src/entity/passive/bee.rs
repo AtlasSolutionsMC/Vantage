@@ -81,7 +81,8 @@ fn can_sting(mob: &dyn Mob) -> bool {
 
 const BEE_HUNTS: &[Hunt] = &[Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true)
     .when(TargetCondition::AngryAt)
-    .gated_by(can_sting)];
+    .gated_by(can_sting)
+    .continuing_while(can_sting)];
 
 pub struct BeeEntity {
     pub mob_entity: MobEntity,

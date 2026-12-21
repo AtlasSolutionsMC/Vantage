@@ -1,14 +1,12 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use arc_swap::ArcSwapOption;
-use crossbeam::atomic::AtomicCell;
-use pumpkin_data::entity::{EntityStatus, EntityType};
+use pumpkin_data::entity::EntityStatus;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 
 use crate::{
     block::entities::mob_spawner::{
-        MobSpawnerBlockEntity, SpawnerParams, parse_spawner_nbt, tick_spawner,
+        MobSpawnerBlockEntity, SpawnerData, SpawnerParams, parse_spawner_nbt, tick_spawner,
         write_spawner_params_nbt,
     },
     entity::Entity,
@@ -23,8 +21,7 @@ pub(super) struct SpawnerMinecart {
     spawn_range: AtomicI32,
     max_nearby_entities: AtomicI32,
     required_player_range: AtomicI32,
-    entity_type: AtomicCell<Option<&'static EntityType>>,
-    entity_nbt: ArcSwapOption<NbtCompound>,
+    data: SpawnerData,
 }
 
 impl SpawnerMinecart {
@@ -39,13 +36,12 @@ impl SpawnerMinecart {
             required_player_range: AtomicI32::new(
                 MobSpawnerBlockEntity::DEFAULT_REQUIRED_PLAYER_RANGE,
             ),
-            entity_type: AtomicCell::new(None),
-            entity_nbt: ArcSwapOption::const_empty(),
+            data: SpawnerData::new(None),
         }
     }
 
     fn params(&self) -> SpawnerParams {
-        SpawnerParams {
+        self.data.snapshot(SpawnerParams {
             delay: self.delay.load(Ordering::Relaxed),
             min_delay: self.min_delay.load(Ordering::Relaxed),
             max_delay: self.max_delay.load(Ordering::Relaxed),
@@ -53,15 +49,16 @@ impl SpawnerMinecart {
             spawn_range: self.spawn_range.load(Ordering::Relaxed),
             max_nearby_entities: self.max_nearby_entities.load(Ordering::Relaxed),
             required_player_range: self.required_player_range.load(Ordering::Relaxed),
-            entity_type: self.entity_type.load(),
-            entity_nbt: self.entity_nbt.load_full(),
-        }
+            spawn_data: None,
+            spawn_potentials: None,
+        })
     }
 
     pub(super) fn tick(&self, entity: &Entity) {
         let world = entity.world.load();
         let pos = entity.block_pos.load();
         tick_spawner(&world, pos, &self.delay, &self.params(), || {
+            self.data.select_next();
             // Vanilla `MinecartSpawner.spawner.broadcastEvent`: broadcasts entity event 1.
             world.broadcast_entity_event(entity, EntityStatus::Jump, ActorEventID::None);
         });
@@ -84,7 +81,6 @@ impl SpawnerMinecart {
             .store(params.max_nearby_entities, Ordering::Relaxed);
         self.required_player_range
             .store(params.required_player_range, Ordering::Relaxed);
-        self.entity_type.store(params.entity_type);
-        self.entity_nbt.store(params.entity_nbt);
+        self.data.load(&params);
     }
 }
