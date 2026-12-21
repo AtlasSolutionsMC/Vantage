@@ -18,6 +18,14 @@ pub fn serialize_java_packet(
     packet: &ClientboundPacket,
     version: JavaMinecraftVersion,
 ) -> Option<Bytes> {
+    serialize_java_packet_with_recipes(packet, version, &[])
+}
+
+pub fn serialize_java_packet_with_recipes(
+    packet: &ClientboundPacket,
+    version: JavaMinecraftVersion,
+    recipes: &[pumpkin_protocol::codec::recipe::DynamicRecipe],
+) -> Option<Bytes> {
     match packet {
         ClientboundPacket::ConfigCCodeOfConduct(data) => {
             let p = pumpkin_protocol::java::client::config::CCodeOfConduct {
@@ -642,13 +650,10 @@ pub fn serialize_java_packet(
             Some(buf.into())
         }
         ClientboundPacket::CPlaceGhostRecipe(data) => {
-            let p = pumpkin_protocol::java::client::play::CPlaceGhostRecipe {
-                window_id: data.window_id.try_into().unwrap(),
-                recipe_id: &data.recipe_id,
-            };
+            let p = crate::recipe_packets::ghost_packet(data.window_id, &data.recipe_id, recipes)?;
             let mut buf = Vec::new();
             pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf)
-                .unwrap();
+                .ok()?;
             Some(buf.into())
         }
         ClientboundPacket::CPlayerAbilities(data) => {
@@ -724,13 +729,13 @@ pub fn serialize_java_packet(
             Some(buf.into())
         }
         ClientboundPacket::CRecipeBookAdd(data) => {
-            let p = pumpkin_protocol::java::client::play::CRecipeBookAdd {
-                replace: data.replace.try_into().unwrap(),
-                dynamic_recipes: &[],
-            };
+            if !data.dynamic_recipes.is_empty() {
+                return None;
+            }
+            let p = pumpkin_protocol::java::client::play::CRecipeBookAdd::new(data.replace, &[]);
             let mut buf = Vec::new();
             pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf)
-                .unwrap();
+                .ok()?;
             Some(buf.into())
         }
         ClientboundPacket::CRecipeBookRemove(data) => {
@@ -2402,10 +2407,13 @@ impl ToWitClientboundJava for pumpkin_protocol::java::client::play::CPingRespons
 
 impl ToWitClientboundJava for pumpkin_protocol::java::client::play::CPlaceGhostRecipe<'_> {
     fn to_wit(&self) -> ClientboundPacket {
+        let Some(recipe_id) = crate::recipe_packets::ghost_recipe_id(self.display) else {
+            return ClientboundPacket::Unknown;
+        };
         ClientboundPacket::CPlaceGhostRecipe(
             crate::pumpkin::plugin::java_packets::CPlaceGhostRecipe {
-                window_id: self.window_id.try_into().unwrap(),
-                recipe_id: self.recipe_id.to_string(),
+                window_id: self.window_id,
+                recipe_id,
             },
         )
     }
@@ -2480,6 +2488,21 @@ impl ToWitClientboundJava for pumpkin_protocol::java::client::play::CProjectileP
                 z_power: self.z_power.try_into().unwrap(),
             },
         )
+    }
+}
+
+impl ToWitClientboundJava for pumpkin_protocol::java::client::play::CRecipeBookAdd<'_> {
+    fn to_wit(&self) -> ClientboundPacket {
+        if !self.dynamic_recipes.is_empty()
+            || self.display_ids.is_some()
+            || self.highlight_ids.is_some()
+        {
+            return ClientboundPacket::Unknown;
+        }
+        ClientboundPacket::CRecipeBookAdd(crate::pumpkin::plugin::java_packets::CRecipeBookAdd {
+            replace: self.replace,
+            dynamic_recipes: Vec::new(),
+        })
     }
 }
 
@@ -3073,6 +3096,9 @@ pub fn clientbound_java_any_to_wit(any: &dyn Any) -> Option<ClientboundPacket> {
         return Some(p.to_wit());
     }
     if let Some(p) = any.downcast_ref::<pumpkin_protocol::java::client::play::CProjectilePower>() {
+        return Some(p.to_wit());
+    }
+    if let Some(p) = any.downcast_ref::<pumpkin_protocol::java::client::play::CRecipeBookAdd>() {
         return Some(p.to_wit());
     }
     if let Some(p) = any.downcast_ref::<pumpkin_protocol::java::client::play::CRecipeBookRemove>() {

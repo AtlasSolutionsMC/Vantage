@@ -185,6 +185,34 @@ fn process_struct(
                 .collect();
             collect_fields(&fields, defined_types)
         }
+        // WIT 0.2 keeps the recipe key and the original recipe-book record.
+        Fields::Named(fields) if s.ident == "CPlaceGhostRecipe" => {
+            let fields = fields
+                .named
+                .into_iter()
+                .map(|mut field| {
+                    if field.ident.as_ref().is_some_and(|name| name == "display") {
+                        field.ident = Some(syn::parse_quote!(recipe_id));
+                        field.ty = syn::parse_quote!(&'a str);
+                    }
+                    field
+                })
+                .collect();
+            collect_fields(&fields, defined_types)
+        }
+        Fields::Named(fields) if s.ident == "CRecipeBookAdd" => {
+            let fields = fields
+                .named
+                .into_iter()
+                .filter(|field| {
+                    field
+                        .ident
+                        .as_ref()
+                        .is_some_and(|name| name == "replace" || name == "dynamic_recipes")
+                })
+                .collect();
+            collect_fields(&fields, defined_types)
+        }
         Fields::Named(fields) => collect_fields(&fields.named, defined_types),
         _ => Vec::new(),
     };

@@ -23,6 +23,9 @@ pub fn build_java_mapping() -> String {
 
     output.push_str("#[must_use]\n");
     output.push_str("pub fn serialize_java_packet(packet: &ClientboundPacket, version: JavaMinecraftVersion) -> Option<Bytes> {\n");
+    output.push_str("    serialize_java_packet_with_recipes(packet, version, &[])\n");
+    output.push_str("}\n\n");
+    output.push_str("pub fn serialize_java_packet_with_recipes(packet: &ClientboundPacket, version: JavaMinecraftVersion, recipes: &[pumpkin_protocol::codec::recipe::DynamicRecipe]) -> Option<Bytes> {\n");
     output.push_str("    match packet {\n");
 
     let client_states = &["config", "login", "play", "status"];
@@ -672,6 +675,14 @@ fn process_struct(
     mode: MappingMode,
 ) {
     let struct_name = s.ident.to_string();
+    // These native packet fields changed while their WIT 0.2 records remain frozen.
+    if attr_name == "java_packet"
+        && state == "play"
+        && matches!(struct_name.as_str(), "CPlaceGhostRecipe" | "CRecipeBookAdd")
+    {
+        emit_legacy_recipe_mapping(output, mode, &struct_name, rust_path_prefix);
+        return;
+    }
     let wit_case = if state == "play" {
         struct_name.to_pascal_case()
     } else {
@@ -779,6 +790,47 @@ fn process_struct(
             &prep_code,
             &field_inits,
         );
+    }
+}
+
+fn emit_legacy_recipe_mapping(
+    output: &mut String,
+    mode: MappingMode,
+    name: &str,
+    rust_path_prefix: &str,
+) {
+    match mode {
+        MappingMode::Serialize => {
+            output.push_str(&format!("        ClientboundPacket::{name}(data) => {{\n"));
+            if name == "CPlaceGhostRecipe" {
+                output.push_str("            let p = crate::recipe_packets::ghost_packet(data.window_id, &data.recipe_id, recipes)?;\n");
+            } else {
+                output
+                    .push_str("            if !data.dynamic_recipes.is_empty() { return None; }\n");
+                output.push_str("            let p = pumpkin_protocol::java::client::play::CRecipeBookAdd::new(data.replace, &[]);\n");
+            }
+            output.push_str("            let mut buf = Vec::new();\n");
+            output.push_str("            pumpkin_core::net::java::JavaClient::write_packet_for_version(&p, version, &mut buf).ok()?;\n");
+            output.push_str("            Some(buf.into())\n        }\n");
+        }
+        MappingMode::ToWit => {
+            output.push_str(&format!(
+                "impl ToWitClientboundJava for {rust_path_prefix}::{name}<'_> {{\n"
+            ));
+            output.push_str("    fn to_wit(&self) -> ClientboundPacket {\n");
+            if name == "CPlaceGhostRecipe" {
+                output.push_str("        let Some(recipe_id) = crate::recipe_packets::ghost_recipe_id(self.display) else { return ClientboundPacket::Unknown; };\n");
+                output.push_str("        ClientboundPacket::CPlaceGhostRecipe(crate::pumpkin::plugin::java_packets::CPlaceGhostRecipe { window_id: self.window_id, recipe_id })\n");
+            } else {
+                output.push_str("        if !self.dynamic_recipes.is_empty() || self.display_ids.is_some() || self.highlight_ids.is_some() { return ClientboundPacket::Unknown; }\n");
+                output.push_str("        ClientboundPacket::CRecipeBookAdd(crate::pumpkin::plugin::java_packets::CRecipeBookAdd { replace: self.replace, dynamic_recipes: Vec::new() })\n");
+            }
+            output.push_str("    }\n}\n\n");
+        }
+        MappingMode::Downcast => {
+            output.push_str(&format!("    if let Some(p) = any.downcast_ref::<{rust_path_prefix}::{name}>() {{\n        return Some(p.to_wit());\n    }}\n"));
+        }
+        MappingMode::Deserialize => {}
     }
 }
 
