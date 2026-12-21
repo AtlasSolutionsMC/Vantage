@@ -1,4 +1,0 @@
-[submodule "patchbukkit"]
-	path = patchbukkit
-	url = https://github.com/PolarBearEX-8/PatchBukkit.git
-	branch = vantage-compat
