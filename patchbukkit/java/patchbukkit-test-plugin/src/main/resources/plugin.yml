@@ -1,0 +1,10 @@
+name: PatchBukkitTest
+version: "1.0.0"
+main: org.patchbukkit.testplugin.PatchBukkitTestPlugin
+api-version: "26.3"
+folia-supported: true
+description: Conformance test plugin for PatchBukkit API surface
+commands:
+  pbtest:
+    description: Run PatchBukkit conformance tests
+    usage: /pbtest [category|all]
