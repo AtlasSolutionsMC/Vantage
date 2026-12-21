@@ -500,18 +500,17 @@ fn can_spawn_at(
         return false;
     }
     if let Some(rules) = &data.custom_spawn_rules {
-        (entity_type.category.is_friendly
+        return (entity_type.category.is_friendly
             || world.level_info.load().difficulty != pumpkin_util::Difficulty::Peaceful)
-            && custom_spawn_rules_allow(rules, world, &block_pos)
-    } else {
-        crate::entity::r#type::check_spawn_rules(
-            entity_type,
-            world,
-            &block_pos,
-            world.is_thundering(),
-            crate::entity::mob::spawn::EntitySpawnReason::Spawner,
-        )
+            && custom_spawn_rules_allow(rules, world, &block_pos);
     }
+    crate::entity::r#type::check_spawn_rules(
+        entity_type,
+        world,
+        &block_pos,
+        world.is_thundering(),
+        crate::entity::mob::spawn::EntitySpawnReason::Spawner,
+    )
 }
 
 pub struct MobSpawnerBlockEntity {
