@@ -24,6 +24,7 @@ public final class PatchBukkitTestPlugin extends JavaPlugin {
         framework.registerSuite(new StubTests());
         framework.registerSuite(new LegacyMaterialTests());
         framework.registerSuite(new SchedulerTests(this));
+        framework.registerSuite(new FoliaSchedulerTests(this));
         framework.registerSuite(new ServicesManagerTests(this));
         framework.registerSuite(new WorldBridgeTests(this));
         framework.registerSuite(new PlayerBridgeTests(this));
