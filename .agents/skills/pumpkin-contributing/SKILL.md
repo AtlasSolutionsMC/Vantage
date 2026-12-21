@@ -117,8 +117,6 @@ Search `pumpkin-core` and `pumpkin-data` before writing any enum, helper, math r
 
 ## Entity islands and mob AI
 
-Read the Mob AI section of `CONTRIBUTING.md` first.
-
 - Reach reports must be as narrow as the behaviour allows. Reporting global reach without need serialises the whole world's tick.
 - Anything that can move or affect things beyond the reported reach must be covered by the reach model, including mid-tick attribute or speed changes that can raise speed above the pre-tick `audited_reach` bound.
 - Do not link broad groups of entities to each other or to every player.
