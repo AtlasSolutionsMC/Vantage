@@ -165,3 +165,4 @@ patchbukkit/
 minecraft-sources*/
 gametestserver/
 report.xml
+!/patchbukkit/

@@ -30,6 +30,7 @@ members = [
     "tools/pumpkin-fuzzer",
     "tools/pumpkin-headless-client-bot",
 ]
+exclude = ["patchbukkit"]
 
 # [workspace.lints.rust]
 # missing_docs = "warn"
