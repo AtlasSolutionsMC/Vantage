@@ -79,6 +79,9 @@ world_the_end/
 # org/patchbukkit/world, and rust/tests/plugins, so re-include sources
 !/java/**/patchbukkit/
 !/java/*/src/**/
+!/proto/patchbukkit/
+!/rust/src/config/
+
 !rust/tests/plugins/
 !rust/tests/plugins/**
 
@@ -149,3 +152,5 @@ desktop.ini
 .env
 .env.*
 !*.example
+!/rust/src/config/
+!/rust/src/config/**

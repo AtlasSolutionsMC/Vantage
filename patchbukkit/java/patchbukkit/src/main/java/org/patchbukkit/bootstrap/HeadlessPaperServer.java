@@ -256,6 +256,7 @@ public final class HeadlessPaperServer {
     public static boolean shouldSkipPluginJar(Path path) {
         if (path == null) return false;
         java.util.Set<String> disabledPlugins = new java.util.HashSet<>();
+        boolean requireFoliaSupport = false;
         try {
             var config = patchbukkit.bridge.NativeBridgeFfi.getPatchBukkitConfig(
                 patchbukkit.common.EmptyRequest.getDefaultInstance()
@@ -264,26 +265,56 @@ public final class HeadlessPaperServer {
                 for (String disabled : config.getDisabledPluginsList()) {
                     disabledPlugins.add(disabled.toLowerCase(java.util.Locale.ROOT));
                 }
+                requireFoliaSupport = config.getRequireFoliaSupport();
             }
         } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "[PatchBukkit] Could not fetch PatchBukkitConfig for disabled plugins check", t);
+            LOGGER.log(Level.FINE, "[PatchBukkit] Could not fetch PatchBukkitConfig for plugin checks", t);
         }
-        if (disabledPlugins.isEmpty()) {
+        if (disabledPlugins.isEmpty() && !requireFoliaSupport) {
             return false;
         }
         try (java.util.jar.JarFile jarFile = new java.util.jar.JarFile(
                 path.toFile(), true, java.util.zip.ZipFile.OPEN_READ, java.util.jar.JarFile.runtimeVersion())) {
+            String pluginName = null;
             io.papermc.paper.plugin.provider.type.PluginFileType<?, ?> type =
                 io.papermc.paper.plugin.provider.type.PluginFileType.guessType(jarFile);
             if (type != null) {
-                String name = type.getConfig(jarFile).getName();
-                if (name != null && disabledPlugins.contains(name.toLowerCase(java.util.Locale.ROOT))) {
-                    LOGGER.info("[PatchBukkit] Skipping plugin '" + name + "' (" + path.getFileName() + ") because it is disabled in patchbukkit.config.toml");
+                pluginName = type.getConfig(jarFile).getName();
+                if (pluginName != null && disabledPlugins.contains(pluginName.toLowerCase(java.util.Locale.ROOT))) {
+                    LOGGER.info("[PatchBukkit] Skipping plugin '" + pluginName + "' (" + path.getFileName() + ") because it is disabled in patchbukkit.config.toml");
                     return true;
                 }
             }
+            if (requireFoliaSupport && !declaresFoliaSupport(jarFile)) {
+                LOGGER.info("[PatchBukkit] Skipping plugin '" + (pluginName != null ? pluginName : path.getFileName())
+                    + "' (" + path.getFileName() + ") because it does not declare folia-supported: true");
+                return true;
+            }
         } catch (Throwable t) {
-            LOGGER.log(Level.FINE, "[PatchBukkit] Could not inspect plugin jar for disabled check: " + path, t);
+            LOGGER.log(Level.FINE, "[PatchBukkit] Could not inspect plugin jar for plugin checks: " + path, t);
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when the jar's {@code paper-plugin.yml} or {@code plugin.yml}
+     * declares {@code folia-supported: true}.
+     */
+    private static boolean declaresFoliaSupport(java.util.jar.JarFile jarFile) {
+        for (String entryName : new String[]{"paper-plugin.yml", "plugin.yml"}) {
+            java.util.jar.JarEntry entry = jarFile.getJarEntry(entryName);
+            if (entry == null) continue;
+            try (java.io.InputStream in = jarFile.getInputStream(entry)) {
+                String text = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                for (String line : text.split("\\R")) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("#")) continue;
+                    if (trimmed.matches("folia-supported\\s*:\\s*true(\\s.*)?")) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return false;
     }
