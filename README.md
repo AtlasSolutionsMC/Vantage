@@ -33,6 +33,9 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
   - Item preservation across clicks, crafting, cooking, and dispensing
   - Dispenser callback protection
   - Recipe placement and death retention fixes
+- **Java Plugin Compatibility**
+  - PatchBukkit bridge (submodule in `patchbukkit/`) runs Bukkit, Spigot, and Paper `.jar` plugins on a headless Paper runtime inside the JVM
+  - Build with `tools/build-patchbukkit.sh` (requires JDK 25+); drop plugin jars into `plugins/data/patchbukkit/patchbukkit-plugins/`
 
 - **Redstone & Block Physics** (in development)
   - Redstone torch burnout history and neighbor notifications
