@@ -11,18 +11,15 @@ pub mod flowing {
     pub use super::physics::*;
 }
 
-use super::{BlockIsReplacing, registry::BlockActionResult};
-use crate::entity::{EntityBase, player::Player};
-use crate::{server::Server, world::World};
-use pumpkin_data::BlockDirection;
+use crate::entity::EntityBase;
+use crate::world::World;
 use pumpkin_data::{
     Block, BlockStateId,
     game_event::GameEvent,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
 };
-use pumpkin_data::{fluid::Fluid, item::Item};
-use pumpkin_protocol::java::server::play::SUseItemOn;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
@@ -104,28 +101,6 @@ pub(crate) fn form_from_fluid(
 }
 
 pub trait FluidBehaviour: Send + Sync {
-    fn normal_use(
-        &self,
-        _fluid: &'static Fluid,
-        _player: &Player,
-        _location: BlockPos,
-        _server: &Server,
-        _world: &Arc<World>,
-    ) {
-    }
-
-    fn use_with_item(
-        &self,
-        _fluid: &'static Fluid,
-        _player: &Player,
-        _location: BlockPos,
-        _item: &Item,
-        _server: &Server,
-        _world: &Arc<World>,
-    ) -> BlockActionResult {
-        BlockActionResult::Pass
-    }
-
     fn placed(
         &self,
         _world: &Arc<World>,
@@ -135,30 +110,6 @@ pub trait FluidBehaviour: Send + Sync {
         _old_state_id: BlockStateId,
         _notify: bool,
     ) {
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn on_place(
-        &self,
-        _server: &Server,
-        _world: &Arc<World>,
-        fluid: &'static Fluid,
-        _face: BlockDirection,
-        _block_pos: &BlockPos,
-        _use_item_on: &SUseItemOn,
-        _replacing: BlockIsReplacing,
-    ) -> BlockStateId {
-        fluid.states[fluid.default_state_index as usize].block_state_id
-    }
-
-    fn get_state_for_neighbour_update(
-        &self,
-        _world: &Arc<World>,
-        _fluid: &'static Fluid,
-        _block_pos: &BlockPos,
-        _notify: bool,
-    ) -> BlockStateId {
-        BlockStateId::AIR
     }
 
     fn on_neighbor_update(
@@ -181,6 +132,4 @@ pub trait FluidBehaviour: Send + Sync {
     }
 
     fn random_tick(&self, _fluid: &'static Fluid, _world: &Arc<World>, _block_pos: &BlockPos) {}
-
-    fn create_legacy_block(&self, _world: &Arc<World>, _block_pos: &BlockPos) {}
 }

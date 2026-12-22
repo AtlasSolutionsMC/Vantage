@@ -589,6 +589,10 @@ impl BlockEntity for MobSpawnerBlockEntity {
         self.position
     }
 
+    fn is_ticking(&self) -> bool {
+        true
+    }
+
     fn tick(&self, world: &Arc<World>) {
         tick_spawner(world, self.position, &self.delay, &self.params(), || {
             self.data.select_next();
@@ -653,6 +657,10 @@ impl BlockEntity for MobSpawnerBlockEntity {
                 .put_float("DisplayEntityScale", 1.0)
                 .finish(),
         )
+    }
+
+    fn has_unsaved_changes(&self, saved: &NbtCompound) -> bool {
+        self.is_dirty() || self.delay_changed(saved)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
