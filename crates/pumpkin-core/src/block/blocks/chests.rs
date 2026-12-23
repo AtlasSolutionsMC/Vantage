@@ -1027,7 +1027,7 @@ mod tests {
             &first,
             Some(&second),
             false,
-            &ItemStack::EMPTY
+            ItemStack::EMPTY
         ));
         assert!(first.has_loot_table());
         assert!(chests_allow_open(
@@ -1040,14 +1040,14 @@ mod tests {
             &first,
             Some(&second),
             true,
-            &ItemStack::EMPTY
+            ItemStack::EMPTY
         ));
         *first.loot_table.lock().unwrap() = None;
         assert!(chests_allow_open(
             &first,
             Some(&second),
             true,
-            &ItemStack::EMPTY
+            ItemStack::EMPTY
         ));
     }
 }

@@ -89,17 +89,21 @@ impl ScreenHandlerFactory for MenuFactory {
         inventory: &Arc<PlayerInventory>,
         player: &dyn InventoryPlayer,
     ) -> Option<SharedScreenHandler> {
-        Some(match &self.0 {
-            Some(chest) => Arc::new(Mutex::new(create_generic_9x6(
-                sync_id,
-                inventory,
-                chest.clone(),
-                player,
-            ))) as SharedScreenHandler,
-            None => Arc::new(Mutex::new(CraftingTableScreenHandler::new(
-                sync_id, inventory, None,
-            ))) as SharedScreenHandler,
-        })
+        Some(self.0.as_ref().map_or_else(
+            || {
+                Arc::new(Mutex::new(CraftingTableScreenHandler::new(
+                    sync_id, inventory, None,
+                ))) as SharedScreenHandler
+            },
+            |chest| {
+                Arc::new(Mutex::new(create_generic_9x6(
+                    sync_id,
+                    inventory,
+                    chest.clone(),
+                    player,
+                ))) as SharedScreenHandler
+            },
+        ))
     }
     fn get_display_name(&self) -> TextComponent {
         TextComponent::text("Test menu")
@@ -138,7 +142,7 @@ impl EventRwHandler<InventoryCloseEvent> for CloseObserver {
     }
 }
 
-fn add_stack(totals: &mut BTreeMap<u16, u32>, stack: ItemStack) {
+fn add_stack(totals: &mut BTreeMap<u16, u32>, stack: &ItemStack) {
     if !stack.is_empty() {
         *totals.entry(stack.item.id).or_default() += u32::from(stack.item_count);
     }
@@ -148,60 +152,48 @@ fn inventory_totals(player: &crate::entity::player::Player) -> BTreeMap<u16, u32
     let inventory = player.inventory();
     let mut totals = BTreeMap::new();
     for i in 0..inventory.size() {
-        add_stack(&mut totals, inventory.get_stack(i));
+        add_stack(&mut totals, &inventory.get_stack(i));
     }
     totals
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn open_container_death_preserves_items_and_closes_once()
--> Result<(), Box<dyn std::error::Error>> {
-    let folder = tempfile::tempdir()?;
-    let server = test_support::server(&folder).await?;
-    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
-    world.level_info.rcu(|info| {
-        let mut next = (**info).clone();
-        next.game_rules.keep_inventory = false;
-        next
-    });
-    let policy = Arc::new(DeathPolicy(AtomicUsize::new(0)));
-    let closes = Arc::new(CloseObserver(Mutex::new(Vec::new())));
+async fn spawn_test_player(
+    server: &Arc<Server>,
+    world: &Arc<crate::world::World>,
+    name: &str,
+) -> Result<Arc<crate::entity::player::simulated_player::SimulatedPlayer>, String> {
     server
-        .plugin_manager
-        .register_blocking(policy.clone(), EventPriority::Normal, None);
-    server
-        .plugin_manager
-        .register_blocking(closes.clone(), EventPriority::Normal, None);
-    let drops = || {
-        let mut totals = BTreeMap::new();
-        for entity in world.entities.load().iter() {
-            if let Some(item) = entity.get_item_entity() {
-                add_stack(&mut totals, item.get_item_stack().lock().unwrap().clone());
-            }
+        .spawn_simulated_player(
+            world,
+            name,
+            Vector3::new(0.5, 64.0, 0.5),
+            GameMode::Survival,
+        )
+        .await
+}
+
+fn drop_totals(world: &crate::world::World) -> BTreeMap<u16, u32> {
+    let mut totals = BTreeMap::new();
+    for entity in world.entities.load().iter() {
+        if let Some(item) = entity.get_item_entity() {
+            add_stack(&mut totals, &item.get_item_stack().lock().unwrap());
         }
-        totals
-    };
-    let make_player = |name| {
-        let server = server.clone();
-        let world = world.clone();
-        async move {
-            server
-                .spawn_simulated_player(
-                    &world,
-                    name,
-                    Vector3::new(0.5, 64.0, 0.5),
-                    GameMode::Survival,
-                )
-                .await
-        }
-    };
+    }
+    totals
+}
+
+async fn check_chest_death(
+    server: &Arc<Server>,
+    world: &Arc<crate::world::World>,
+    closes: &Arc<CloseObserver>,
+) -> Result<(MenuFactory, ItemStack, BTreeMap<u16, u32>), Box<dyn std::error::Error>> {
     let first = CountedInventory::new();
     let second = CountedInventory::new();
     first.set_stack(0, ItemStack::new(7, &Item::OAK_LOG));
     second.set_stack(26, ItemStack::new(9, &Item::DIRT));
     let double = DoubleInventory::new(first.clone(), second.clone());
     let chest = MenuFactory(Some(double));
-    let player_handle = make_player("ChestDeath").await?;
+    let player_handle = spawn_test_player(server, world, "ChestDeath").await?;
     let player = player_handle.player();
     let mut cursed = ItemStack::new(1, &Item::DIAMOND_SWORD);
     cursed.enchant(&Enchantment::VANISHING_CURSE, 1);
@@ -228,13 +220,13 @@ async fn open_container_death_preserves_items_and_closes_once()
     player
         .living_entity
         .on_death(DamageType::GENERIC, None, None);
-    let mut expected = BTreeMap::from([
+    let expected = BTreeMap::from([
         (Item::STONE.id, 12),
         (Item::IRON_HELMET.id, 1),
         (Item::COAL.id, 2),
         (Item::ARROW.id, 5),
     ]);
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), expected);
     assert!(inventory_totals(player).is_empty());
     assert!(
         chest_screen
@@ -259,17 +251,28 @@ async fn open_container_death_preserves_items_and_closes_once()
     player.on_handled_screen_closed();
     world.respawn_player(player, false).await;
     player.close_screen_with_sync_id(Some(i32::from(chest_id)));
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), expected);
     assert_eq!(closes.0.lock().unwrap().len(), 1);
     assert_eq!(first.closes.load(Ordering::Relaxed), 1);
     assert_eq!(second.closes.load(Ordering::Relaxed), 1);
 
+    Ok((chest, cursed, expected))
+}
+
+async fn check_kept_crafting_death(
+    server: &Arc<Server>,
+    world: &Arc<crate::world::World>,
+    policy: &Arc<DeathPolicy>,
+    chest: &MenuFactory,
+    cursed: &ItemStack,
+    expected: &BTreeMap<u16, u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The plugin keeps inventory even though the gamerule is false. Closing a
     // crafting table returns its inputs and cursor before that rule is applied.
     policy.0.store(1, Ordering::Relaxed);
-    let handle = make_player("CraftDeath").await?;
+    let handle = spawn_test_player(server, world, "CraftDeath").await?;
     let player = handle.player();
-    player.inventory().set_stack(0, cursed.clone());
+    player.inventory().set_stack(0, (*cursed).clone());
     player
         .inventory()
         .set_stack(1, ItemStack::new(4, &Item::STONE));
@@ -283,7 +286,7 @@ async fn open_container_death_preserves_items_and_closes_once()
         behaviour.slots[1].set_stack(ItemStack::new(2, &Item::OAK_LOG));
         behaviour.slots[9].set_stack(ItemStack::new(3, &Item::DIRT));
         *behaviour.cursor_stack.lock().unwrap() = ItemStack::new(6, &Item::ARROW);
-    }
+    };
     player.living_entity.set_health(0.0);
     player
         .living_entity
@@ -296,16 +299,16 @@ async fn open_container_death_preserves_items_and_closes_once()
         (Item::ARROW.id, 6),
     ]);
     assert_eq!(inventory_totals(player), kept);
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), *expected);
     {
         let screen = craft.lock().unwrap();
         let behaviour = screen.get_behaviour();
         assert!(behaviour.slots[1].get_stack().is_empty());
         assert!(behaviour.slots[9].get_stack().is_empty());
         assert!(behaviour.cursor_stack.lock().unwrap().is_empty());
-    }
+    };
     // A late close for the old menu must not close a newly opened one.
-    let new_id = player.open_handled_screen(&chest, None).unwrap();
+    let new_id = player.open_handled_screen(chest, None).unwrap();
     player.close_screen_with_sync_id(Some(i32::from(craft_id)));
     assert_eq!(
         player
@@ -320,12 +323,23 @@ async fn open_container_death_preserves_items_and_closes_once()
     player.close_handled_screen();
     world.respawn_player(player, false).await;
     assert_eq!(inventory_totals(player), kept);
-    assert!(player.inventory().get_stack(0).are_equal(&cursed));
-    assert_eq!(drops(), expected);
+    assert!(player.inventory().get_stack(0).are_equal(cursed));
+    assert_eq!(drop_totals(world), *expected);
 
+    Ok(())
+}
+
+async fn check_grid_and_cancelled_death(
+    server: &Arc<Server>,
+    world: &Arc<crate::world::World>,
+    policy: &Arc<DeathPolicy>,
+    chest: &MenuFactory,
+    closes: &Arc<CloseObserver>,
+    expected: &mut BTreeMap<u16, u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The personal crafting grid is also transient when no other menu is open.
     policy.0.store(0, Ordering::Relaxed);
-    let handle = make_player("GridDeath").await?;
+    let handle = spawn_test_player(server, world, "GridDeath").await?;
     let player = handle.player();
     player
         .inventory()
@@ -335,7 +349,7 @@ async fn open_container_death_preserves_items_and_closes_once()
         let behaviour = screen.get_behaviour();
         behaviour.slots[2].set_stack(ItemStack::new(3, &Item::APPLE));
         *behaviour.cursor_stack.lock().unwrap() = ItemStack::new(2, &Item::BREAD);
-    }
+    };
     player.living_entity.set_health(0.0);
     player
         .living_entity
@@ -343,16 +357,16 @@ async fn open_container_death_preserves_items_and_closes_once()
     *expected.entry(Item::STONE.id).or_default() += 1;
     expected.insert(Item::APPLE.id, 3);
     expected.insert(Item::BREAD.id, 2);
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), *expected);
     assert!(inventory_totals(player).is_empty());
     world.respawn_player(player, false).await;
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), *expected);
 
     // Cancelling death leaves the active menu and its contents untouched.
     policy.0.store(2, Ordering::Relaxed);
-    let handle = make_player("CancelDeath").await?;
+    let handle = spawn_test_player(server, world, "CancelDeath").await?;
     let player = handle.player();
-    let id = player.open_handled_screen(&chest, None).unwrap();
+    let id = player.open_handled_screen(chest, None).unwrap();
     let screen = player.current_screen_handler.lock().unwrap().clone();
     *screen
         .lock()
@@ -388,7 +402,33 @@ async fn open_container_death_preserves_items_and_closes_once()
         4
     );
     assert_eq!(closes.0.lock().unwrap().len(), close_count);
-    assert_eq!(drops(), expected);
+    assert_eq!(drop_totals(world), *expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_container_death_preserves_items_and_closes_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    world.level_info.rcu(|info| {
+        let mut next = (**info).clone();
+        next.game_rules.keep_inventory = false;
+        next
+    });
+    let policy = Arc::new(DeathPolicy(AtomicUsize::new(0)));
+    let closes = Arc::new(CloseObserver(Mutex::new(Vec::new())));
+    server
+        .plugin_manager
+        .register_blocking(policy.clone(), EventPriority::Normal, None);
+    server
+        .plugin_manager
+        .register_blocking(closes.clone(), EventPriority::Normal, None);
+    let (chest, cursed, mut expected) = check_chest_death(&server, &world, &closes).await?;
+    check_kept_crafting_death(&server, &world, &policy, &chest, &cursed, &expected).await?;
+    check_grid_and_cancelled_death(&server, &world, &policy, &chest, &closes, &mut expected)
+        .await?;
     server.shutdown().await;
     Ok(())
 }
@@ -460,33 +500,16 @@ impl Inventory for InterleavedInventory {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dyn std::error::Error>>
-{
+fn read_cursor(menu: &impl ScreenHandler) -> ItemStack {
+    menu.get_behaviour().cursor_stack.lock().unwrap().clone()
+}
+
+fn check_quick_moves(
+    first: &Arc<crate::entity::player::Player>,
+    second: &Arc<crate::entity::player::Player>,
+) {
     use pumpkin_inventory::generic_container_screen_handler::create_generic_9x3;
     use pumpkin_protocol::java::server::play::SlotActionType;
-
-    let folder = tempfile::tempdir()?;
-    let server = test_support::server(&folder).await?;
-    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
-    let first_handle = server
-        .spawn_simulated_player(
-            &world,
-            "ViewerOne",
-            Vector3::new(0.5, 64.0, 0.5),
-            GameMode::Survival,
-        )
-        .await?;
-    let second_handle = server
-        .spawn_simulated_player(
-            &world,
-            "ViewerTwo",
-            Vector3::new(0.5, 64.0, 0.5),
-            GameMode::Survival,
-        )
-        .await?;
-    let first = first_handle.player();
-    let second = second_handle.player();
     let chest = InterleavedInventory::new();
     chest
         .inventory
@@ -513,7 +536,7 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
     for (id, count) in inventory_totals(second) {
         *total.entry(id).or_default() += count;
     }
-    add_stack(&mut total, chest.get_stack(0));
+    add_stack(&mut total, &chest.get_stack(0));
     assert_eq!(total, BTreeMap::from([(Item::STONE.id, 64)]));
     assert!(chest.is_empty());
 
@@ -532,13 +555,20 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
         *total.entry(id).or_default() += count;
     }
     for slot in 0..chest.size() {
-        add_stack(&mut total, chest.get_stack(slot));
+        add_stack(&mut total, &chest.get_stack(slot));
     }
     assert_eq!(total, BTreeMap::from([(Item::DIRT.id, 46)]));
     assert!(inventory_totals(first).is_empty());
     assert!(inventory_totals(second).is_empty());
     assert_eq!(chest.get_stack(0).item_count, 46);
+}
 
+fn check_cursor_transfers(
+    first: &Arc<crate::entity::player::Player>,
+    second: &Arc<crate::entity::player::Player>,
+) {
+    use pumpkin_inventory::generic_container_screen_handler::create_generic_9x3;
+    use pumpkin_protocol::java::server::play::SlotActionType;
     // Two cursors compete for the last four spaces in a shared stack.
     let chest = InterleavedInventory::new();
     chest
@@ -556,8 +586,7 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
                     ItemStack::new(10, &Item::STONE);
                 start.wait();
                 menu.on_slot_click(0, 0, SlotActionType::Pickup, player.as_ref());
-                let cursor = menu.get_behaviour().cursor_stack.lock().unwrap().clone();
-                cursor
+                read_cursor(&menu)
             }));
         }
         start.wait();
@@ -569,9 +598,9 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
     chest.armed.store(false, Ordering::Relaxed);
     let mut total = BTreeMap::new();
     for cursor in cursors {
-        add_stack(&mut total, cursor);
+        add_stack(&mut total, &cursor);
     }
-    add_stack(&mut total, chest.get_stack(0));
+    add_stack(&mut total, &chest.get_stack(0));
     assert_eq!(total, BTreeMap::from([(Item::STONE.id, 80)]));
     assert_eq!(chest.get_stack(0).item_count, 64);
 
@@ -594,8 +623,7 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
                 *menu.get_behaviour().cursor_stack.lock().unwrap() = stack;
                 start.wait();
                 menu.on_slot_click(0, 0, SlotActionType::Pickup, player.as_ref());
-                let cursor = menu.get_behaviour().cursor_stack.lock().unwrap().clone();
-                cursor
+                read_cursor(&menu)
             }));
         }
         start.wait();
@@ -607,9 +635,9 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
     chest.armed.store(false, Ordering::Relaxed);
     let mut total = BTreeMap::new();
     for cursor in cursors {
-        add_stack(&mut total, cursor);
+        add_stack(&mut total, &cursor);
     }
-    add_stack(&mut total, chest.get_stack(0));
+    add_stack(&mut total, &chest.get_stack(0));
     assert_eq!(
         total,
         BTreeMap::from([
@@ -618,7 +646,14 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
             (Item::APPLE.id, 7)
         ])
     );
+}
 
+fn check_swap_and_collect(
+    first: &Arc<crate::entity::player::Player>,
+    second: &Arc<crate::entity::player::Player>,
+) {
+    use pumpkin_inventory::generic_container_screen_handler::create_generic_9x3;
+    use pumpkin_protocol::java::server::play::SlotActionType;
     let chest = InterleavedInventory::new();
     chest
         .inventory
@@ -647,7 +682,7 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
     for (id, count) in inventory_totals(second) {
         *total.entry(id).or_default() += count;
     }
-    add_stack(&mut total, chest.get_stack(0));
+    add_stack(&mut total, &chest.get_stack(0));
     assert_eq!(
         total,
         BTreeMap::from([
@@ -674,13 +709,42 @@ async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dy
     let mut total = BTreeMap::new();
     add_stack(
         &mut total,
-        menu.get_behaviour().cursor_stack.lock().unwrap().clone(),
+        &menu.get_behaviour().cursor_stack.lock().unwrap(),
     );
-    add_stack(&mut total, chest.get_stack(0));
+    add_stack(&mut total, &chest.get_stack(0));
     assert_eq!(
         total,
         BTreeMap::from([(Item::STONE.id, 1), (Item::DIRT.id, 7)])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_container_transfers_preserve_exact_totals() -> Result<(), Box<dyn std::error::Error>>
+{
+    let folder = tempfile::tempdir()?;
+    let server = test_support::server(&folder).await?;
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+    let first_handle = server
+        .spawn_simulated_player(
+            &world,
+            "ViewerOne",
+            Vector3::new(0.5, 64.0, 0.5),
+            GameMode::Survival,
+        )
+        .await?;
+    let second_handle = server
+        .spawn_simulated_player(
+            &world,
+            "ViewerTwo",
+            Vector3::new(0.5, 64.0, 0.5),
+            GameMode::Survival,
+        )
+        .await?;
+    let first = first_handle.player();
+    let second = second_handle.player();
+    check_quick_moves(first, second);
+    check_cursor_transfers(first, second);
+    check_swap_and_collect(first, second);
     server.shutdown().await;
     Ok(())
 }
@@ -747,7 +811,7 @@ async fn partial_transfers_and_disconnect_preserve_exact_totals()
     {
         let personal = player.player_screen_handler.lock().unwrap();
         personal.get_behaviour().slots[1].set_stack(ItemStack::new(2, &Item::BREAD));
-    }
+    };
     server.player_data_storage.handle_player_leave(player)?;
     player.on_handled_screen_closed();
     player.close_screen_with_sync_id(Some(i32::from(id)));
@@ -767,11 +831,11 @@ async fn partial_transfers_and_disconnect_preserve_exact_totals()
     );
     let mut total = inventory_totals(player);
     for slot in 0..chest.size() {
-        add_stack(&mut total, chest.get_stack(slot));
+        add_stack(&mut total, &chest.get_stack(slot));
     }
     for entity in world.entities.load().iter() {
         if let Some(item) = entity.get_item_entity() {
-            add_stack(&mut total, item.get_item_stack().lock().unwrap().clone());
+            add_stack(&mut total, &item.get_item_stack().lock().unwrap());
         }
     }
     assert_eq!(

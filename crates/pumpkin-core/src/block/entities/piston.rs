@@ -580,10 +580,7 @@ mod tests {
             );
             let moved = entity.pos.load() - start;
             let axis = direction.to_axis().into();
-            assert!(
-                moved.get_axis(axis) * f64::from(direction.to_offset().to_f64().get_axis(axis))
-                    > 0.0
-            );
+            assert!(moved.get_axis(axis) * direction.to_offset().to_f64().get_axis(axis) > 0.0);
             assert!(moved.get_axis(axis).abs() <= TICK_MOVEMENT + 1.0e-7);
         }
         world.level.shutdown().await;

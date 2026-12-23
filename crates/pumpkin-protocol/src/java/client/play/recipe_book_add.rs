@@ -118,8 +118,8 @@ pub fn crafting_display_count(recipe: &CraftingRecipeTypes) -> usize {
     }
 }
 
-/// Writes the RecipeDisplay itself, without its book entry metadata or ID.
-pub(crate) fn write_ghost_display(
+/// Writes the `RecipeDisplay` itself, without its book entry metadata or ID.
+pub(super) fn write_ghost_display(
     write: &mut impl Write,
     display: RecipeDisplayRef<'_>,
     version: JavaMinecraftVersion,
@@ -179,7 +179,18 @@ pub(crate) fn write_ghost_display(
             None,
         )?,
         RecipeDisplayRef::Dynamic(DynamicRecipe::Crafting(recipe)) => {
-            write_dynamic_crafting_entry(write, 0, version, None, 0, table, recipe, true)?;
+            write_dynamic_crafting_entry(
+                write,
+                version,
+                DynamicCraftingEntry {
+                    display_id: 0,
+                    group_id: None,
+                    flags: 0,
+                    crafting_table: table,
+                    recipe,
+                    ghost: true,
+                },
+            )?;
             true
         }
         RecipeDisplayRef::Dynamic(DynamicRecipe::Cooking(recipe)) => {
@@ -294,7 +305,11 @@ fn write_station_display(
                 version,
             )?;
         }
-        _ => unreachable!(),
+        _ => {
+            return Err(WritingError::Message(
+                "Recipe has no station display".into(),
+            ));
+        }
     }
     write_item_slot_display(write, station, version)
 }
@@ -319,13 +334,13 @@ fn write_station_entry(
     write.write_var_int(&VarInt(if stonecutting { 10 } else { 11 }))?;
     match display {
         RecipeDisplayRef::Stonecutting(r) => {
-            write_crafting_requirements(write, &[&r.ingredient], version)?
+            write_crafting_requirements(write, &[&r.ingredient], version)?;
         }
         RecipeDisplayRef::SmithingTrim(r) => {
-            write_crafting_requirements(write, &[&r.template, &r.base, &r.addition], version)?
+            write_crafting_requirements(write, &[&r.template, &r.base, &r.addition], version)?;
         }
         RecipeDisplayRef::SmithingTransform(r) => {
-            write_crafting_requirements(write, &[&r.template, &r.base, &r.addition], version)?
+            write_crafting_requirements(write, &[&r.template, &r.base, &r.addition], version)?;
         }
         RecipeDisplayRef::Dynamic(DynamicRecipe::Stonecutting(r)) => {
             write.write_bool(true)?;
@@ -346,7 +361,11 @@ fn write_station_entry(
                 write_dynamic_ingredient_holderset(write, ingredient, version)?;
             }
         }
-        _ => unreachable!(),
+        _ => {
+            return Err(WritingError::Message(
+                "Recipe has no station display".into(),
+            ));
+        }
     }
     write.write_u8(flags)?;
     Ok(())
@@ -1067,13 +1086,15 @@ impl ClientPacket for CRecipeBookAdd<'_> {
                     }
                     write_dynamic_crafting_entry(
                         &mut write,
-                        display_id,
                         *version,
-                        group_id,
-                        flags,
-                        crafting_table,
-                        crafting,
-                        false,
+                        DynamicCraftingEntry {
+                            display_id,
+                            group_id,
+                            flags,
+                            crafting_table,
+                            recipe: crafting,
+                            ghost: false,
+                        },
                     )?;
                 }
                 DynamicRecipe::Cooking(cooking) => {
@@ -1312,16 +1333,29 @@ fn write_dynamic_result_slot_display(
     Ok(())
 }
 
-fn write_dynamic_crafting_entry(
-    write: &mut impl Write,
+#[derive(Clone, Copy)]
+struct DynamicCraftingEntry<'a> {
     display_id: i32,
-    version: JavaMinecraftVersion,
     group_id: Option<i32>,
     flags: u8,
-    crafting_table: &Item,
-    recipe: &crate::codec::recipe::OwnedCraftingRecipe,
+    crafting_table: &'a Item,
+    recipe: &'a crate::codec::recipe::OwnedCraftingRecipe,
     ghost: bool,
+}
+
+fn write_dynamic_crafting_entry(
+    write: &mut impl Write,
+    version: JavaMinecraftVersion,
+    entry: DynamicCraftingEntry<'_>,
 ) -> Result<(), WritingError> {
+    let DynamicCraftingEntry {
+        display_id,
+        group_id,
+        flags,
+        crafting_table,
+        recipe,
+        ghost,
+    } = entry;
     match recipe {
         crate::codec::recipe::OwnedCraftingRecipe::Shaped {
             category,
@@ -1446,6 +1480,7 @@ fn write_dynamic_cooking_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ser::NetworkReadExt;
 
     #[test]
     fn air_result_writes_the_empty_slot_display() {
@@ -1508,11 +1543,10 @@ mod tests {
             + RECIPES_SMITHING_TRANSFORM.len();
         let selected = [id as i32];
         let mut bytes = Vec::new();
-        CRecipeBookAdd::selected(false, &[dynamic.clone()], &selected)
+        CRecipeBookAdd::selected(false, std::slice::from_ref(&dynamic), &selected)
             .write_packet_data(&mut bytes, &version)
             .unwrap();
         let mut input = bytes.as_slice();
-        use crate::ser::NetworkReadExt;
         assert_eq!(input.get_var_int().unwrap().0, 1);
         assert_eq!(input.get_var_int().unwrap().0, id as i32);
         let mut dynamic_ghost = Vec::new();

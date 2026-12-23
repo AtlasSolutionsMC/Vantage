@@ -339,14 +339,15 @@ mod tests {
                 break;
             }
         }
-        let observations = observer.observations.lock().unwrap();
-        assert!(!observations.is_empty());
-        assert!(
-            observations
-                .iter()
-                .all(|(worked, seeds)| *worked == Some(301) && seeds.is_some())
-        );
-        drop(observations);
+        {
+            let observations = observer.observations.lock().unwrap();
+            assert!(!observations.is_empty());
+            assert!(
+                observations
+                    .iter()
+                    .all(|(worked, seeds)| *worked == Some(301) && seeds.is_some())
+            );
+        };
         assert!(ComposterLikeProperties::from_state_id(world.get_block_state_id(&pos)).level > 0);
         let remaining = villager.inventory_count(&Item::WHEAT_SEEDS);
         assert!((10..20).contains(&remaining));

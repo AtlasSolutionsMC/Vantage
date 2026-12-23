@@ -683,25 +683,26 @@ mod tests {
             world.entities.load().is_empty(),
             "cancelled landing must not drop an item"
         );
-        let events = events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(events.len(), 2);
-        assert_eq!(
-            events[0],
-            (
-                water,
-                (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
-            )
-        );
-        assert_eq!(
-            events[1],
-            (
-                cancelled_water,
-                (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
-            )
-        );
-        drop(events);
+        {
+            let events = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(events.len(), 2);
+            assert_eq!(
+                events[0],
+                (
+                    water,
+                    (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
+                )
+            );
+            assert_eq!(
+                events[1],
+                (
+                    cancelled_water,
+                    (&Block::WHITE_CONCRETE_POWDER).to_resource_location()
+                )
+            );
+        };
         server.shutdown().await;
         Ok(())
     }

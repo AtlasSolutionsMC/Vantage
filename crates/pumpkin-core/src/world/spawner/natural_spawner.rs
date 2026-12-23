@@ -1278,35 +1278,66 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
 mod tests {
     use super::*;
 
+    use crate::plugin::{
+        BoxFuture, EventPriority, EventRwHandler,
+        api::events::entity::creature_spawn::CreatureSpawnEvent,
+    };
+    use crate::server::Server;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct SpawnGate {
+        cancel: AtomicBool,
+        calls: AtomicUsize,
+    }
+    impl EventRwHandler<CreatureSpawnEvent> for SpawnGate {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut CreatureSpawnEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(event.spawn_reason, "natural");
+                self.calls.fetch_add(1, Relaxed);
+                event.cancelled = self.cancel.load(Relaxed);
+            })
+        }
+    }
+
+    fn check_next_spawn_cycle(world: &Arc<crate::world::World>, state: &SpawnState) {
+        // The current cycle keeps its snapshot, including successful natural spawns.
+        assert_eq!(
+            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        let next_cycle = SpawnState::new(289, &world.entities, world);
+        assert_eq!(
+            next_cycle.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        world.set_difficulty(Difficulty::Peaceful);
+        assert!(!check_spawn_rules(
+            &EntityType::ZOMBIE,
+            world.as_ref(),
+            &BlockPos::new(4, 64, 0),
+            false,
+            EntitySpawnReason::Natural,
+        ));
+        let mut info = (**world.level_info.load()).clone();
+        info.game_rules.spawn_mobs = false;
+        world.level_info.store(Arc::new(info));
+        world.tick_chunks();
+        assert_eq!(
+            world.spawn_state.load().mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1,
+            "the next tick rebuilds the budget from live nonpersistent mobs"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_spawns_respect_cancellation_and_charge_the_source_chunk()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::{java_sound_recipient, server};
-        use crate::plugin::{
-            BoxFuture, EventPriority, EventRwHandler,
-            api::events::entity::creature_spawn::CreatureSpawnEvent,
-        };
-        use crate::server::Server;
         use pumpkin_data::dimension::Dimension;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        struct SpawnGate {
-            cancel: AtomicBool,
-            calls: AtomicUsize,
-        }
-        impl EventRwHandler<CreatureSpawnEvent> for SpawnGate {
-            fn handle<'a>(
-                &'a self,
-                _: &'a Arc<Server>,
-                event: &'a mut CreatureSpawnEvent,
-            ) -> BoxFuture<'a, ()> {
-                Box::pin(async move {
-                    assert_eq!(event.spawn_reason, "natural");
-                    self.calls.fetch_add(1, Relaxed);
-                    event.cancelled = self.cancel.load(Relaxed);
-                })
-            }
-        }
 
         let folder = tempfile::tempdir()?;
         let server = server(&folder).await?;
@@ -1391,33 +1422,7 @@ mod tests {
             .set_persistence_required();
         assert!(world.add_entity_silent(persistent));
         world.remove_entity(mob.as_ref());
-        // The current cycle keeps its snapshot, including successful natural spawns.
-        assert_eq!(
-            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1
-        );
-        let next_cycle = SpawnState::new(289, &world.entities, &world);
-        assert_eq!(
-            next_cycle.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1
-        );
-        world.set_difficulty(Difficulty::Peaceful);
-        assert!(!check_spawn_rules(
-            &EntityType::ZOMBIE,
-            world.as_ref(),
-            &BlockPos::new(4, 64, 0),
-            false,
-            EntitySpawnReason::Natural,
-        ));
-        let mut info = (**world.level_info.load()).clone();
-        info.game_rules.spawn_mobs = false;
-        world.level_info.store(Arc::new(info));
-        world.tick_chunks();
-        assert_eq!(
-            world.spawn_state.load().mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1,
-            "the next tick rebuilds the budget from live nonpersistent mobs"
-        );
+        check_next_spawn_cycle(&world, &state);
         server.shutdown().await;
         Ok(())
     }

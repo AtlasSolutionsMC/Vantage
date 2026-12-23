@@ -7836,7 +7836,7 @@ mod raid_omen_tests {
             let mut pois = world.portal_poi.lock().unwrap();
             assert!(pois.add_poi(home, PoiType::Home));
             assert!(pois.acquire_ticket(&home));
-        }
+        };
         let omen = |duration| Effect {
             effect_type: &StatusEffect::BAD_OMEN,
             duration,

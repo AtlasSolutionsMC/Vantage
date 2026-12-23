@@ -11098,9 +11098,8 @@ mod tests {
     use tokio::sync::Notify;
     use uuid::Uuid;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn death_inventory_respects_rules_events_and_respawn()
-    -> Result<(), Box<dyn std::error::Error>> {
+    mod death_inventory_checks {
+        use super::*;
         use crate::{
             entity::ai::test_support, plugin::api::events::entity::entity_death::PlayerDeathEvent,
         };
@@ -11132,192 +11131,238 @@ mod tests {
             }
         }
 
-        let folder = tempfile::tempdir()?;
-        let server = test_support::server(&folder).await?;
-        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
-        let handler = Arc::new(DeathInventoryHandler {
-            mode: AtomicI32::new(1),
-            defaults: Mutex::new(Vec::new()),
-        });
-        server
-            .plugin_manager
-            .register_blocking(handler.clone(), EventPriority::Normal, None);
-        let set_keep_inventory = |keep| {
-            world.level_info.rcu(|info| {
-                let mut next = (**info).clone();
-                next.game_rules.keep_inventory = keep;
-                next
-            });
-        };
-        let drops = || {
-            let mut stacks: Vec<_> = world
-                .entities
-                .load()
-                .iter()
-                .filter_map(|entity| {
-                    let item = entity.get_item_entity()?;
-                    let stack = item.get_item_stack().lock().unwrap();
-                    Some((stack.item.id, stack.item_count))
-                })
-                .collect();
-            stacks.sort_unstable();
-            stacks
-        };
-        let make_player = |name, mode| {
-            let server = server.clone();
-            let world = world.clone();
-            async move {
-                server
-                    .spawn_simulated_player(&world, name, Vector3::new(0.5, 64.0, 0.5), mode)
+        struct DeathFixture {
+            world: Arc<crate::world::World>,
+            handler: Arc<DeathInventoryHandler>,
+            server: Arc<Server>,
+        }
+
+        impl DeathFixture {
+            fn set_keep_inventory(&self, keep: bool) {
+                self.world.level_info.rcu(|info| {
+                    let mut next = (**info).clone();
+                    next.game_rules.keep_inventory = keep;
+                    next
+                });
+            }
+
+            async fn make_player(
+                &self,
+                name: &str,
+                mode: GameMode,
+            ) -> Result<Arc<crate::entity::player::simulated_player::SimulatedPlayer>, String>
+            {
+                self.server
+                    .spawn_simulated_player(&self.world, name, Vector3::new(0.5, 64.0, 0.5), mode)
                     .await
             }
-        };
-
-        set_keep_inventory(false);
-        let retained = make_player("Retained", GameMode::Survival).await?;
-        let retained = retained.player();
-        let mut cursed = ItemStack::new(1, &Item::DIAMOND_SWORD);
-        cursed.enchant(&Enchantment::VANISHING_CURSE, 1);
-        retained
-            .inventory()
-            .set_stack(0, ItemStack::new(12, &Item::STONE));
-        retained.inventory().set_stack(1, cursed.clone());
-        retained
-            .inventory()
-            .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
-        retained.living_entity.set_health(0.0);
-        retained
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert!(drops().is_empty());
-        assert_eq!(retained.inventory().get_stack(0).item_count, 12);
-        assert!(retained.inventory().get_stack(1).are_equal(&cursed));
-        assert_eq!(
-            retained.inventory().get_stack(39).item.id,
-            Item::IRON_HELMET.id
-        );
-        retained
-            .inventory()
-            .set_stack(2, ItemStack::new(3, &Item::ARROW));
-        world.respawn_player(retained, false).await;
-        assert_eq!(retained.inventory().get_stack(0).item_count, 12);
-        assert!(retained.inventory().get_stack(1).are_equal(&cursed));
-        assert_eq!(retained.inventory().get_stack(2).item_count, 3);
-        assert_eq!(
-            retained.inventory().get_stack(39).item.id,
-            Item::IRON_HELMET.id
-        );
-
-        set_keep_inventory(true);
-        handler.mode.store(2, Ordering::Relaxed);
-        let dropped = make_player("Dropped", GameMode::Survival).await?;
-        let dropped = dropped.player();
-        dropped
-            .inventory()
-            .set_stack(0, ItemStack::new(12, &Item::STONE));
-        dropped.inventory().set_stack(1, cursed);
-        dropped
-            .inventory()
-            .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
-        dropped
-            .inventory()
-            .set_stack(40, ItemStack::new(5, &Item::ARROW));
-        dropped.living_entity.set_health(0.0);
-        dropped
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        for slot in [0, 1, 39, 40] {
-            assert!(dropped.inventory().get_stack(slot).is_empty());
-        }
-        let mut expected = vec![
-            (Item::STONE.id, 12),
-            (Item::IRON_HELMET.id, 1),
-            (Item::ARROW.id, 5),
-        ];
-        expected.sort_unstable();
-        assert_eq!(drops(), expected);
-        dropped
-            .inventory()
-            .set_stack(2, ItemStack::new(3, &Item::ARROW));
-        set_keep_inventory(false);
-        world.respawn_player(dropped, false).await;
-        assert_eq!(dropped.inventory().get_stack(2).item_count, 3);
-        assert_eq!(drops(), expected);
-
-        handler.mode.store(0, Ordering::Relaxed);
-        let spectator = make_player("Spectator", GameMode::Spectator).await?;
-        let spectator = spectator.player();
-        spectator
-            .inventory()
-            .set_stack(0, ItemStack::new(7, &Item::STONE));
-        spectator.living_entity.set_health(0.0);
-        spectator
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
-        world.respawn_player(spectator, false).await;
-        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
-        assert_eq!(drops(), expected);
-
-        let experience_dropped = || {
-            world
-                .entities
-                .load()
-                .iter()
-                .filter_map(|entity| {
-                    entity
+            fn drops(&self) -> Vec<(u16, u8)> {
+                let mut stacks: Vec<_> = self
+                    .world
+                    .entities
+                    .load()
+                    .iter()
+                    .filter_map(|entity| {
+                        let item = entity.get_item_entity()?;
+                        let stack = item.get_item_stack().lock().unwrap();
+                        Some((stack.item.id, stack.item_count))
+                    })
+                    .collect();
+                stacks.sort_unstable();
+                stacks
+            }
+            fn experience_dropped(&self) -> u32 {
+                self.world
+                    .entities
+                    .load()
+                    .iter()
+                    .filter_map(|entity| {
+                        entity
                         .cast_any()
                         .downcast_ref::<crate::entity::experience_orb::ExperienceOrbEntity>()
-                        .map(|orb| orb.experience_amount())
-                })
-                .sum::<u32>()
-        };
-        set_keep_inventory(true);
-        let default_keep = make_player("DefaultKeep", GameMode::Survival).await?;
-        let default_keep = default_keep.player();
-        default_keep.set_experience(5, 0.0, 0);
-        default_keep
-            .inventory()
-            .set_stack(0, ItemStack::new(4, &Item::STONE));
-        default_keep.living_entity.set_health(0.0);
-        default_keep
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert_eq!(experience_dropped(), 0);
-        set_keep_inventory(false);
-        world.respawn_player(default_keep, false).await;
-        assert_eq!(default_keep.get_experience_level(), 5);
-        assert_eq!(default_keep.inventory().get_stack(0).item_count, 4);
+                        .map(crate::entity::experience_orb::ExperienceOrbEntity::experience_amount)
+                    })
+                    .sum::<u32>()
+            }
+            async fn check_overrides(&self) -> Result<Vec<(u16, u8)>, Box<dyn std::error::Error>> {
+                let world = &self.world;
+                let handler = &self.handler;
+                self.set_keep_inventory(false);
+                let retained = self.make_player("Retained", GameMode::Survival).await?;
+                let retained = retained.player();
+                let mut cursed = ItemStack::new(1, &Item::DIAMOND_SWORD);
+                cursed.enchant(&Enchantment::VANISHING_CURSE, 1);
+                retained
+                    .inventory()
+                    .set_stack(0, ItemStack::new(12, &Item::STONE));
+                retained.inventory().set_stack(1, cursed.clone());
+                retained
+                    .inventory()
+                    .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
+                retained.living_entity.set_health(0.0);
+                retained
+                    .living_entity
+                    .on_death(DamageType::GENERIC, None, None);
+                assert!(self.drops().is_empty());
+                assert_eq!(retained.inventory().get_stack(0).item_count, 12);
+                assert!(retained.inventory().get_stack(1).are_equal(&cursed));
+                assert_eq!(
+                    retained.inventory().get_stack(39).item.id,
+                    Item::IRON_HELMET.id
+                );
+                retained
+                    .inventory()
+                    .set_stack(2, ItemStack::new(3, &Item::ARROW));
+                world.respawn_player(retained, false).await;
+                assert_eq!(retained.inventory().get_stack(0).item_count, 12);
+                assert!(retained.inventory().get_stack(1).are_equal(&cursed));
+                assert_eq!(retained.inventory().get_stack(2).item_count, 3);
+                assert_eq!(
+                    retained.inventory().get_stack(39).item.id,
+                    Item::IRON_HELMET.id
+                );
 
-        set_keep_inventory(false);
-        let default_drop = make_player("DefaultDrop", GameMode::Survival).await?;
-        let default_drop = default_drop.player();
-        let mut cursed_helmet = ItemStack::new(1, &Item::IRON_HELMET);
-        cursed_helmet.enchant(&Enchantment::VANISHING_CURSE, 1);
-        default_drop.set_experience(5, 0.0, 0);
-        default_drop.inventory().set_stack(39, cursed_helmet);
-        default_drop
-            .inventory()
-            .set_stack(40, ItemStack::new(2, &Item::ARROW));
-        default_drop.living_entity.set_health(0.0);
-        default_drop
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert!(default_drop.inventory().get_stack(39).is_empty());
-        assert!(default_drop.inventory().get_stack(40).is_empty());
-        expected.push((Item::ARROW.id, 2));
-        expected.sort_unstable();
-        assert_eq!(drops(), expected);
-        assert_eq!(experience_dropped(), 35);
-        set_keep_inventory(true);
-        world.respawn_player(default_drop, false).await;
-        assert_eq!(default_drop.get_experience_level(), 0);
-        assert_eq!(
-            *handler.defaults.lock().unwrap(),
-            vec![false, true, true, true, false]
-        );
-        server.shutdown().await;
-        Ok(())
+                self.set_keep_inventory(true);
+                handler.mode.store(2, Ordering::Relaxed);
+                let dropped = self.make_player("Dropped", GameMode::Survival).await?;
+                let dropped = dropped.player();
+                dropped
+                    .inventory()
+                    .set_stack(0, ItemStack::new(12, &Item::STONE));
+                dropped.inventory().set_stack(1, cursed);
+                dropped
+                    .inventory()
+                    .set_stack(39, ItemStack::new(1, &Item::IRON_HELMET));
+                dropped
+                    .inventory()
+                    .set_stack(40, ItemStack::new(5, &Item::ARROW));
+                dropped.living_entity.set_health(0.0);
+                dropped
+                    .living_entity
+                    .on_death(DamageType::GENERIC, None, None);
+                for slot in [0, 1, 39, 40] {
+                    assert!(dropped.inventory().get_stack(slot).is_empty());
+                }
+                let mut expected = vec![
+                    (Item::STONE.id, 12),
+                    (Item::IRON_HELMET.id, 1),
+                    (Item::ARROW.id, 5),
+                ];
+                expected.sort_unstable();
+                assert_eq!(self.drops(), expected);
+                dropped
+                    .inventory()
+                    .set_stack(2, ItemStack::new(3, &Item::ARROW));
+                self.set_keep_inventory(false);
+                world.respawn_player(dropped, false).await;
+                assert_eq!(dropped.inventory().get_stack(2).item_count, 3);
+                assert_eq!(self.drops(), expected);
+
+                Ok(expected)
+            }
+
+            async fn check_spectator(
+                &self,
+                expected: &[(u16, u8)],
+            ) -> Result<(), Box<dyn std::error::Error>> {
+                let world = &self.world;
+                let handler = &self.handler;
+                handler.mode.store(0, Ordering::Relaxed);
+                let spectator = self.make_player("Spectator", GameMode::Spectator).await?;
+                let spectator = spectator.player();
+                spectator
+                    .inventory()
+                    .set_stack(0, ItemStack::new(7, &Item::STONE));
+                spectator.living_entity.set_health(0.0);
+                spectator
+                    .living_entity
+                    .on_death(DamageType::GENERIC, None, None);
+                assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+                world.respawn_player(spectator, false).await;
+                assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+                assert_eq!(self.drops().as_slice(), expected);
+
+                Ok(())
+            }
+
+            async fn check_defaults(
+                &self,
+                expected: &mut Vec<(u16, u8)>,
+            ) -> Result<(), Box<dyn std::error::Error>> {
+                let world = &self.world;
+                let handler = &self.handler;
+                self.set_keep_inventory(true);
+                let default_keep = self.make_player("DefaultKeep", GameMode::Survival).await?;
+                let default_keep = default_keep.player();
+                default_keep.set_experience(5, 0.0, 0);
+                default_keep
+                    .inventory()
+                    .set_stack(0, ItemStack::new(4, &Item::STONE));
+                default_keep.living_entity.set_health(0.0);
+                default_keep
+                    .living_entity
+                    .on_death(DamageType::GENERIC, None, None);
+                assert_eq!(self.experience_dropped(), 0);
+                self.set_keep_inventory(false);
+                world.respawn_player(default_keep, false).await;
+                assert_eq!(default_keep.get_experience_level(), 5);
+                assert_eq!(default_keep.inventory().get_stack(0).item_count, 4);
+
+                self.set_keep_inventory(false);
+                let default_drop = self.make_player("DefaultDrop", GameMode::Survival).await?;
+                let default_drop = default_drop.player();
+                let mut cursed_helmet = ItemStack::new(1, &Item::IRON_HELMET);
+                cursed_helmet.enchant(&Enchantment::VANISHING_CURSE, 1);
+                default_drop.set_experience(5, 0.0, 0);
+                default_drop.inventory().set_stack(39, cursed_helmet);
+                default_drop
+                    .inventory()
+                    .set_stack(40, ItemStack::new(2, &Item::ARROW));
+                default_drop.living_entity.set_health(0.0);
+                default_drop
+                    .living_entity
+                    .on_death(DamageType::GENERIC, None, None);
+                assert!(default_drop.inventory().get_stack(39).is_empty());
+                assert!(default_drop.inventory().get_stack(40).is_empty());
+                expected.push((Item::ARROW.id, 2));
+                expected.sort_unstable();
+                assert_eq!(self.drops(), *expected);
+                assert_eq!(self.experience_dropped(), 35);
+                self.set_keep_inventory(true);
+                world.respawn_player(default_drop, false).await;
+                assert_eq!(default_drop.get_experience_level(), 0);
+                assert_eq!(
+                    *handler.defaults.lock().unwrap(),
+                    vec![false, true, true, true, false]
+                );
+                Ok(())
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn death_inventory_respects_rules_events_and_respawn()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let folder = tempfile::tempdir()?;
+            let server = test_support::server(&folder).await?;
+            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+            let handler = Arc::new(DeathInventoryHandler {
+                mode: AtomicI32::new(1),
+                defaults: Mutex::new(Vec::new()),
+            });
+            server
+                .plugin_manager
+                .register_blocking(handler.clone(), EventPriority::Normal, None);
+            let fixture = DeathFixture {
+                world,
+                handler: handler.clone(),
+                server: server.clone(),
+            };
+            let mut expected = fixture.check_overrides().await?;
+            fixture.check_spectator(&expected).await?;
+            fixture.check_defaults(&mut expected).await?;
+            server.shutdown().await;
+            Ok(())
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

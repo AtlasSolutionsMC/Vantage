@@ -272,7 +272,7 @@ mod tests {
     };
     use pumpkin_inventory::Inventory;
     use pumpkin_protocol::{
-        MultiVersionJavaPacket, VarInt,
+        ClientPacket, MultiVersionJavaPacket, VarInt,
         java::{
             client::play::{CKeepAlive, CPlaceGhostRecipe, CRecipeBookAdd, CRecipeBookRemove},
             packet_decoder::TCPNetworkDecoder,
@@ -328,6 +328,74 @@ mod tests {
         assert_eq!(loaded.settings, book.settings);
     }
 
+    fn recipe_grid(player: &Player) -> ItemStack {
+        player
+            .current_screen_handler
+            .lock()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_behaviour()
+            .slots[1]
+            .get_stack()
+    }
+
+    fn check_recipe_discovery(
+        player: &Arc<Player>,
+        events: &RecipeEvents,
+        dynamic: &[crate::server::recipe::DynamicRecipe],
+        id: i32,
+    ) {
+        events.cancel_discovery.store(true, Ordering::Relaxed);
+        assert_eq!(player.grant_recipes(&["minecraft:oak_planks"]), 0);
+        assert!(!player.has_recipe("minecraft:oak_planks"));
+        events.cancel_discovery.store(false, Ordering::Relaxed);
+        assert_eq!(
+            player.grant_recipes(&["minecraft:oak_planks", "minecraft:oak_planks"]),
+            1
+        );
+        assert!(player.has_recipe("minecraft:oak_planks"));
+        assert_eq!(
+            player.recipe_book_display_ids(dynamic),
+            (vec![id], vec![id])
+        );
+        player.mark_recipe_seen(id);
+        assert_eq!(player.recipe_book_display_ids(dynamic), (vec![id], vec![]));
+    }
+
+    fn check_station_and_multiple_displays(
+        player: &Arc<Player>,
+        dynamic: &[crate::server::recipe::DynamicRecipe],
+        displays: &[crate::server::recipe::RecipeBookDisplay<'_>],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let station_key = pumpkin_data::recipes::STONECUTTING_RECIPE_IDS[0];
+        let station_id = displays
+            .iter()
+            .find(|d| d.recipe_id == station_key)
+            .ok_or("missing stonecutting display")?
+            .id;
+        assert_eq!(player.grant_recipes(&[station_key]), 1);
+        assert!(
+            player
+                .recipe_book_display_ids(dynamic)
+                .0
+                .contains(&station_id)
+        );
+        assert_eq!(player.revoke_recipes(&[station_key]), 1);
+        let map_displays: Vec<_> = displays
+            .iter()
+            .filter(|d| d.recipe_id == "minecraft:map_cloning")
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(map_displays.len(), 8);
+        assert_eq!(player.grant_recipes(&["minecraft:map_cloning"]), 1);
+        let (known, highlighted) = player.recipe_book_display_ids(dynamic);
+        assert_eq!(known, map_displays);
+        assert_eq!(highlighted, map_displays);
+        assert_eq!(player.revoke_recipes(&["minecraft:map_cloning"]), 1);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recipe_book_unlocks_gate_placement_and_send_ghosts()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -364,37 +432,18 @@ mod tests {
             recipe_display_id: VarInt(id),
             use_max_items: false,
         };
-        let grid = || {
-            let handler = player.current_screen_handler.lock().unwrap();
-            let stack = handler.lock().unwrap().get_behaviour().slots[1].get_stack();
-            stack
-        };
         player
             .inventory
             .set_stack(0, ItemStack::new(3, &Item::OAK_LOG));
         client.handle_place_recipe(&server, &player, &packet);
-        assert!(grid().is_empty());
+        assert!(recipe_grid(&player).is_empty());
         assert_eq!(player.inventory.get_stack(0).item_count, 3);
 
-        events.cancel_discovery.store(true, Ordering::Relaxed);
-        assert_eq!(player.grant_recipes(&["minecraft:oak_planks"]), 0);
-        assert!(!player.has_recipe("minecraft:oak_planks"));
-        events.cancel_discovery.store(false, Ordering::Relaxed);
-        assert_eq!(
-            player.grant_recipes(&["minecraft:oak_planks", "minecraft:oak_planks"]),
-            1
-        );
-        assert!(player.has_recipe("minecraft:oak_planks"));
-        assert_eq!(
-            player.recipe_book_display_ids(&dynamic),
-            (vec![id], vec![id])
-        );
-        player.mark_recipe_seen(id);
-        assert_eq!(player.recipe_book_display_ids(&dynamic), (vec![id], vec![]));
+        check_recipe_discovery(&player, &events, &dynamic, id);
 
         events.cancel_click.store(true, Ordering::Relaxed);
         client.handle_place_recipe(&server, &player, &packet);
-        assert!(grid().is_empty());
+        assert!(recipe_grid(&player).is_empty());
         events.cancel_click.store(false, Ordering::Relaxed);
         player.inventory.set_stack(0, ItemStack::EMPTY.clone());
         client.handle_place_recipe(&server, &player, &packet);
@@ -414,7 +463,6 @@ mod tests {
             .filter(|p| p.id == CPlaceGhostRecipe::to_id(CURRENT_MC_VERSION))
             .collect();
         assert_eq!(ghosts.len(), 1);
-        use pumpkin_protocol::ClientPacket;
         let mut expected = Vec::new();
         CPlaceGhostRecipe::new(0, displays.iter().find(|d| d.id == id).unwrap().display)
             .write_packet_data(&mut expected, &CURRENT_MC_VERSION)?;
@@ -426,7 +474,13 @@ mod tests {
             .inventory
             .set_stack(0, ItemStack::new(3, &Item::OAK_LOG));
         client.handle_place_recipe(&server, &player, &packet);
-        assert_eq!((grid().item.id, grid().item_count), (Item::OAK_LOG.id, 1));
+        assert_eq!(
+            (
+                recipe_grid(&player).item.id,
+                recipe_grid(&player).item_count
+            ),
+            (Item::OAK_LOG.id, 1)
+        );
         assert_eq!(player.inventory.get_stack(0).item_count, 2);
         assert_eq!(player.revoke_recipes(&["minecraft:oak_planks"]), 1);
         assert!(!player.has_recipe("minecraft:oak_planks"));
@@ -441,31 +495,7 @@ mod tests {
         let mut payload = removed.payload.as_ref();
         assert_eq!(payload.get_var_int()?.0, 1);
         assert_eq!(payload.get_var_int()?.0, id);
-        let station_key = pumpkin_data::recipes::STONECUTTING_RECIPE_IDS[0];
-        let station_id = displays
-            .iter()
-            .find(|d| d.recipe_id == station_key)
-            .ok_or("missing stonecutting display")?
-            .id;
-        assert_eq!(player.grant_recipes(&[station_key]), 1);
-        assert!(
-            player
-                .recipe_book_display_ids(&dynamic)
-                .0
-                .contains(&station_id)
-        );
-        assert_eq!(player.revoke_recipes(&[station_key]), 1);
-        let map_displays: Vec<_> = displays
-            .iter()
-            .filter(|d| d.recipe_id == "minecraft:map_cloning")
-            .map(|d| d.id)
-            .collect();
-        assert_eq!(map_displays.len(), 8);
-        assert_eq!(player.grant_recipes(&["minecraft:map_cloning"]), 1);
-        let (known, highlighted) = player.recipe_book_display_ids(&dynamic);
-        assert_eq!(known, map_displays);
-        assert_eq!(highlighted, map_displays);
-        assert_eq!(player.revoke_recipes(&["minecraft:map_cloning"]), 1);
+        check_station_and_multiple_displays(&player, &dynamic, &displays)?;
         server.stop();
         server.shutdown().await;
         Ok(())
