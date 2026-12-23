@@ -239,7 +239,11 @@ impl GenericContainerScreenHandler {
                     start + offset
                 };
                 if self.behaviour.can_put_in_slot(index) {
-                    Self::insert_into_slot(self.behaviour.slots[index].as_ref(), stack, allow_empty);
+                    Self::insert_into_slot(
+                        self.behaviour.slots[index].as_ref(),
+                        stack,
+                        allow_empty,
+                    );
                 }
             }
         }

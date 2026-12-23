@@ -35,9 +35,9 @@ pub use chunks::{chunker, generation_cache};
 pub mod entities;
 pub(crate) use entities::EntityIndex;
 pub use entities::{entity_islands, entity_tracker};
+mod block_update;
 #[cfg(test)]
 mod entity_lifecycle_tests;
-mod block_update;
 pub mod explosion;
 pub mod game_event;
 pub(crate) use game_event::vibration;

@@ -1039,7 +1039,8 @@ impl Server {
                     true,
                     &dynamic_recipes,
                     &known,
-                ).with_highlights(&highlighted);
+                )
+                .with_highlights(&highlighted);
                 if let Ok(data) = java_client.serialize_packet(&add_packet) {
                     java_client.try_enqueue_packet(data);
                 }

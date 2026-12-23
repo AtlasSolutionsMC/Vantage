@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::block::blocks::redstone::block_receives_redstone_power;
+use crate::block::entities::hopper::HopperBlockEntity;
 use crate::block::{
     GetComparatorOutputArgs, GetScreenHandlerFactoryArgs, OnEntityCollisionArgs,
     OnNeighborUpdateArgs, OnPlaceArgs, PathComputationType, PlacedArgs,
@@ -10,7 +11,6 @@ use crate::block::{
     registry::BlockActionResult,
     {BlockBehaviour, NormalUseArgs},
 };
-use crate::block::entities::hopper::HopperBlockEntity;
 use crate::world::World;
 
 use pumpkin_data::block_properties::FacingHopper;

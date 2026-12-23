@@ -3329,8 +3329,7 @@ async fn player_disconnect_releases_tickets_and_persists_chest_on_unload()
 }
 
 #[tokio::test]
-async fn stale_fluid_ticks_do_not_advance_replacements()
--> Result<(), Box<dyn std::error::Error>> {
+async fn stale_fluid_ticks_do_not_advance_replacements() -> Result<(), Box<dyn std::error::Error>> {
     use super::{Fluid, TickPriority};
 
     let folder = tempfile::tempdir()?;
@@ -3359,7 +3358,6 @@ async fn stale_fluid_ticks_do_not_advance_replacements()
     world.level.shutdown().await;
     Ok(())
 }
-
 
 #[tokio::test]
 async fn fluid_ticks_follow_liquid_and_waterlogged_block_updates()
@@ -3438,7 +3436,6 @@ async fn fluid_ticks_follow_liquid_and_waterlogged_block_updates()
     world.level.shutdown().await;
     Ok(())
 }
-
 
 #[tokio::test]
 async fn placing_a_waterlogged_solid_does_not_run_liquid_placement()

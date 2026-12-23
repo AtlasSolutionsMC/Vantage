@@ -1441,7 +1441,7 @@ mod tests {
         let events = Arc::new(ExplosionEvents {
             target: pos,
             cancel: AtomicBool::new(true),
-            yield_bits: AtomicU32::new(1.0_f32.to_bits()),
+            yield_bits: AtomicU32::new(1.0f32.to_bits()),
             calls: AtomicUsize::new(0),
             drops: AtomicUsize::new(0),
             replant: AtomicBool::new(false),
@@ -1494,7 +1494,7 @@ mod tests {
         );
         assert_eq!(events.drops.load(SeqCst), 2);
         events.replant.store(false, SeqCst);
-        events.yield_bits.store(0.0_f32.to_bits(), SeqCst);
+        events.yield_bits.store(0.0f32.to_bits(), SeqCst);
         world.set_block_state(
             &pos,
             Block::OAK_PLANKS.default_state.id,

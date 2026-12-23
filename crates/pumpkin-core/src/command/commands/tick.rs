@@ -348,7 +348,9 @@ mod tests {
     async fn freeze_cancels_steps_and_sprints() -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = crate::entity::ai::test_support::server(&folder).await?;
-        let source = crate::command::CommandSender::Console.into_source(&server).with_silent();
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
         let dispatcher = server.command_dispatcher.load();
         let run = |cmd| dispatcher.execute_input(cmd, &source);
         let manager = &server.tick_rate_manager;
@@ -361,7 +363,13 @@ mod tests {
             assert!(run(cmd).is_err(), "{cmd}");
         }
         let world = server.worlds.load()[0].clone();
-        let age = || world.level_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner).world_age;
+        let age = || {
+            world
+                .level_time
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .world_age
+        };
         let advance = || {
             manager.tick();
             server.tick();

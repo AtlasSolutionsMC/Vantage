@@ -13,13 +13,13 @@ pub mod flowing {
 
 use crate::entity::EntityBase;
 use crate::world::World;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::{
     Block, BlockStateId,
     game_event::GameEvent,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
 };
-use pumpkin_data::fluid::Fluid;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;

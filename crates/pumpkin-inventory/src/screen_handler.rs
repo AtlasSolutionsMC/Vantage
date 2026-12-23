@@ -903,15 +903,10 @@ pub trait ScreenHandler: Send + Sync {
                     return;
                 }
                 behaviour.drag_slots.clear();
-                behaviour.drag_mode =
-                    if drag_button < 2 || (drag_button == 2 && player.has_infinite_materials()) {
-                        Some(drag_button)
-                    } else {
-                        None
-                    };
-            } else if behaviour.drag_mode.is_none() {
-                return;
-            } else if drag_type == 1 {
+                behaviour.drag_mode = (drag_button < 2
+                    || (drag_button == 2 && player.has_infinite_materials()))
+                .then_some(drag_button);
+            } else if behaviour.drag_mode.is_some() && drag_type == 1 {
                 if slot_index < 0 || slot_index as usize >= behaviour.slots.len() {
                     return;
                 }
@@ -931,7 +926,10 @@ pub trait ScreenHandler: Send + Sync {
                 {
                     behaviour.drag_slots.push(slot_index as u32);
                 }
-            } else if drag_type == 2 && !behaviour.drag_slots.is_empty() {
+            } else if behaviour.drag_mode.is_some()
+                && drag_type == 2
+                && !behaviour.drag_slots.is_empty()
+            {
                 let drag_button = behaviour.drag_mode.take().unwrap_or(0);
                 // process drag end
                 if behaviour.drag_slots.len() == 1 {
@@ -992,7 +990,7 @@ pub trait ScreenHandler: Send + Sync {
                     *cursor_stack = ItemStack::EMPTY.clone();
                 }
                 behaviour.drag_slots.clear();
-            } else {
+            } else if behaviour.drag_mode.is_some() {
                 behaviour.drag_slots.clear();
                 behaviour.drag_mode = None;
             }
@@ -1348,10 +1346,9 @@ pub trait ScreenHandler: Send + Sync {
                                 slot.insert_stack_count(cursor_stack.clone(), insert_count);
                         } else if cursor_stack.item_count
                             <= slot.get_max_item_count_for_stack(&cursor_stack)
+                            && slot.replace_if_unchanged(&slot_stack, cursor_stack.clone())
                         {
-                            if slot.replace_if_unchanged(&slot_stack, cursor_stack.clone()) {
-                                *cursor_stack = slot_stack;
-                            }
+                            *cursor_stack = slot_stack;
                         }
                     } else if can_grab
                         && ItemStack::are_items_and_components_equal(&slot_stack, &cursor_stack)

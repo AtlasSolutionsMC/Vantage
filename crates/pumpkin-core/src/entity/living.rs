@@ -7811,20 +7811,24 @@ mod raid_omen_tests {
     use pumpkin_data::{
         dimension::Dimension, effect::StatusEffect, poi_type::PoiType, potion::Effect,
     };
-    use pumpkin_util::{
-        Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3,
-    };
+    use pumpkin_util::{Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3};
 
     use crate::entity::ai::test_support;
     use crate::world::raid::Raid;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bad_omen_converts_on_its_last_tick_only_when_eligible() -> Result<(), Box<dyn std::error::Error>> {
+    async fn bad_omen_converts_on_its_last_tick_only_when_eligible()
+    -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let player = server
-            .spawn_simulated_player(&world, "OmenTest", Vector3::new(0.5, 64.0, 0.5), GameMode::Survival)
+            .spawn_simulated_player(
+                &world,
+                "OmenTest",
+                Vector3::new(0.5, 64.0, 0.5),
+                GameMode::Survival,
+            )
             .await?;
         let player = player.player();
         let home = BlockPos::new(0, 64, 0);
@@ -7846,33 +7850,63 @@ mod raid_omen_tests {
         assert!(player.add_effect(omen(10)));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 9);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            9
+        );
 
         world.set_difficulty(Difficulty::Normal);
         let raid_position = BlockPos::new(64, 64, 0);
-        world.raids.lock().unwrap().raid_map.insert(
-            1,
-            Raid::new(1, raid_position, Difficulty::Normal),
-        );
-        player.living_entity.entity.set_pos(Vector3::new(64.5, 64.0, 0.5));
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .raid_map
+            .insert(1, Raid::new(1, raid_position, Difficulty::Normal));
+        player
+            .living_entity
+            .entity
+            .set_pos(Vector3::new(64.5, 64.0, 0.5));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 8);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            8
+        );
 
-        player.living_entity.entity.set_pos(Vector3::new(0.5, 64.0, 0.5));
-        world.raids.lock().unwrap().get_mut(1).unwrap()
+        player
+            .living_entity
+            .entity
+            .set_pos(Vector3::new(0.5, 64.0, 0.5));
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .get_mut(1)
+            .unwrap()
             .set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 7);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            7
+        );
 
-        world.raids.lock().unwrap().get_mut(1).unwrap().set_raid_omen_level(4);
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .get_mut(1)
+            .unwrap()
+            .set_raid_omen_level(4);
         player.remove_effect(&StatusEffect::BAD_OMEN);
         assert!(player.add_effect(omen(1)));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::BAD_OMEN));
         assert_eq!(
-            player.get_effect(&StatusEffect::RAID_OMEN).map(|effect| (effect.duration, effect.amplifier)),
+            player
+                .get_effect(&StatusEffect::RAID_OMEN)
+                .map(|effect| (effect.duration, effect.amplifier)),
             Some((600, 2)),
         );
         assert_eq!(player.get_raid_omen_position(), Some(home));

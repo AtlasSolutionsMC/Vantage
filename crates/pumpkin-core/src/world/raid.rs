@@ -1083,9 +1083,10 @@ mod tests {
         let origin = BlockPos::new(0, 64, 0);
         let mut nearby = Raid::new(2, BlockPos::new(10, 64, 0), Difficulty::Normal);
         nearby.set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
-        raids
-            .raid_map
-            .insert(1, Raid::new(1, BlockPos::new(90, 64, 0), Difficulty::Normal));
+        raids.raid_map.insert(
+            1,
+            Raid::new(1, BlockPos::new(90, 64, 0), Difficulty::Normal),
+        );
         raids.raid_map.insert(2, nearby);
         assert_eq!(raids.get_raid_at(&origin).map(|raid| raid.id), Some(2));
         assert_eq!(

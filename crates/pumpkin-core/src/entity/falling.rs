@@ -717,7 +717,7 @@ mod tests {
             .loaded_chunks
             .insert(Vector2::new(0, 0), chunk.clone());
         for (x, block) in [
-            (4_i32, &Block::SAND),
+            (4i32, &Block::SAND),
             (8, &Block::GRAVEL),
             (12, &Block::RED_SAND),
         ] {

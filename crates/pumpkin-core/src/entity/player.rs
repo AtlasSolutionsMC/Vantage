@@ -4,8 +4,8 @@ pub mod client_move;
 pub mod client_push;
 #[cfg(test)]
 mod container_death_tests;
-mod shoulders;
 pub mod recipe_book;
+mod shoulders;
 pub mod simulated_player;
 pub mod statistics;
 
@@ -8142,7 +8142,12 @@ impl Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(sync_id) = sync_id
-                && i32::from(current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sync_id()) != sync_id
+                && i32::from(
+                    current
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sync_id(),
+                ) != sync_id
             {
                 return;
             }
@@ -8258,8 +8263,11 @@ impl Player {
         let container = block_pos.and_then(|pos| self.world().get_block_entity(&pos));
         // The chest menu checks both halves in their inventory order.
         let chest = container.as_ref().is_some_and(|be| {
-            be.as_any().is::<crate::block::entities::chest::ChestBlockEntity>()
-                || be.as_any().is::<crate::block::entities::trapped_chest::TrappedChestBlockEntity>()
+            be.as_any()
+                .is::<crate::block::entities::chest::ChestBlockEntity>()
+                || be
+                    .as_any()
+                    .is::<crate::block::entities::trapped_chest::TrappedChestBlockEntity>()
         });
         let display_name = container
             .as_ref()
@@ -9717,7 +9725,10 @@ impl EntityBase for Player {
 
         // Store food level, saturation, exhaustion, and tick timer
         self.hunger_manager.write_nbt(nbt);
-        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_nbt(nbt);
+        self.recipe_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_nbt(nbt);
 
         let air_supply = self
             .breath_manager
@@ -9914,7 +9925,10 @@ impl EntityBase for Player {
         );
 
         self.hunger_manager.read_nbt_non_mut(nbt);
-        self.recipe_book.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_nbt(nbt);
+        self.recipe_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_nbt(nbt);
 
         if let Some(air) = nbt
             .get_short("Air")
