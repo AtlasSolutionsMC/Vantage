@@ -18,7 +18,7 @@ use crate::entity::{
 };
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use crate::world::game_event::{GameEventContext, GameEventListener};
-use crate::world::portal::TeleportTransition;
+use crate::world::portal::{PortalDestination, TeleportTransition};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
 
@@ -170,17 +170,22 @@ async fn lifecycle_shutdown_discards_pending_portal_destinations() -> TestResult
     source.queue_portal_teleport(
         123,
         TeleportCause::NetherPortal,
-        TeleportTransition::absolute(
+        PortalDestination::Ready(TeleportTransition::absolute(
             destination.clone(),
             Vector3::new(1.0, 64.0, 1.0),
             None,
             None,
-        ),
+        )),
     );
     source.queue_portal_teleport(
         124,
         TeleportCause::NetherPortal,
-        TeleportTransition::absolute(source.clone(), Vector3::new(1.0, 64.0, 1.0), None, None),
+        PortalDestination::Ready(TeleportTransition::absolute(
+            source.clone(),
+            Vector3::new(1.0, 64.0, 1.0),
+            None,
+            None,
+        )),
     );
     drop(destination);
     server.shutdown().await;
