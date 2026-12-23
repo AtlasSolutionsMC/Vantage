@@ -15,6 +15,7 @@ import org.patchbukkit.testplugin.TestCategory;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.patchbukkit.testplugin.TestAssertions.*;
 
@@ -58,7 +59,7 @@ public final class FoliaSchedulerTests {
     public void testRegionSchedulerRun() throws InterruptedException {
         RegionScheduler region = Bukkit.getRegionScheduler();
         assertNotNull(region, "Bukkit.getRegionScheduler()");
-        Location loc = spawnLocation();
+        Location loc = testLocation();
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean ran = new AtomicBoolean(false);
         region.run(plugin, loc, task -> {
@@ -72,7 +73,7 @@ public final class FoliaSchedulerTests {
     @ConformanceTest(name = "Folia RegionScheduler.runDelayed executes after delay", category = TestCategory.SCHEDULER)
     public void testRegionSchedulerRunDelayed() throws InterruptedException {
         RegionScheduler region = Bukkit.getRegionScheduler();
-        Location loc = spawnLocation();
+        Location loc = testLocation();
         CountDownLatch latch = new CountDownLatch(1);
         region.runDelayed(plugin, loc, task -> latch.countDown(), 20L);
         assertTrue(latch.await(8, TimeUnit.SECONDS),
@@ -81,28 +82,63 @@ public final class FoliaSchedulerTests {
 
     @ConformanceTest(name = "Folia EntityScheduler.run executes on entity", category = TestCategory.SCHEDULER)
     public void testEntitySchedulerRun() throws InterruptedException {
-        Location loc = spawnLocation();
-        Entity entity = loc.getWorld().spawnEntity(loc, EntityType.ZOMBIE);
-        try {
-            EntityScheduler entityScheduler = entity.getScheduler();
-            assertNotNull(entityScheduler, "entity.getScheduler()");
-            CountDownLatch latch = new CountDownLatch(1);
-            AtomicBoolean ran = new AtomicBoolean(false);
-            entityScheduler.run(plugin, task -> {
-                ran.set(true);
+        Location loc = testLocation();
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean ran = new AtomicBoolean(false);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Bukkit.getRegionScheduler().run(plugin, loc, regionTask -> {
+            Entity entity = null;
+            try {
+                entity = loc.getWorld().spawnEntity(loc, EntityType.ZOMBIE);
+                Entity tracked = entity;
+                EntityScheduler entityScheduler = tracked.getScheduler();
+                assertNotNull(entityScheduler, "entity.getScheduler()");
+                entityScheduler.run(plugin, task -> {
+                    try {
+                        ran.set(true);
+                        tracked.remove();
+                    } catch (Throwable error) {
+                        failure.set(error);
+                    } finally {
+                        latch.countDown();
+                    }
+                }, () -> {
+                    failure.set(new IllegalStateException("Entity retired before its task"));
+                    latch.countDown();
+                });
+            } catch (Throwable error) {
+                if (entity != null) entity.remove();
+                failure.set(error);
                 latch.countDown();
-            }, null);
-            assertTrue(latch.await(5, TimeUnit.SECONDS) && ran.get(),
-                "EntityScheduler.run task must execute within 5s");
-        } finally {
-            entity.remove();
-        }
+            }
+        });
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "EntityScheduler.run task must execute within 5s");
+        if (failure.get() != null) throw new AssertionError("EntityScheduler.run failed", failure.get());
+        assertTrue(ran.get(), "EntityScheduler.run task must execute");
     }
 
-    private Location spawnLocation() {
-        var world = Bukkit.getWorlds().get(0);
-        return new Location(world, world.getSpawnLocation().getX(),
-            world.getHighestBlockYAt(world.getSpawnLocation()) + 1,
-            world.getSpawnLocation().getZ());
+    private Location testLocation() throws InterruptedException {
+        // Resolve the location on the serial scheduler. A connected player keeps
+        // this chunk loaded while the region and entity tasks run.
+        AtomicReference<Location> location = new AtomicReference<>();
+        CountDownLatch ready = new CountDownLatch(1);
+        Bukkit.getGlobalRegionScheduler().run(plugin, task -> {
+            try {
+                var player = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
+                if (player != null) {
+                    location.set(player.getLocation());
+                } else {
+                    var world = Bukkit.getWorlds().get(0);
+                    location.set(new Location(world, world.getSpawnLocation().getX(),
+                        world.getHighestBlockYAt(world.getSpawnLocation()) + 1,
+                        world.getSpawnLocation().getZ()));
+                }
+            } finally {
+                ready.countDown();
+            }
+        });
+        assertTrue(ready.await(5, TimeUnit.SECONDS), "Test location must resolve within 5s");
+        assertNotNull(location.get(), "test location");
+        return location.get();
     }
 }

@@ -100,7 +100,7 @@ impl World {
         source_block: &Block,
         include_fluid: bool,
     ) {
-        let (block, state_id) = self.get_block_and_state_id(position);
+        let (block, _) = self.get_block_and_state_id(position);
 
         // Build the event only for listeners; this runs for every neighbor update.
         if updater::physics_listeners()

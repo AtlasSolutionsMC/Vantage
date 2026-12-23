@@ -1673,6 +1673,7 @@ mod tests {
         DispenserBlock.on_scheduled_tick(OnScheduledTickArgs {
             world,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
             block: &Block::DISPENSER,
         });
         dispenser.get_stack(0)
@@ -1694,6 +1695,7 @@ mod tests {
         DispenserBlock.on_scheduled_tick(OnScheduledTickArgs {
             world: &world,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
             block: &Block::DISPENSER,
         });
 

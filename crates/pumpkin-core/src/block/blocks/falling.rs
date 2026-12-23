@@ -207,6 +207,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::SAND);
 
@@ -229,6 +230,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::SAND);
         assert!(world.entities.load().is_empty());
@@ -247,6 +249,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::AIR);
         assert_eq!(world.entities.load().len(), 1);

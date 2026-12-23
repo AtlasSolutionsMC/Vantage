@@ -1357,15 +1357,16 @@ mod tests {
         let pending = Arc::new(AtomicUsize::new(1));
         let oversized = Bytes::from(vec![0; pumpkin_protocol::MAX_PACKET_DATA_SIZE + 1]);
         tx.send(
-            OutgoingPacket::high_priority(Bytes::from_static(&[1]), done_tx)
-                .with_transform(Some(Box::new(move |data| {
+            OutgoingPacket::high_priority(Bytes::from_static(&[1]), done_tx).with_transform(Some(
+                Box::new(move |data| {
                     Box::pin(async move {
                         Transformed {
                             packet: Some(data),
                             extras: vec![oversized],
                         }
                     })
-                }))),
+                }),
+            )),
         )
         .unwrap();
         drop(tx);
@@ -1491,9 +1492,10 @@ mod tests {
         .await;
 
         assert!(close.is_cancelled(), "overflow closes the connection");
-        assert_eq!(*writes.lock().unwrap(), vec![1, 1]);
+        // No part of a forwarded group is written when its extra frames cannot be reserved.
+        assert!(writes.lock().unwrap().is_empty());
         assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_BYTES - 1);
-        assert_eq!(done_rx.await, Ok(true));
+        assert_eq!(done_rx.await, Ok(false));
     }
 
     #[tokio::test]

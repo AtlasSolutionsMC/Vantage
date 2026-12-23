@@ -1296,6 +1296,7 @@ impl World {
         self.entity_tracker.entity_map.clear();
         // Block listeners can retain a vibration's source entity, which in turn owns the world.
         self.block_entities.clear();
+        self.ticking_block_entities.clear();
         self.players.store(Arc::new(Vec::new()));
         self.players_in_credits.store(Arc::new(Vec::new()));
         while self.pending_portal_teleports.pop().is_some() {}
@@ -13132,7 +13133,7 @@ mod tests {
                 TickPriority::Normal,
             );
             assert!(chunk.is_dirty());
-            world.tick_chunks();
+            // Drain the check without dispatching it, as a save can race that interval.
             let mut due = pumpkin_world::level::TickData::default();
             world
                 .level

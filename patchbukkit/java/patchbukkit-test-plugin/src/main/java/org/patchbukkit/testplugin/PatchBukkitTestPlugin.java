@@ -30,7 +30,7 @@ public final class PatchBukkitTestPlugin extends JavaPlugin {
         framework.registerSuite(new PlayerBridgeTests(this));
 
         // Set executor on the PluginCommand created by PatchBukkit's Rust side
-        PbTestCommand cmd = new PbTestCommand(framework, new java.io.File(getDataFolder(), "pbtest-results.txt"));
+        PbTestCommand cmd = new PbTestCommand(this, framework, new java.io.File(getDataFolder(), "pbtest-results.txt"));
         Command existing = Bukkit.getServer().getCommandMap().getCommand("pbtest");
         if (existing instanceof PluginCommand pluginCmd) {
             pluginCmd.setExecutor(cmd);

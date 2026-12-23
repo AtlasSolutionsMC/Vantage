@@ -623,6 +623,14 @@ impl ChunkSender {
         }
 
         let version = batch.target_version;
+        // Teleport sends can run concurrently with this tick. Keep each start, its
+        // chunks and its end adjacent in the outgoing queue.
+        let _batch_guard = match client {
+            ClientPlatform::Java(java_client) if version >= JavaMinecraftVersion::V_1_20_2 => {
+                Some(java_client.lock_chunk_batch_enqueue())
+            }
+            _ => None,
+        };
 
         let batch_start = match client {
             ClientPlatform::Java(java_client) if version >= JavaMinecraftVersion::V_1_20_2 => {

@@ -1155,6 +1155,8 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
             forwarded.append(&mut data.extra_packets);
             data.extra_packets = forwarded;
+            // The guard borrows data.player and must end before the event is moved.
+            drop(_guard);
             if event.set_packet_sent(data).is_err() {
                 let _ = event.fail_packet_sent();
             }

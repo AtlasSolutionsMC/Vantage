@@ -148,7 +148,9 @@ fn finish_outgoing_event(data: Bytes, event: PacketSentEvent) -> Transformed {
         None
     } else {
         let mut original = data.as_ref();
-        if original.get_var_int().is_ok_and(|id| id.0 == event.packet_id)
+        if original
+            .get_var_int()
+            .is_ok_and(|id| id.0 == event.packet_id)
             && original == event.payload.as_ref()
         {
             Some(data)
@@ -191,6 +193,8 @@ pub struct JavaClient {
     outgoing_packet_queue_recv: Option<UnboundedReceiver<OutgoingPacket>>,
     /// Tracks total buffered payload bytes in the outgoing queue.
     pub pending_bytes: Arc<AtomicUsize>,
+    /// Serializes enqueueing complete chunk batches from the tick and teleport paths.
+    chunk_batch_enqueue_lock: std::sync::Mutex<()>,
     /// The packet encoder for outgoing packets.
     network_writer: std::sync::Mutex<Option<TCPNetworkEncoder<BufWriter<JavaWriteHalf>>>>,
     /// The packet decoder for incoming packets.
@@ -261,6 +265,7 @@ impl JavaClient {
             outgoing_packet_queue_recv: Some(recv),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
             version: pending.version,
+            chunk_batch_enqueue_lock: std::sync::Mutex::new(()),
             network_writer: std::sync::Mutex::new(Some(pending.network_writer)),
             network_reader: std::sync::Mutex::new(Some(pending.network_reader)),
             brand: ArcSwap::from_pointee(pending.brand),
@@ -518,74 +523,98 @@ impl JavaClient {
             return outcome;
         }
 
-        let uses_chunk_batches = self.version.load() >= JavaMinecraftVersion::V_1_20_2;
-        if let Err(failure) = self.begin_chunk_send(uses_chunk_batches).await {
-            outcome
-                .failed
-                .extend(serialized.into_iter().map(|(pos, data)| {
-                    (
-                        pos,
-                        if data.is_some() {
-                            failure
-                        } else {
-                            DeliveryFailure::Unencodable
-                        },
-                    )
-                }));
-            return outcome;
-        }
-
-        // One FIFO per connection: batch start/data/end stay in enqueue order.
-        for (pos, chunk_data) in serialized {
-            let Some(chunk_data) = chunk_data else {
-                outcome.failed.push((pos, DeliveryFailure::Unencodable));
-                continue;
-            };
-            match self.send_tracked_chunk_packet(chunk_data).await {
-                Ok(()) => outcome.sent.push(pos),
-                Err(failure) => outcome.failed.push((pos, failure)),
-            }
-        }
-
-        // A missing end leaves the client inside the batch.
-        if uses_chunk_batches {
-            let end = self.serialize_packet(&CChunkBatchEnd::new(outcome.sent.len() as u16));
-            let finished = match end {
-                Ok(end) => self.send_tracked_chunk_packet(end).await.is_ok(),
-                Err(_) => false,
-            };
-            if !finished {
-                self.close();
-                outcome
-                    .failed
-                    .extend(outcome.sent.drain(..).map(|pos| (pos, DeliveryFailure::Deferred)));
-            }
-        }
+        self.send_serialized_chunks(serialized, &mut outcome).await;
         outcome
     }
 
-    async fn begin_chunk_send(&self, uses_chunk_batches: bool) -> Result<(), DeliveryFailure> {
-        if !uses_chunk_batches {
-            return Ok(());
+    /// Enqueues a complete batch and waits for the writer's delivery confirmations.
+    async fn send_serialized_chunks(
+        &self,
+        serialized: Vec<(Vector2<i32>, Option<Bytes>)>,
+        outcome: &mut ChunkSendOutcome,
+    ) {
+        let uses_chunk_batches = self.version.load() >= JavaMinecraftVersion::V_1_20_2;
+        let (batch, pending, end) = {
+            // Queue the complete batch without yielding. The tick path uses the same lock.
+            let _guard = self.lock_chunk_batch_enqueue();
+            let batch = if uses_chunk_batches {
+                let Some(batch) = self.try_enqueue_chunk_batch_start() else {
+                    outcome
+                        .failed
+                        .extend(serialized.into_iter().map(|(pos, data)| {
+                            (
+                                pos,
+                                if data.is_some() {
+                                    DeliveryFailure::Deferred
+                                } else {
+                                    DeliveryFailure::Unencodable
+                                },
+                            )
+                        }));
+                    return;
+                };
+                Some(batch)
+            } else {
+                None
+            };
+            let mut pending = Vec::new();
+            for (pos, data) in serialized {
+                let Some(data) = data else {
+                    outcome.failed.push((pos, DeliveryFailure::Unencodable));
+                    continue;
+                };
+                match self.try_enqueue_packet_data_tracked(data, batch.as_ref()) {
+                    Enqueued::Tracked(written) => pending.push((pos, Some(written))),
+                    Enqueued::Queued => pending.push((pos, None)),
+                    Enqueued::Dropped => outcome.failed.push((pos, DeliveryFailure::Deferred)),
+                }
+            }
+            let end = batch
+                .as_ref()
+                .map(|batch| self.try_enqueue_chunk_batch_end(batch, pending.len() as u16));
+            (batch, pending, end)
+        };
+
+        for (pos, written) in pending {
+            let delivered = match written {
+                Some(written) => written.await == Ok(true),
+                None => true,
+            };
+            if delivered {
+                outcome.sent.push(pos);
+            } else {
+                let failure = if self.is_closed() {
+                    DeliveryFailure::Deferred
+                } else {
+                    DeliveryFailure::Cancelled
+                };
+                outcome.failed.push((pos, failure));
+            }
         }
-        let start = self
-            .serialize_packet(&CChunkBatchStart)
-            .map_err(|_| DeliveryFailure::Deferred)?;
-        self.send_tracked_chunk_packet(start).await
+        let finished = match end {
+            Some(Enqueued::Tracked(written)) => written.await == Ok(true),
+            Some(Enqueued::Dropped) => false,
+            Some(Enqueued::Queued) | None => true,
+        };
+        if !finished {
+            // A cancelled start never opened a batch. A missing end after a start is fatal.
+            if batch.as_ref().is_some_and(|batch| batch.has_started()) {
+                self.close();
+            }
+            outcome.failed.extend(
+                outcome
+                    .sent
+                    .drain(..)
+                    .map(|pos| (pos, DeliveryFailure::Deferred)),
+            );
+        }
     }
 
-    async fn send_tracked_chunk_packet(&self, data: Bytes) -> Result<(), DeliveryFailure> {
-        // The center chunk needs writer confirmation even without packet handlers.
-        if self
-            .send_and_wait(data, OutgoingPacket::high_priority, false)
-            .await
-        {
-            Ok(())
-        } else if self.is_closed() {
-            Err(DeliveryFailure::Deferred)
-        } else {
-            Err(DeliveryFailure::Cancelled)
-        }
+    /// Holds the queue lock only while a complete batch is enqueued.
+    pub(super) fn lock_chunk_batch_enqueue(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.chunk_batch_enqueue_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub async fn enqueue_packet(&self, packet_data: Bytes) {
@@ -813,7 +842,8 @@ impl JavaClient {
             self.close();
             return Enqueued::Dropped;
         };
-        let result = self.try_enqueue_tracked(end, Some(ChunkBatchPacket::End(batch.clone(), queued)));
+        let result =
+            self.try_enqueue_tracked(end, Some(ChunkBatchPacket::End(batch.clone(), queued)));
         if matches!(result, Enqueued::Dropped) {
             self.close();
         }
@@ -1513,7 +1543,10 @@ impl JavaClient {
                 self.handle_cookie_response(&SPCookieResponse::read(&mut payload, &version)?);
             }
             id if id == SCloseContainer::to_id(version) => {
-                self.handle_close_container(player, &SCloseContainer::read(&mut payload, &version)?);
+                self.handle_close_container(
+                    player,
+                    &SCloseContainer::read(&mut payload, &version)?,
+                );
             }
             id if id == SChunkBatch::to_id(version) => {
                 self.handle_chunk_batch(player, &SChunkBatch::read(&mut payload, &version)?);
@@ -1726,7 +1759,7 @@ mod tests {
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 if event.packet_id == KEEP_ALIVE.0 {
-                    event.payload = Bytes::copy_from_slice(&2_i64.to_be_bytes());
+                    event.payload = Bytes::copy_from_slice(&2i64.to_be_bytes());
                 }
             })
         }
@@ -1757,7 +1790,7 @@ mod tests {
         let mut decoder = TCPNetworkDecoder::new(&mut peer);
         let packet = timeout(Duration::from_secs(3), decoder.get_raw_packet()).await??;
         assert_eq!(packet.id, KEEP_ALIVE.0);
-        assert_eq!(packet.payload.as_ref(), 2_i64.to_be_bytes());
+        assert_eq!(packet.payload.as_ref(), 2i64.to_be_bytes());
         server.shutdown().await;
         Ok(())
     }
@@ -1800,6 +1833,105 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             })
         }
+    }
+
+    #[derive(Default)]
+    struct StallFirstChunk {
+        entered: Notify,
+        resume: Notify,
+        seen: AtomicBool,
+    }
+
+    impl EventRwHandler<PacketSentEvent> for StallFirstChunk {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<Server>,
+            event: &'a mut PacketSentEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                if event.packet_id == CChunkData::to_id(CURRENT_MC_VERSION)
+                    && !self.seen.swap(true, Ordering::Relaxed)
+                {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                }
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn center_and_tick_chunk_batches_do_not_overlap() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::entity::ai::test_support::read_java_packets_through_marker;
+
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, peer) = java_sound_recipient(&server, &world, "BatchOverlap")?;
+        let center = player.get_entity().chunk_pos.load();
+        let next = Vector2::new(center.x + 1, center.y);
+        let center_chunk = ChunkData::empty_sync(center.x, center.y);
+        world
+            .level
+            .loaded_chunks
+            .insert(center, center_chunk.clone());
+        world
+            .level
+            .loaded_chunks
+            .insert(next, ChunkData::empty_sync(next.x, next.y));
+        player.chunk_sender.lock().unwrap().enqueue_chunk(next);
+
+        let handler = Arc::new(StallFirstChunk::default());
+        server
+            .plugin_manager
+            .register_blocking(handler.clone(), EventPriority::Normal, None);
+        let sender = player.clone();
+        let sending = tokio::spawn(async move {
+            sender
+                .client
+                .java()
+                .unwrap()
+                .send_chunks(&[center_chunk])
+                .await
+        });
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, handler.entered.notified()).await?;
+        player.tick(&server);
+        handler.resume.notify_one();
+        let outcome = timeout(deadline, sending).await??;
+        assert_eq!(outcome.sent, vec![center]);
+
+        // Use a marker to delimit the wire trace.
+        let client = player.client.java().unwrap();
+        assert!(client.try_send_packet(&CKeepAlive::new(i64::MIN)));
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+        let packets =
+            read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, i64::MIN).await?;
+        let mut open = false;
+        let mut starts = 0;
+        let mut ends = 0;
+        let mut chunks = 0u8;
+        for packet in packets {
+            if packet.id == CChunkBatchStart::to_id(CURRENT_MC_VERSION) {
+                assert!(!open, "nested chunk batch");
+                open = true;
+                chunks = 0;
+                starts += 1;
+            } else if packet.id == CChunkBatchEnd::to_id(CURRENT_MC_VERSION) {
+                assert!(open, "unmatched chunk batch end");
+                assert_eq!(chunks, 1);
+                assert_eq!(packet.payload.as_ref(), &[chunks]);
+                open = false;
+                ends += 1;
+            } else if packet.id == CChunkData::to_id(CURRENT_MC_VERSION) {
+                assert!(open, "chunk outside batch");
+                chunks += 1;
+            }
+        }
+        assert!(!open);
+        assert_eq!((starts, ends), (2, 2));
+        server.shutdown().await;
+        Ok(())
     }
 
     #[derive(Default)]

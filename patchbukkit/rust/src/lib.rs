@@ -9,8 +9,8 @@ pub mod config;
 pub mod directories;
 pub mod events;
 pub mod java;
-pub mod proto;
 mod java_region_bridge;
+pub mod proto;
 pub mod wit;
 
 use crate::{

@@ -32,10 +32,19 @@ public final class TestFramework {
     }
 
     public List<TestResult> runAll() {
+        return runAll(true);
+    }
+
+    public List<TestResult> runAllWithoutScheduler() {
+        return runAll(false);
+    }
+
+    private List<TestResult> runAll(boolean includeScheduler) {
         List<TestResult> results = new ArrayList<>();
         for (Object suite : suites) {
-            for (TestResult r : runSuite(suite)) {
-                if (r.category() != TestCategory.PLAYER_BRIDGE) {
+            for (TestResult r : runSuite(suite, includeScheduler)) {
+                if (r.category() != TestCategory.PLAYER_BRIDGE
+                        && (includeScheduler || r.category() != TestCategory.SCHEDULER)) {
                     results.add(r);
                 }
             }
@@ -63,11 +72,11 @@ public final class TestFramework {
         return results;
     }
 
-    private List<TestResult> runSuite(Object suite) {
+    private List<TestResult> runSuite(Object suite, boolean includeScheduler) {
         List<TestResult> results = new ArrayList<>();
         for (Method method : suite.getClass().getDeclaredMethods()) {
             ConformanceTest ann = method.getAnnotation(ConformanceTest.class);
-            if (ann != null) {
+            if (ann != null && (includeScheduler || ann.category() != TestCategory.SCHEDULER)) {
                 results.add(runTest(suite, method, ann));
             }
         }
