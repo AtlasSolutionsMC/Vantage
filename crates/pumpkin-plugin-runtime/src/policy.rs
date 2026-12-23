@@ -61,6 +61,10 @@ impl LegacySyncReentry {
         self.root_admission.acquire_root().await
     }
 
+    pub(crate) fn try_acquire_root(&self) -> wasmtime::Result<Option<RootAdmissionGuard>> {
+        self.root_admission.try_acquire_root()
+    }
+
     /// Runs Store bootstrap work under the same admission authority used by
     /// subsequent guest calls.
     pub async fn scope_bootstrap<T>(

@@ -1,7 +1,10 @@
 use std::{any::Any, sync::Arc};
 use thiserror::Error;
 
-use crate::{concurrent_store::LegacyStore, scheduler::TaskScheduler};
+use crate::{
+    concurrent_store::LegacyStore,
+    scheduler::{RegionTasks, TaskScheduler},
+};
 
 #[derive(Error, Debug)]
 pub enum PluginInitError {
@@ -206,6 +209,7 @@ pub struct WasmPlugin {
     pub binding_language: Option<String>,
     pub store: LegacyStore,
     pub task_scheduler: Arc<TaskScheduler>,
+    pub region_tasks: RegionTasks,
 }
 
 impl WasmPlugin {
@@ -223,6 +227,7 @@ impl WasmPlugin {
 
 impl Drop for WasmPlugin {
     fn drop(&mut self) {
+        self.region_tasks.disable();
         self.store.discard();
     }
 }

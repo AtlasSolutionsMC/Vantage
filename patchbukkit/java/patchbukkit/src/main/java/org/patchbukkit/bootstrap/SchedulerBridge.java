@@ -18,6 +18,7 @@ public final class SchedulerBridge {
     private static java.util.concurrent.ScheduledExecutorService fallbackTicker;
     private static volatile boolean inPluginBootstrap = false;
     private static final java.util.concurrent.atomic.AtomicLong HEARTBEAT_COUNT = new java.util.concurrent.atomic.AtomicLong(0);
+    private static final java.util.concurrent.locks.ReentrantLock TICK_LOCK = new java.util.concurrent.locks.ReentrantLock();
     private static final java.lang.reflect.Field TICK_COUNT_FIELD = resolveTickCountField();
     private static final java.lang.reflect.Method RUN_ALL_TASKS_METHOD = resolveRunAllTasksMethod();
 
@@ -107,10 +108,50 @@ public final class SchedulerBridge {
         }
     }
 
-    /**
-     * Executes one tick of the Paper scheduler on the calling (main) thread.
-     */
-    public static synchronized void heartbeat() {
+    /** Runs an index mutation in the serial scope, or queues it for the next heartbeat. */
+    public static void runSerialOrQueue(Runnable task) {
+        Runnable serial = () -> {
+            Boolean previous = HeadlessPaperServer.enterSerialTaskThread();
+            try {
+                task.run();
+            } finally {
+                HeadlessPaperServer.restoreThreadState(previous);
+            }
+        };
+        if (TICK_LOCK.tryLock()) {
+            try {
+                serial.run();
+            } finally {
+                TICK_LOCK.unlock();
+            }
+        } else {
+            var server = HeadlessPaperServer.get();
+            if (server == null) throw new IllegalStateException("Paper server is not booted");
+            server.processQueue.add(serial);
+        }
+    }
+
+    static boolean tryRegionTask(Runnable task) {
+        if (!TICK_LOCK.tryLock()) return false;
+        try {
+            task.run();
+            return true;
+        } finally {
+            TICK_LOCK.unlock();
+        }
+    }
+
+    /** Executes one tick of the Paper scheduler on the calling (main) thread. */
+    public static void heartbeat() {
+        TICK_LOCK.lock();
+        try {
+            heartbeatLocked();
+        } finally {
+            TICK_LOCK.unlock();
+        }
+    }
+
+    private static void heartbeatLocked() {
         if (inPluginBootstrap || !HeadlessPaperServer.isBooted()) return;
         HEARTBEAT_COUNT.incrementAndGet();
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();

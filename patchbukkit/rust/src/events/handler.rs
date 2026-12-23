@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{
     java::native_callbacks::{
         fast_path::PACKET_INTERCEPTION_ENABLED,
-        utils::{EventPlayerGuard, is_in_native_bridge_write},
+        utils::{EventPlayerGuard, capture_outbound, is_in_native_bridge_write},
     },
     proto::patchbukkit::{
         common::Uuid,
@@ -109,6 +109,25 @@ fn dispatch_event(data: Data, player: Option<&WitPlayer>) -> Option<FireEventRes
         .zip(player_meta.as_ref())
         .map(|(p, meta)| EventPlayerGuard::enter(meta.uuid, p));
     dispatch_event_with_meta(data, player_meta)
+}
+
+fn forwarded_packet(mut data: Vec<u8>) -> Option<crate::wit::pumpkin::plugin::event::RawPacket> {
+    let mut id = 0_u32;
+    for index in 0..5 {
+        let byte = *data.get(index)?;
+        if index == 4 && byte & 0xf8 != 0 {
+            return None;
+        }
+        id |= u32::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            drop(data.drain(..=index));
+            return Some(crate::wit::pumpkin::plugin::event::RawPacket {
+                packet_id: id as i32,
+                payload: data,
+            });
+        }
+    }
+    None
 }
 
 pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
@@ -1096,37 +1115,48 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::PacketSent => {
-            if !PACKET_INTERCEPTION_ENABLED.load(Ordering::Relaxed) {
+            if !PACKET_INTERCEPTION_ENABLED.load(Ordering::Relaxed) || !blocking {
                 return;
             }
             let Ok(mut data) = event.get_packet_sent() else {
                 return;
             };
-            {
-                let meta = PlayerMeta::from_wit(&data.player);
-                let _guard = EventPlayerGuard::enter(meta.uuid, &data.player);
-                if let Some(res) = crate::java::jvm::worker::dispatch_packet_direct_result(
+            // Respect cancellation by an earlier handler before entering the Java pipeline.
+            if data.cancelled {
+                return;
+            }
+            let meta = PlayerMeta::from_wit(&data.player);
+            let _guard = EventPlayerGuard::enter(meta.uuid, &data.player);
+            let (result, packets, capture_failed) = capture_outbound(meta.uuid, || {
+                crate::java::jvm::worker::dispatch_packet_direct_result(
                     &meta,
                     data.packet_id,
                     &data.raw_payload,
                     true,
-                ) {
-                    if res == 1 {
-                        data.cancelled = true;
-                    }
-                } else {
-                    let proto_data = Data::PacketSent(PacketSentEvent {
-                        player_uuid: proto_uuid(meta.uuid),
-                        packet_id: data.packet_id,
-                        payload: data.raw_payload.clone(),
-                    });
-                    if let Some(resp) = dispatch_event_with_meta(proto_data, Some(meta)) {
-                        data.cancelled = resp.cancelled;
-                    }
+                )
+            });
+            let forwarded: Option<Vec<_>> = packets.into_iter().map(forwarded_packet).collect();
+            let Some(mut forwarded) = forwarded.filter(|_| !capture_failed) else {
+                let _ = event.fail_packet_sent();
+                return;
+            };
+            match result {
+                Some(0) if forwarded.is_empty() => return,
+                Some(1) if !forwarded.is_empty() => {
+                    let first = forwarded.remove(0);
+                    data.packet_id = first.packet_id;
+                    data.raw_payload = first.payload;
+                }
+                Some(3) => data.cancelled = true,
+                _ => {
+                    let _ = event.fail_packet_sent();
+                    return;
                 }
             }
-            if blocking && data.cancelled {
-                let _ = event.set_packet_sent(data);
+            forwarded.append(&mut data.extra_packets);
+            data.extra_packets = forwarded;
+            if event.set_packet_sent(data).is_err() {
+                let _ = event.fail_packet_sent();
             }
         }
         WitEventType::ChunkLoad => {

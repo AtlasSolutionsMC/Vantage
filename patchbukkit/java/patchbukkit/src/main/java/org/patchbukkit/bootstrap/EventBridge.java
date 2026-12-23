@@ -204,6 +204,11 @@ public final class EventBridge {
 
     public static void dispatchPluginEvent(Event event) {
         if (event == null) return;
+        if (event instanceof org.bukkit.event.server.PluginDisableEvent disabled) {
+            RegionTaskBridge.pluginDisabled(disabled.getPlugin());
+        } else if (event instanceof org.bukkit.event.server.PluginEnableEvent enabled) {
+            RegionTaskBridge.pluginEnabled(enabled.getPlugin());
+        }
         for (org.bukkit.plugin.RegisteredListener listener : event.getHandlers().getRegisteredListeners()) {
             if (!listener.getPlugin().isEnabled()) {
                 continue;

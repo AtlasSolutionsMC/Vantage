@@ -118,12 +118,6 @@ pub(super) enum ChunkBatchPacket {
 }
 
 impl ChunkBatchPacket {
-    pub(super) fn has_started(&self) -> bool {
-        match self {
-            Self::Start(batch) | Self::Chunk(batch) | Self::End(batch, _) => batch.has_started(),
-        }
-    }
-
     fn prepare(&self, data: &mut Bytes) -> bool {
         match self {
             Self::Start(_) => true,
@@ -359,7 +353,13 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         }));
         return Some(());
     }
-    if let Some(data) = data {
+    if data.is_none() && matches!(packet.chunk_batch, Some(ChunkBatchPacket::End(_, _))) {
+        // A client that saw the start cannot safely accept another batch without its end.
+        ctx.close_token.cancel();
+        packet.discard(ctx);
+        return None;
+    }
+    if let Some(ref data) = data {
         // A bigger replacement counts its growth, under the same limit.
         let growth = data.len().saturating_sub(packet.reserved);
         if growth > 0 && reserve(growth, ctx).is_none() {
@@ -367,19 +367,18 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             return Some(());
         }
         packet.reserved += growth;
-        packet.data = data;
-        if let Some(ChunkBatchPacket::Start(batch)) = &packet.chunk_batch {
-            batch.started.store(true, Ordering::Relaxed);
-        }
-        ready.push_back(packet);
-    } else {
-        packet.discard(ctx);
+        packet.data = data.clone();
     }
+    let mut extra_frames: VecDeque<FramePacket> = VecDeque::with_capacity(extras.len());
     for extra in extras {
         let Some(reserved) = reserve(extra.len(), ctx) else {
-            break;
+            for extra in extra_frames {
+                extra.discard(ctx);
+            }
+            packet.discard(ctx);
+            return Some(());
         };
-        ready.push_back(FramePacket {
+        extra_frames.push_back(FramePacket {
             data: extra,
             reserved,
             group: PacketGroup::Single,
@@ -388,6 +387,19 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             chunk_batch: None,
         });
     }
+    if data.is_some() {
+        // A forwarded packet can produce several frames. Complete after all of them.
+        if let Some(last) = extra_frames.back_mut() {
+            last.completion = packet.completion.take();
+        }
+        if let Some(ChunkBatchPacket::Start(batch)) = &packet.chunk_batch {
+            batch.started.store(true, Ordering::Relaxed);
+        }
+        ready.push_back(packet);
+    } else {
+        packet.discard(ctx);
+    }
+    ready.extend(extra_frames);
     Some(())
 }
 
@@ -665,6 +677,9 @@ async fn write_queued_frames<W: AsyncWrite + Unpin + Send + 'static>(
             }
             transform_packet(packet, transform, &mut ready, &mut writer, state, ctx).await?;
         } else {
+            if let Some(ChunkBatchPacket::Start(batch)) = &packet.chunk_batch {
+                batch.started.store(true, Ordering::Relaxed);
+            }
             ready.push_back(packet);
         }
     }
@@ -1333,6 +1348,43 @@ mod tests {
             assert_eq!(*writes.lock().unwrap(), expected);
             assert_eq!(pending.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn forwarding_completion_waits_for_all_frames() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let pending = Arc::new(AtomicUsize::new(1));
+        let oversized = Bytes::from(vec![0; pumpkin_protocol::MAX_PACKET_DATA_SIZE + 1]);
+        tx.send(
+            OutgoingPacket::high_priority(Bytes::from_static(&[1]), done_tx)
+                .with_transform(Some(Box::new(move |data| {
+                    Box::pin(async move {
+                        Transformed {
+                            packet: Some(data),
+                            extras: vec![oversized],
+                        }
+                    })
+                }))),
+        )
+        .unwrap();
+        drop(tx);
+
+        run_outgoing_packet_writer(
+            rx,
+            TCPNetworkEncoder::new(RecordingWriter {
+                writes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                flushes: Arc::new(AtomicUsize::new(0)),
+            }),
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(false)),
+            pending,
+            0,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        assert!(!matches!(done_rx.await, Ok(true)));
     }
 
     #[tokio::test]

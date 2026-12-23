@@ -29,6 +29,39 @@ use crate::{
 static GLOBAL_JVM: OnceLock<Arc<JavaVM>> = OnceLock::new();
 static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(1);
 static PRIMARY_LOCK: ReentrantJvmLock = ReentrantJvmLock::new();
+
+/// Dispatches on the serial tick path. Contention asks Java to reschedule without running user code.
+pub fn dispatch_region_task(handler_id: u32) {
+    let Some(jvm) = GLOBAL_JVM.get() else {
+        return;
+    };
+    let guard = PRIMARY_LOCK.try_lock();
+    let may_run = guard.is_some();
+    let result = jvm.attach_current_thread(|env| -> anyhow::Result<()> {
+        THREAD_ATTACHED.with(|flag| flag.set(true));
+        let result = env.call_static_method(
+            jni::jni_str!("org/patchbukkit/bootstrap/RegionTaskBridge"),
+            jni::jni_str!("dispatch"),
+            jni::jni_sig!("(IZ)V"),
+            &[
+                jni::objects::JValue::Int(handler_id as i32),
+                jni::objects::JValue::Bool(may_run),
+            ],
+        );
+        if let Err(error) = result {
+            if env.exception_check() {
+                env.exception_describe();
+                env.exception_clear();
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    });
+    drop(guard);
+    if let Err(error) = result {
+        tracing::error!(handler_id, %error, "Failed to dispatch Java region task");
+    }
+}
 static ACTIVE_COMMANDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_TICK_HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

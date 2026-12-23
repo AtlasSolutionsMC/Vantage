@@ -241,9 +241,6 @@ where
                 "Wasm plugin store failed during a guest call: {message}"
             )));
         }
-        // The writer waits only as long as this call is awaited, not as long as its guest tasks.
-        let writer_callback = packet_writer.map(WriterCallback::wait);
-        let (result, receiver) = oneshot::channel();
         let inherited_context = self.shared.policy.inherited_context()?;
         let (context, root_admission) = if let Some((context, lease)) = inherited_context {
             tracing::trace!(
@@ -258,6 +255,52 @@ where
             let admission = self.shared.policy.acquire_root().await?;
             (admission.context(), admission)
         };
+        self.submit_guest(packet_writer, call, context, root_admission)
+            .await
+    }
+
+    /// Calls the guest only if a root admission is immediately available.
+    ///
+    /// Returns none on contention. Once admitted, the call is awaited to completion.
+    pub async fn try_call_guest<R, F>(&self, call: F) -> wasmtime::Result<Option<R>>
+    where
+        F: for<'a> FnOnce(LegacyGuestScope<'a, T>) -> StoreFuture<'a, R> + Send + 'static,
+        R: Send + 'static,
+    {
+        if let Some(message) = self.shared.guest_call_failure.message() {
+            return Err(wasmtime::Error::msg(format!(
+                "Wasm plugin store failed during a guest call: {message}"
+            )));
+        }
+        self.ensure_accepting("Wasm plugin store is shutting down")?;
+        let inherited = self.shared.policy.inherited_context()?;
+        let (context, admission) = if let Some((context, lease)) = inherited {
+            (context, lease)
+        } else {
+            let Some(admission) = self.shared.policy.try_acquire_root()? else {
+                return Ok(None);
+            };
+            (admission.context(), admission)
+        };
+        self.submit_guest(None, call, context, admission)
+            .await
+            .map(Some)
+    }
+
+    async fn submit_guest<R, F>(
+        &self,
+        packet_writer: Option<u64>,
+        call: F,
+        context: ReentryContext,
+        root_admission: RootAdmissionGuard,
+    ) -> wasmtime::Result<R>
+    where
+        F: for<'a> FnOnce(LegacyGuestScope<'a, T>) -> StoreFuture<'a, R> + Send + 'static,
+        R: Send + 'static,
+    {
+        // The writer waits only as long as this call is awaited, not as long as its guest tasks.
+        let writer_callback = packet_writer.map(WriterCallback::wait);
+        let (result, receiver) = oneshot::channel();
         let job: Box<dyn GuestStoreJob<T>> = Box::new(GuestStoreCall {
             call,
             result,

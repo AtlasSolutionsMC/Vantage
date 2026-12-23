@@ -2507,6 +2507,8 @@ interface event {
 
         get-packet-sent: func() -> result<packet-sent-event>;
         set-packet-sent: func(data: packet-sent-event) -> result;
+        /// Fail Java forwarding and close the connection before writing the packet.
+        fail-packet-sent: func() -> result;
 
         get-java-connection-packet-received: func() -> result<java-connection-packet-received-event>;
         set-java-connection-packet-received: func(data: java-connection-packet-received-event) -> result;

@@ -1,6 +1,7 @@
 package org.patchbukkit.network;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
@@ -28,6 +29,7 @@ public class VirtualChannelPipelineTest {
 
     @BeforeAll
     public static void setUp() throws Exception {
+        org.patchbukkit.bootstrap.TestPluginConfiguration.install(false);
         HeadlessPaperServer.boot(root);
     }
 
@@ -47,6 +49,53 @@ public class VirtualChannelPipelineTest {
         assertSame(sp.getBukkitEntity(), server.getPlayerExact("LoginHide"));
         assertSame(sp.getBukkitEntity(), server.getPlayer(uuid));
         VirtualChannelManager.getInstance().removePlayer(uuid);
+    }
+
+    @Test
+    public void testRejoinFromNetworkThreadRestoresLevelIndex() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        VirtualChannelManager manager = VirtualChannelManager.getInstance();
+        try {
+            ServerPlayer first = java.util.concurrent.CompletableFuture.supplyAsync(
+                () -> manager.getOrCreateServerPlayer(uuid, "Reconnect", 17001)
+            ).get(15, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(first);
+            org.patchbukkit.bootstrap.SchedulerBridge.heartbeat();
+            assertSame(first, ((net.minecraft.server.level.ServerLevel) first.level()).moonrise$getEntityLookup().get(uuid));
+
+            ServerPlayer second = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                manager.removePlayer(uuid);
+                return manager.getOrCreateServerPlayer(uuid, "Reconnect", 17001);
+            }).get(15, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(second);
+            assertNotSame(first, second);
+            org.patchbukkit.bootstrap.SchedulerBridge.heartbeat();
+            assertSame(second, ((net.minecraft.server.level.ServerLevel) second.level()).moonrise$getEntityLookup().get(uuid));
+            assertSame(second, ((net.minecraft.server.level.ServerLevel) second.level()).moonrise$getEntityLookup().get(17001));
+        } finally {
+            manager.removePlayer(uuid);
+            org.patchbukkit.bootstrap.SchedulerBridge.heartbeat();
+        }
+    }
+
+    @Test
+    public void testOutboundDispatchDistinguishesCancellationAndFailure() {
+        PatchBukkitVirtualChannel channel = new PatchBukkitVirtualChannel(UUID.randomUUID());
+        try {
+            channel.pipeline().addLast("cancel", new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                    io.netty.util.ReferenceCountUtil.release(msg);
+                    promise.trySuccess();
+                }
+            });
+            assertEquals(3, channel.dispatchOutbound(Unpooled.wrappedBuffer(new byte[]{1})));
+            channel.pipeline().remove("cancel");
+            assertEquals(2, channel.dispatchOutbound(Unpooled.wrappedBuffer(new byte[]{1})),
+                "A missing native bridge must fail the write");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 
     @Test

@@ -192,11 +192,12 @@ mod tests {
         let pos = BlockPos::new(8, 65, 8);
         chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
         world.set_block_state(&pos, Block::SAND.default_state.id, BlockFlags::NOTIFY_ALL);
+        test_support::enable_chunk_ticks(&world, pos.chunk_position());
+        let active = FxHashSet::from_iter([pos.chunk_position()]);
         let step = || {
-            world
-                .level
-                .get_tick_data(&FxHashSet::default(), 0)
-                .block_ticks
+            let mut ticks = pumpkin_world::level::TickData::default();
+            world.level.get_tick_data(&mut ticks, &active, 0);
+            ticks.block_ticks
         };
         assert!(step().is_empty());
         let placed = step();

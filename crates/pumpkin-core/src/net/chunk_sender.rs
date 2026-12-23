@@ -603,9 +603,8 @@ impl ChunkSender {
         }
     }
 
-    /// Java chunks a `PacketSentEvent` handler can still cancel on the writer settle like
-    /// Bedrock ones, through [`Self::mark_delivered`] / [`Self::fail_delivery`]; the rest
-    /// are ready once queued.
+    /// Java chunks settle through [`Self::mark_delivered`] / [`Self::fail_delivery`]
+    /// when the writer confirms or rejects them.
     pub fn commit_batch(
         &mut self,
         batch: &PreparedBatch,

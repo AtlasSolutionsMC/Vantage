@@ -349,15 +349,19 @@ pub unsafe extern "C" fn ffi_fast_send_raw_packet(
     let slice = unsafe { std::slice::from_raw_parts(data_ptr, data_len as usize) };
     let player_uuid = uuid::Uuid::from_u64_pair(player_msb as u64, player_lsb as u64);
 
-    if let Some(()) = with_player_uuid(player_uuid, |player| {
+    if let Some(accepted) = super::utils::capture_raw_packet(player_uuid, slice) {
+        return i32::from(accepted);
+    }
+    let accepted = with_player_uuid(player_uuid, |player| {
         if let Some(java_player) = player.as_java() {
             java_player.send_raw_packet_data_unobserved(slice);
+            true
+        } else {
+            false
         }
-    }) {
-        1
-    } else {
-        0
-    }
+    })
+    .unwrap_or(false);
+    i32::from(accepted)
 }
 
 /// Fast-path FFI entrypoint to load (and optionally generate) a chunk in Pumpkin.
@@ -398,6 +402,19 @@ pub extern "C" fn ffi_fast_is_chunk_generated(
 }
 
 pub fn initialize_fast_path_callbacks(env: &mut jni::Env) -> anyhow::Result<()> {
+    env.call_static_method(
+        jni::jni_str!("org/patchbukkit/bootstrap/RegionTaskBridge"),
+        jni::jni_str!("init"),
+        jni::jni_sig!("(JJ)V"),
+        &[
+            jni::objects::JValue::Long(
+                crate::java_region_bridge::ffi_region_schedule as *const () as i64,
+            ),
+            jni::objects::JValue::Long(
+                crate::java_region_bridge::ffi_region_cancel as *const () as i64,
+            ),
+        ],
+    )?;
     let args = [
         jni::objects::JValue::Long(ffi_fast_get_block_state_id as *const () as i64),
         jni::objects::JValue::Long(ffi_fast_set_block_state_id as *const () as i64),

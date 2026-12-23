@@ -19,7 +19,9 @@ use pumpkin_plugin_api::{
         world::{ChunkBuffer, Entity},
     },
     register_plugin,
-    scheduler::{schedule_delayed_task, schedule_repeating_task},
+    scheduler::{
+        cancel_region_task, schedule_delayed_task, schedule_region_task, schedule_repeating_task,
+    },
     worldgen::{ChunkGenerator, register_chunk_generator},
 };
 
@@ -180,6 +182,12 @@ impl Plugin for Fixture {
                 )
                 .await;
         });
+        schedule_region_task("fixture", -3, 4, 20, None, |_| scheduler::cancel_task(888))
+            .ok_or("region scheduling failed")?;
+        schedule_region_task("fixture", -3, 4, 20, Some(40), |_| {
+            scheduler::cancel_task(888)
+        })
+        .ok_or("region scheduling failed")?;
         Ok(())
     }
 
@@ -292,6 +300,18 @@ fn check_cancelled_tasks() -> Result<()> {
     pumpkin_plugin_api::scheduler::cancel_task(task);
     if repeating.upgrade().is_some() {
         return Err("cancelled repeating task retains its closure".into());
+    }
+    let captured = Arc::new(());
+    let region = Arc::downgrade(&captured);
+    let task = schedule_region_task("fixture", -3, 4, 20, Some(40), move |_| {
+        std::hint::black_box(&captured);
+    })
+    .ok_or("region scheduling failed")?;
+    if !cancel_region_task(task) || region.upgrade().is_some() {
+        return Err("cancelled region task retains its closure".into());
+    }
+    if schedule_region_task("missing", 0, 0, 0, None, |_| {}).is_some() {
+        return Err("unknown region world was accepted".into());
     }
     Ok(())
 }

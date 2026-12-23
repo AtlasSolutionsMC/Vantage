@@ -5640,6 +5640,9 @@ impl Entity {
         }
 
         let old_arc = source_world.get_entity_by_id(self.entity_id)?;
+        if !std::ptr::eq(old_arc.get_entity(), self) {
+            return None;
+        }
 
         // Dismount before claiming removal so dismount event handlers still see the entity in
         // `source_world`. If a plugin cancels the dismount, abort the cross-world transfer.
@@ -5651,6 +5654,12 @@ impl Entity {
                 return None;
             }
         }
+
+        let server = source_world.server.upgrade();
+        let migration = match &server {
+            Some(server) => Some(server.region_tasks.begin_entity_migration(&old_arc)?),
+            None => None,
+        };
 
         if self
             .removal_reason
@@ -5798,7 +5807,14 @@ impl Entity {
         for new_passenger in new_passengers {
             new_base.add_passenger_silently(new_entity.clone(), new_passenger);
         }
+        // Transfer task identity before publishing the replacement to other threads.
+        if let Some(migration) = &migration {
+            migration.handoff(&new_entity);
+        }
         let added = dest_world.add_entity_silent(new_entity.clone());
+        if !added && let Some(migration) = &migration {
+            migration.rollback(&new_entity);
+        }
         for (passenger, passenger_position, passenger_yaw, passenger_pitch) in player_passengers {
             if added && let Some(player) = passenger.get_player() {
                 player.teleport_world_and_mount(

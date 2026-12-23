@@ -422,7 +422,9 @@ impl Guest for PatchBukkitWitGuest {
         crate::commands::handle_wit_command_suggestion(handler_id, &sender, &server, request)
     }
 
-    fn handle_task(_handler_id: u32, _server: WitServer) {}
+    fn handle_task(handler_id: u32, _server: WitServer) {
+        crate::java::jvm::worker::dispatch_region_task(handler_id);
+    }
 
     fn handle_ipc_message(
         sender: self::pumpkin::plugin::ipc::PluginId,

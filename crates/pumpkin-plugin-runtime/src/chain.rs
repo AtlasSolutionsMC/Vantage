@@ -124,6 +124,30 @@ impl RootAdmission {
             "Acquired legacy Wasm plugin root admission"
         );
 
+        Ok(self.install_root(context, acquired_at, permit))
+    }
+
+    /// Attempts admission without waiting for another root to finish.
+    pub fn try_acquire_root(&self) -> wasmtime::Result<Option<RootAdmissionGuard>> {
+        match Arc::clone(&self.state.gate).try_acquire_owned() {
+            Ok(permit) => Ok(Some(self.install_root(
+                self.root_context(),
+                Instant::now(),
+                permit,
+            ))),
+            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                Err(wasmtime::Error::msg("Wasm plugin root admission is closed"))
+            }
+        }
+    }
+
+    fn install_root(
+        &self,
+        context: ReentryContext,
+        acquired_at: Instant,
+        permit: OwnedSemaphorePermit,
+    ) -> RootAdmissionGuard {
         let hold = Arc::new(ChainHold {
             context,
             acquired_at,
@@ -135,7 +159,7 @@ impl RootAdmission {
             .holder
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&hold);
-        Ok(RootAdmissionGuard { hold, root: true })
+        RootAdmissionGuard { hold, root: true }
     }
 }
 

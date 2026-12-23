@@ -71,6 +71,7 @@ pub mod enchantment;
 mod key_store;
 pub mod perf_profiler;
 pub mod recipe;
+pub mod region_tasks;
 pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
@@ -139,6 +140,8 @@ pub struct Server {
     pub item_registry: Arc<ItemRegistry>,
     /// Manages multiple worlds within the server.
     pub worlds: ArcSwap<Vec<Arc<World>>>,
+    /// Shared queue for chunk-targeted plugin work.
+    pub region_tasks: region_tasks::RegionTaskService,
     /// Held from the loaded-world check until the new world is published.
     world_creation: std::sync::Mutex<()>,
     metadata_save: std::sync::Mutex<()>,
@@ -393,6 +396,7 @@ impl Server {
             game_test_driver: server_test_manager::GameTestDriver::default(),
             enchantment_manager: Arc::new(enchantment::EnchantmentManager::new()),
             worlds: ArcSwap::from_pointee(vec![]),
+            region_tasks: region_tasks::RegionTaskService::default(),
             world_creation: std::sync::Mutex::default(),
             metadata_save: std::sync::Mutex::default(),
             dimensions,
@@ -935,12 +939,24 @@ impl Server {
             ));
         }
 
+        let region_pause = match world_to_unload.region_domain_id() {
+            Some(id) => Some(
+                self.region_tasks
+                    .pause_world(id)
+                    .await
+                    .ok_or_else(|| format!("World '{name}' is already unloading"))?,
+            ),
+            None => None,
+        };
         // A live unload can be requested from inside an arena callback. Leave
         // the world usable if the final snapshot cannot be taken yet.
         world_to_unload
             .save_for_shutdown()
             .await
             .map_err(|err| format!("Cannot unload world '{name}': {err}"))?;
+        if let Some(pause) = region_pause {
+            pause.retire();
+        }
         world_to_unload.close_storage().await;
         world_to_unload.unload().await;
         // Unload handlers can reopen regions after shutdown flushed them.
@@ -2030,6 +2046,13 @@ impl Server {
 
     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
     pub fn tick_worlds(self: &Arc<Self>) {
+        let region_tick = {
+            let worlds = self.worlds.load();
+            let Some(tick) = self.region_tasks.begin_tick(&worlds) else {
+                return;
+            };
+            tick
+        };
         let source = crate::command::CommandSender::Console
             .into_source(self)
             .with_silent();
@@ -2046,6 +2069,10 @@ impl Server {
         self.sync_game_time();
 
         let worlds = self.worlds.load();
+        // No world or entity island ticks while unaudited plugin callbacks run.
+        for world in worlds.iter() {
+            region_tick.run_world(world);
+        }
         worlds.par_iter().for_each(|world| {
             world.tick(self);
         });

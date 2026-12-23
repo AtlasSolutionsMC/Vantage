@@ -22,4 +22,14 @@ interface scheduler {
     ///
     /// * `task-id`: The ID of the task to cancel.
     cancel-task: func(task-id: u32);
+
+    /// Schedules a synchronous callback for an exact chunk in a loaded world.
+    /// The world name follows get-world-by-name. The callback runs at the tick
+    /// boundary while the chunk is pinned. Unloaded chunks defer the callback.
+    /// A zero delay runs no earlier than the next tick. A zero period is invalid.
+    /// Returns none for an unknown world, invalid period, or exhausted IDs.
+    schedule-region-task: func(handler-id: u32, world-name: string, chunk-x: s32, chunk-z: s32, delay-ticks: u64, period-ticks: option<u64>) -> option<u64>;
+
+    /// Cancels a region task belonging to this plugin. Returns whether it was pending.
+    cancel-region-task: func(task-id: u64) -> bool;
 }

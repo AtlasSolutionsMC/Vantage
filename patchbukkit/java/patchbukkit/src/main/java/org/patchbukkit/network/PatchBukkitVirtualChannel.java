@@ -33,6 +33,46 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
     private boolean encrypted = false;
     private volatile boolean suppressOutboundBridge = false;
     private int pipelineDepth = 0;
+    private final ThreadLocal<OutboundDispatch> outboundDispatch = new ThreadLocal<>();
+    private volatile boolean outboundDispatchFailed;
+    private volatile Thread outboundDispatchThread;
+
+    private static final class OutboundDispatch {
+        final ChannelPromise original;
+        boolean forwarded;
+        boolean failed;
+
+        OutboundDispatch(ChannelPromise original) {
+            this.original = original;
+        }
+    }
+
+    /** Returns 1 for a forwarded original, 3 for a cancelled original, or 2 for failure. */
+    synchronized int dispatchOutbound(Object packet) {
+        ChannelPromise promise = newPromise();
+        OutboundDispatch previous = outboundDispatch.get();
+        Thread previousThread = outboundDispatchThread;
+        outboundDispatchThread = Thread.currentThread();
+        OutboundDispatch dispatch = new OutboundDispatch(promise);
+        outboundDispatch.set(dispatch);
+        try {
+            writeAndFlush(packet, promise);
+            drainPendingTasks();
+            if (!promise.isDone() || !promise.isSuccess() || dispatch.failed) {
+                outboundDispatchFailed = true;
+                return 2;
+            }
+            return dispatch.forwarded ? 1 : 3;
+        } catch (Throwable t) {
+            outboundDispatchFailed = true;
+            LOGGER.log(java.util.logging.Level.WARNING, "[PatchBukkitVirtualChannel] Outbound dispatch failed for " + playerUuid, t);
+            return 2;
+        } finally {
+            if (previous == null) outboundDispatch.remove();
+            else outboundDispatch.set(previous);
+            outboundDispatchThread = previousThread;
+        }
+    }
 
     public PatchBukkitVirtualChannel(UUID playerUuid) {
         super();
@@ -219,28 +259,38 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
             @Override
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
                 if (msg instanceof ByteBuf buf) {
+                    OutboundDispatch dispatch = outboundDispatch.get();
                     try {
                         int readable = buf.readableBytes();
                         if (readable > 0 && !suppressOutboundBridge) {
-                            try {
-                                if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf)) {
-                                    byte[] bytes = new byte[readable];
-                                    buf.getBytes(buf.readerIndex(), bytes);
-                                    patchbukkit.bridge.NativeBridgeFfi.sendRawPacket(
-                                        patchbukkit.entity.SendRawPacketRequest.newBuilder()
-                                            .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(playerUuid))
-                                            .setPayload(com.google.protobuf.ByteString.copyFrom(bytes))
-                                            .build()
-                                    );
-                                }
-                            } catch (Throwable t) {
-                                LOGGER.log(java.util.logging.Level.FINE, "[PatchBukkitVirtualChannel] Failed to send raw packet to Pumpkin for " + playerUuid, t);
+                            if (outboundDispatchFailed || (outboundDispatchThread != null && outboundDispatchThread != Thread.currentThread())) {
+                                throw new IllegalStateException("Outbound dispatch must complete on the calling thread");
                             }
+                            if (org.patchbukkit.bridge.NativeFastPathFfi.isInitialized()) {
+                                if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf)) {
+                                    throw new IllegalStateException("Native packet forwarding failed");
+                                }
+                            } else {
+                                byte[] bytes = new byte[readable];
+                                buf.getBytes(buf.readerIndex(), bytes);
+                                if (patchbukkit.bridge.NativeBridgeFfi.sendRawPacket(
+                                    patchbukkit.entity.SendRawPacketRequest.newBuilder()
+                                        .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(playerUuid))
+                                        .setPayload(com.google.protobuf.ByteString.copyFrom(bytes))
+                                        .build()
+                                ) == null) throw new IllegalStateException("Native packet forwarding failed");
+                            }
+                            if (dispatch != null && dispatch.original == promise) dispatch.forwarded = true;
                         }
+                        promise.trySuccess();
+                    } catch (Throwable t) {
+                        if (dispatch != null) dispatch.failed = true;
+                        promise.tryFailure(t);
+                        LOGGER.log(java.util.logging.Level.FINE,
+                            "[PatchBukkitVirtualChannel] Failed to send raw packet to Pumpkin for " + playerUuid, t);
                     } finally {
                         io.netty.util.ReferenceCountUtil.release(msg);
                     }
-                    promise.setSuccess();
                     return;
                 }
                 ctx.write(msg, promise);

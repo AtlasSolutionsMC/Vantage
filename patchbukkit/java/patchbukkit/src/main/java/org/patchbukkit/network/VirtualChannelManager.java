@@ -65,7 +65,7 @@ public final class VirtualChannelManager {
         net.minecraft.server.level.ServerPlayer existing = serverPlayers.get(uuid);
         if (existing != null) {
             if (entityId > 0 && existing.getId() != entityId) {
-                existing.setId(entityId);
+                updatePlayerEntityId(existing, entityId);
                 PatchBukkitVirtualChannel ch = channels.get(uuid);
                 if (ch != null && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
                     ch.setSuppressOutboundBridge(true);
@@ -73,7 +73,7 @@ public final class VirtualChannelManager {
                         net.minecraft.server.dedicated.DedicatedServer ds = org.patchbukkit.bootstrap.HeadlessPaperServer.get();
                         net.minecraft.server.level.ServerLevel lvl = ds.getLevel(net.minecraft.world.level.Level.OVERWORLD);
                         ch.writeAndFlush(new net.minecraft.network.protocol.game.ClientboundLoginPacket(
-                                existing.getId(),
+                                entityId,
                                 lvl.getLevelData().isHardcore(),
                                 ds.levelKeys(),
                                 ds.getMaxPlayers(),
@@ -263,32 +263,38 @@ public final class VirtualChannelManager {
         net.minecraft.server.level.ServerPlayer sp
     ) {
         if (level == null || sp == null) return;
-        try {
-            if (level.getEntity(sp.getUUID()) == null) {
-                level.moonrise$getEntityLookup().addNewEntity(sp);
+        org.patchbukkit.bootstrap.SchedulerBridge.runSerialOrQueue(() -> {
+            if (INSTANCE.serverPlayers.get(sp.getUUID()) != sp || sp.level() != level || sp.isRemoved()) return;
+            var indexed = level.getEntity(sp.getUUID());
+            if (indexed != null && indexed != sp) {
+                if (!(indexed instanceof net.minecraft.server.level.ServerPlayer previous)
+                    || INSTANCE.serverPlayers.get(previous.getUUID()) == previous) return;
+                level.removePlayerImmediately(previous, net.minecraft.world.entity.Entity.RemovalReason.DISCARDED);
             }
-        } catch (Throwable ignored) {}
-        try {
+            if (indexed != sp && !level.moonrise$getEntityLookup().addNewEntity(sp)) return;
             if (!level.players().contains(sp)) {
                 level.players().add(sp);
             }
-        } catch (Throwable ignored) {}
+        });
     }
 
     public static void updatePlayerEntityId(
         net.minecraft.server.level.ServerPlayer sp,
         int newEntityId
     ) {
-        if (sp == null || newEntityId <= 0 || sp.getId() == newEntityId) return;
-        net.minecraft.world.level.Level lvl = sp.level();
-        if (lvl instanceof net.minecraft.server.level.ServerLevel serverLevel) {
-            removePlayerFromLevel(serverLevel, sp, net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION);
-            sp.unsetRemoved();
-            sp.setId(newEntityId);
-            addPlayerToLevel(serverLevel, sp);
-        } else {
-            sp.setId(newEntityId);
-        }
+        if (sp == null || newEntityId <= 0) return;
+        org.patchbukkit.bootstrap.SchedulerBridge.runSerialOrQueue(() -> {
+            if (sp.getId() == newEntityId || INSTANCE.serverPlayers.get(sp.getUUID()) != sp) return;
+            net.minecraft.world.level.Level lvl = sp.level();
+            if (lvl instanceof net.minecraft.server.level.ServerLevel serverLevel) {
+                removePlayerFromLevel(serverLevel, sp, net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION);
+                sp.unsetRemoved();
+                sp.setId(newEntityId);
+                addPlayerToLevel(serverLevel, sp);
+            } else {
+                sp.setId(newEntityId);
+            }
+        });
     }
 
     public static void removePlayerFromLevel(
@@ -297,15 +303,12 @@ public final class VirtualChannelManager {
         net.minecraft.world.entity.Entity.RemovalReason reason
     ) {
         if (level == null || sp == null) return;
-        try {
+        org.patchbukkit.bootstrap.SchedulerBridge.runSerialOrQueue(() -> {
             if (level.getEntity(sp.getId()) == sp) {
                 level.removePlayerImmediately(sp, reason);
             }
-        } catch (Throwable ignored) {}
-        try {
-            UUID uuid = sp.getUUID();
-            level.players().removeIf(p -> p == sp || (uuid != null && uuid.equals(p.getUUID())));
-        } catch (Throwable ignored) {}
+            level.players().removeIf(p -> p == sp);
+        });
     }
 
     public void movePlayerToWorld(
@@ -313,17 +316,20 @@ public final class VirtualChannelManager {
         net.minecraft.server.level.ServerLevel newLevel
     ) {
         if (sp == null || newLevel == null) return;
-        net.minecraft.world.level.Level oldLevel = sp.level();
-        if (oldLevel == newLevel) {
+        org.patchbukkit.bootstrap.SchedulerBridge.runSerialOrQueue(() -> {
+            if (serverPlayers.get(sp.getUUID()) != sp) return;
+            net.minecraft.world.level.Level oldLevel = sp.level();
+            if (oldLevel == newLevel) {
+                addPlayerToLevel(newLevel, sp);
+                return;
+            }
+            if (oldLevel instanceof net.minecraft.server.level.ServerLevel oldServerLevel) {
+                removePlayerFromLevel(oldServerLevel, sp, net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION);
+            }
+            sp.unsetRemoved();
+            sp.setLevel(newLevel);
             addPlayerToLevel(newLevel, sp);
-            return;
-        }
-        if (oldLevel instanceof net.minecraft.server.level.ServerLevel oldServerLevel) {
-            removePlayerFromLevel(oldServerLevel, sp, net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION);
-        }
-        sp.unsetRemoved();
-        sp.setLevel(newLevel);
-        addPlayerToLevel(newLevel, sp);
+        });
     }
 
     public void shutdown() {
@@ -416,7 +422,7 @@ public final class VirtualChannelManager {
                 if (pl.getPlayers() != null) {
                     pl.getPlayers().removeIf(p -> {
                         try {
-                            return sp == p || uuid.equals(p.getUUID());
+                            return sp == p;
                         } catch (Throwable ignored) {
                             return false;
                         }
@@ -440,7 +446,7 @@ public final class VirtualChannelManager {
                         Map<UUID, net.minecraft.server.level.ServerPlayer> map =
                                 (Map<UUID, net.minecraft.server.level.ServerPlayer>) byUuidField.get(pl);
                         if (map != null) {
-                            map.remove(uuid);
+                            map.remove(uuid, sp);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -723,22 +729,23 @@ public final class VirtualChannelManager {
         int payloadLen,
         int isOutbound
     ) {
-        if (payloadLen < 0 || (payloadLen > 0 && payloadAddr == 0L)) return 0;
+        if (payloadLen < 0 || (payloadLen > 0 && payloadAddr == 0L)) return isOutbound != 0 ? 2 : 0;
         UUID uuid = new UUID(uuidMsb, uuidLsb);
-        PatchBukkitVirtualChannel channel = INSTANCE.getOrCreateChannel(uuid);
+        PatchBukkitVirtualChannel channel = INSTANCE.channels.get(uuid);
         if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers()) return 0;
-
-        byte[] payload = payloadLen > 0
-            ? java.lang.foreign.MemorySegment.ofAddress(payloadAddr)
-                .reinterpret(payloadLen)
-                .toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
-            : new byte[0];
-
-        if (isOutbound != 0) {
-            return INSTANCE.handlePacketSent(uuid, packetId, payload) ? 1 : 0;
+        try {
+            byte[] payload = payloadLen > 0
+                ? java.lang.foreign.MemorySegment.ofAddress(payloadAddr)
+                    .reinterpret(payloadLen)
+                    .toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
+                : new byte[0];
+            if (isOutbound != 0) return INSTANCE.handlePacketSentResult(uuid, packetId, payload);
+            INSTANCE.handlePacketReceived(uuid, packetId, payload);
+            return 0;
+        } catch (Throwable t) {
+            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Packet upcall failed for " + uuid, t);
+            return isOutbound != 0 ? 2 : 0;
         }
-        INSTANCE.handlePacketReceived(uuid, packetId, payload);
-        return 0;
     }
 
     public void handlePacketReceived(UUID uuid, int packetId, byte[] payload) {
@@ -798,90 +805,62 @@ public final class VirtualChannelManager {
      * {@code false} when the caller still has to send it.
      */
     public boolean handlePacketSent(UUID uuid, int packetId, byte[] payload) {
-        if (uuid == null || payload == null) return false;
-        LOGGER.fine("[VirtualChannelManager] handlePacketSent: uuid=" + uuid + " packetId=0x" + Integer.toHexString(packetId) + " len=" + payload.length);
-        PatchBukkitVirtualChannel channel = getOrCreateChannel(uuid);
-        if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers()) {
-            LOGGER.warning("[VirtualChannelManager] handlePacketSent SKIPPED (no active channel or no custom handlers): uuid=" + uuid);
-            return false;
-        }
+        int result = handlePacketSentResult(uuid, packetId, payload);
+        return result == 1 || result == 3;
+    }
 
-        if (!(org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted() && packetId >= 0)) {
-            channel.setSuppressOutboundBridge(true);
-            try {
-                channel.writeAndFlush(Unpooled.wrappedBuffer(payload));
-            } catch (Throwable t) {
-                LOGGER.log(Level.WARNING, "[VirtualChannelManager] Error in outbound packet processing for " + uuid, t);
-            } finally {
-                channel.setSuppressOutboundBridge(false);
-            }
-            return false;
-        }
+    // 0 passes the original through, 1 forwards it, 2 fails, and 3 cancels the original.
+    private int handlePacketSentResult(UUID uuid, int packetId, byte[] payload) {
+        if (uuid == null || payload == null || packetId < 0 || !org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) return 0;
+        PatchBukkitVirtualChannel channel = channels.get(uuid);
+        if (channel == null || !channel.isActive() || !channel.hasCustomPipelineHandlers() || channel.isSuppressOutboundBridge()) return 0;
 
+        ByteBuf buffer = channel.alloc().buffer(5 + payload.length);
+        Object packet;
         try {
-            ByteBuf buffer = channel.alloc().buffer(5 + payload.length);
             writeVarInt(buffer, packetId);
             buffer.writeBytes(payload);
-
-            net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> protocol = getClientboundProtocol();
-            if (packetId == 0x49 || packetId == 73) {
-                LOGGER.info("[VirtualChannelManager] Attempting to decode 0x49: protocol=" + (protocol != null)
-                    + " encoder=" + (channel.pipeline().get("encoder") != null ? channel.pipeline().get("encoder").getClass().getName() : "null")
-                    + " handlers=" + channel.pipeline().names());
-            }
+            var protocol = getClientboundProtocol();
             if (protocol != null && channel.pipeline().get("encoder") instanceof net.minecraft.network.PacketEncoder) {
-                try {
-                    net.minecraft.network.protocol.Packet<?> packet = protocol.codec().decode(buffer);
-                    if (packet != null) {
-                        io.netty.util.ReferenceCountUtil.release(buffer);
-                        io.netty.channel.ChannelFuture writeFuture = channel.writeAndFlush(packet);
-                        if (writeFuture.cause() != null) {
-                            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Outbound write failed for 0x" + Integer.toHexString(packetId), writeFuture.cause());
-                        }
-                        channel.runPendingTasks();
-                        channel.drainPendingTasks();
-                        long n = OUTBOUND_COUNT.incrementAndGet();
-                        if (packet instanceof net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket posPacket) {
-                            LOGGER.info("[VirtualChannelManager] Outbound teleport forwarded: id="
-                                + posPacket.id() + " pos=" + posPacket.change().position());
-                            net.minecraft.server.level.ServerPlayer sp = serverPlayers.get(uuid);
-                            if (sp != null && sp.connection != null) {
-                                try {
-                                    java.lang.reflect.Field atField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("awaitingTeleport");
-                                    atField.setAccessible(true);
-                                    atField.setInt(sp.connection, posPacket.id());
-
-                                    java.lang.reflect.Field apField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("awaitingPositionFromClient");
-                                    apField.setAccessible(true);
-                                    apField.set(sp.connection, posPacket.change().position());
-
-                                    java.lang.reflect.Field jtField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("justTeleported");
-                                    jtField.setAccessible(true);
-                                    jtField.setBoolean(sp.connection, true);
-                                } catch (Throwable ignored) {}
-                            }
-                        } else if (LOGGER.isLoggable(Level.FINE) && (n == 1 || n % 1000 == 0)) {
-                            LOGGER.fine("[VirtualChannelManager] Outbound packet decoded & forwarded to PacketEvents: " + n
-                                + " (last id=0x" + Integer.toHexString(packetId) + " class=" + packet.getClass().getSimpleName() + ")");
-                        }
-                        return true;
-                    }
-                } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed to decode outbound packet 0x"
-                        + Integer.toHexString(packetId) + " (" + payload.length + " bytes) as NMS packet, falling back to raw ByteBuf", t);
-                    buffer.readerIndex(0);
-                }
+                packet = protocol.codec().decode(buffer);
+                if (packet == null) return 2;
+            } else {
+                packet = buffer;
+                buffer = null;
             }
-
-            channel.writeAndFlush(buffer);
-            long n = OUTBOUND_COUNT.incrementAndGet();
-            if (packetId == 0x49 || packetId == 73) {
-                LOGGER.warning("[VirtualChannelManager] OUTBOUND 0x49 FELL BACK TO RAW BYTEBUF!");
-            }
-            return true;
         } catch (Throwable t) {
-            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Error in outbound packet processing for " + uuid, t);
-            return false;
+            LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed to decode outbound packet 0x"
+                + Integer.toHexString(packetId) + " for " + uuid, t);
+            return 2;
+        } finally {
+            if (buffer != null) io.netty.util.ReferenceCountUtil.release(buffer);
         }
+
+        int result = channel.dispatchOutbound(packet);
+        if (result == 1) {
+            long n = OUTBOUND_COUNT.incrementAndGet();
+            if (packet instanceof net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket posPacket) {
+                net.minecraft.server.level.ServerPlayer sp = serverPlayers.get(uuid);
+                if (sp != null && sp.connection != null) {
+                    try {
+                        java.lang.reflect.Field atField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("awaitingTeleport");
+                        atField.setAccessible(true);
+                        atField.setInt(sp.connection, posPacket.id());
+                        java.lang.reflect.Field apField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("awaitingPositionFromClient");
+                        apField.setAccessible(true);
+                        apField.set(sp.connection, posPacket.change().position());
+                        java.lang.reflect.Field jtField = net.minecraft.server.network.ServerGamePacketListenerImpl.class.getDeclaredField("justTeleported");
+                        jtField.setAccessible(true);
+                        jtField.setBoolean(sp.connection, true);
+                    } catch (ReflectiveOperationException e) {
+                        LOGGER.log(Level.WARNING, "[VirtualChannelManager] Could not update teleport state for " + uuid, e);
+                    }
+                }
+            } else if (LOGGER.isLoggable(Level.FINE) && (n == 1 || n % 1000 == 0)) {
+                LOGGER.fine("[VirtualChannelManager] Forwarded outbound packet 0x" + Integer.toHexString(packetId) + " for " + uuid);
+            }
+        }
+        return result;
     }
+
 }

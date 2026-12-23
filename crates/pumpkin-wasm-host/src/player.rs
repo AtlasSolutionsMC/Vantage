@@ -4196,13 +4196,13 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
         player: Resource<pumpkin::plugin::player::JavaPlayer>,
         packet: pumpkin::plugin::java_packets::ClientboundPacket,
     ) -> wasmtime::Result<()> {
+        use pumpkin::plugin::java_packets::ClientboundPacket;
         let player = accessor.get_res(&player)?;
 
         let client = player
             .client
             .java()
             .ok_or_else(|| wasmtime::Error::msg("Not a java player"))?;
-        use pumpkin::plugin::java_packets::ClientboundPacket;
         let bytes = match &packet {
             ClientboundPacket::CPlaceGhostRecipe(_) => {
                 let recipes = player

@@ -10,7 +10,7 @@ pub mod directories;
 pub mod events;
 pub mod java;
 pub mod proto;
-pub mod region_tasks;
+mod java_region_bridge;
 pub mod wit;
 
 use crate::{

@@ -138,6 +138,7 @@ public class HeadlessPaperServerTest {
                 "name: AaLeaf",
                 "version: '1.0.0'",
                 "main: testplugins.AaLeafPlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: POSTWORLD",
                 "depend:",
@@ -154,6 +155,7 @@ public class HeadlessPaperServerTest {
                 "name: MmMiddle",
                 "version: '1.0.0'",
                 "main: testplugins.MmMiddlePlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: POSTWORLD",
                 "dependencies:",
@@ -174,13 +176,17 @@ public class HeadlessPaperServerTest {
                 "name: ZzCore",
                 "version: '1.0.0'",
                 "main: testplugins.ZzCorePlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: STARTUP"
             ),
             "testplugins.ZzCorePlugin"
         );
 
+        TestPluginConfiguration.install(true);
         server = HeadlessPaperServer.boot(root);
+        // The tests drive heartbeats explicitly after boot.
+        SchedulerBridge.onServerTick();
         bukkitServerAfterBoot = Bukkit.getServer();
     }
 
@@ -191,15 +197,15 @@ public class HeadlessPaperServerTest {
         assertSame(server.server, bukkitServerAfterBoot, "CraftServer registers itself with Bukkit");
         assertSame(server, server.server.getServer());
         assertNotNull(server.getPlayerList());
-        assertEquals("26.3-R0.1-SNAPSHOT", Bukkit.getBukkitVersion());
-        assertEquals("26.3", Bukkit.getMinecraftVersion());
-        assertEquals("26.3", server.getServerVersion());
-        assertTrue(Bukkit.getVersion().contains("26.3"), "Version string must contain 26.3");
+        assertEquals("26.4.1-R0.1-SNAPSHOT", Bukkit.getBukkitVersion());
+        assertEquals("26.4.1", Bukkit.getMinecraftVersion());
+        assertEquals("26.4.1", server.getServerVersion());
+        assertTrue(Bukkit.getVersion().contains("26.4.1"), "Version string must contain 26.4.1");
     }
 
     @Test
     void allPaperFilesStayInsideRoot() {
-        for (String file : new String[] {"server.properties", "bukkit.yml", "commands.yml", "spigot.yml", "config"}) {
+        for (String file : new String[] {"server.properties", "commands.yml", "config/paper-global.yml", "config/paper-world-defaults.yml"}) {
             assertTrue(Files.exists(root.resolve(file)), file + " should be created under the PatchBukkit root");
         }
     }
@@ -425,6 +431,157 @@ public class HeadlessPaperServerTest {
         SchedulerBridge.heartbeat();
         SchedulerBridge.heartbeat();
         assertEquals(2, runs.get(), "GlobalRegionScheduler.runDelayed() task must run after its delay");
+    }
+
+    @Test
+    void nativeRegionEntryPointsDispatchOnlyThroughHost() {
+        record Submission(int handler, String world, int x, int z, long delay, long period) {}
+        var submissions = new java.util.ArrayList<Submission>();
+        var cancellations = new java.util.ArrayList<Long>();
+        RegionTaskBridge.setTestTransport(new RegionTaskBridge.Transport() {
+            public long schedule(int handler, String world, int x, int z, long delay, long period) {
+                submissions.add(new Submission(handler, world, x, z, delay, period));
+                return handler;
+            }
+            public void cancel(long id) { cancellations.add(id); }
+        });
+        var plugin = Bukkit.getPluginManager().getPlugin("ZzCore");
+        assertNotNull(plugin);
+        assertTrue(RegionTaskBridge.isEnabledFor(plugin), "Declared plugin should use the native bridge");
+        assertFalse(RegionTaskBridge.isEnabledFor(createMockPlugin("LegacyRegionTest")));
+        var world = Bukkit.getWorlds().getFirst();
+        var runs = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            var scheduler = Bukkit.getRegionScheduler();
+            var task = scheduler.runAtFixedRate(plugin, world, -7, 12, current -> {
+                assertTrue(Bukkit.isPrimaryThread());
+                runs.incrementAndGet();
+                current.cancel();
+            }, 3, 5);
+            assertEquals(1, submissions.size());
+            var first = submissions.getFirst();
+            assertEquals(new Submission(first.handler(), world.getName(), -7, 12, 3, 5), first);
+            SchedulerBridge.heartbeat();
+            assertEquals(0, runs.get(), "Compatibility heartbeat must not run a native task");
+            RegionTaskBridge.dispatch(first.handler(), false);
+            assertEquals(2, submissions.size(), "Contention must defer the task");
+            assertTrue(cancellations.contains((long) first.handler()));
+            var retry = submissions.getLast();
+            RegionTaskBridge.dispatch(first.handler(), true);
+            RegionTaskBridge.dispatch(retry.handler(), true);
+            RegionTaskBridge.dispatch(retry.handler(), true);
+            assertEquals(1, runs.get(), "A cancelled repeat must not run again");
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.ExecutionState.CANCELLED,
+                task.getExecutionState());
+
+            var once = scheduler.runDelayed(plugin, world, 2, 3, current -> runs.incrementAndGet(), 2);
+            var oneShot = submissions.getLast();
+            RegionTaskBridge.dispatch(oneShot.handler(), true);
+            RegionTaskBridge.dispatch(oneShot.handler(), true);
+            assertEquals(2, runs.get());
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.ALREADY_EXECUTED,
+                once.cancel());
+
+            scheduler.execute(plugin, world, 4, -2, runs::incrementAndGet);
+            var pending = submissions.getLast();
+            RegionTaskBridge.pluginDisabled(plugin);
+            RegionTaskBridge.dispatch(pending.handler(), true);
+            assertEquals(2, runs.get(), "Disabled plugins must not receive callbacks");
+            assertTrue(cancellations.contains((long) pending.handler()));
+            assertThrows(org.bukkit.plugin.IllegalPluginAccessException.class,
+                () -> scheduler.run(plugin, world, 0, 0, current -> {}));
+        } finally {
+            RegionTaskBridge.shutdown();
+            RegionTaskBridge.pluginEnabled(plugin);
+            RegionTaskBridge.setTestTransport(null);
+        }
+    }
+
+    @Test
+    void regionSchedulerRunsAtExactTickBoundariesOnHeartbeatThread() {
+        record Callback(int tick, Thread thread, boolean primary) {}
+        var plugin = createMockPlugin("RegionTimingTestPlugin");
+        var region = Bukkit.getRegionScheduler();
+        var location = new org.bukkit.Location(Bukkit.getWorlds().get(0), 160.0, 64.0, -160.0);
+        var tick = new java.util.concurrent.atomic.AtomicInteger();
+        var delayed = new java.util.concurrent.CopyOnWriteArrayList<Callback>();
+        var repeating = new java.util.concurrent.CopyOnWriteArrayList<Callback>();
+
+        var delayedTask = region.runDelayed(plugin, location, task ->
+            delayed.add(new Callback(tick.get(), Thread.currentThread(), Bukkit.isPrimaryThread())), 20);
+        var repeatingTask = region.runAtFixedRate(plugin, location, task ->
+            repeating.add(new Callback(tick.get(), Thread.currentThread(), Bukkit.isPrimaryThread())), 2, 3);
+        try {
+            for (int i = 1; i <= 20; i++) {
+                tick.set(i);
+                SchedulerBridge.heartbeat();
+                if (i < 20) assertTrue(delayed.isEmpty(), "Region task ran before tick 20");
+            }
+            assertEquals(List.of(20), delayed.stream().map(Callback::tick).toList());
+            assertEquals(List.of(2, 5, 8, 11, 14, 17, 20), repeating.stream().map(Callback::tick).toList());
+            // The compatibility scheduler runs callbacks on the heartbeat thread.
+            for (var callback : java.util.stream.Stream.concat(delayed.stream(), repeating.stream()).toList()) {
+                assertSame(Thread.currentThread(), callback.thread());
+                assertTrue(callback.primary(), "Callback must see the primary-thread context");
+            }
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.ALREADY_EXECUTED,
+                delayedTask.cancel());
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.CANCELLED_BY_CALLER,
+                repeatingTask.cancel());
+            for (int i = 21; i <= 23; i++) {
+                tick.set(i);
+                SchedulerBridge.heartbeat();
+            }
+            assertEquals(List.of(2, 5, 8, 11, 14, 17, 20), repeating.stream().map(Callback::tick).toList());
+        } finally {
+            delayedTask.cancel();
+            repeatingTask.cancel();
+        }
+    }
+
+    @Test
+    void regionSchedulerCancellationRespectsTaskAndPluginBoundaries() {
+        var first = createMockPlugin("RegionCancelFirst");
+        var second = createMockPlugin("RegionCancelSecond");
+        var global = Bukkit.getGlobalRegionScheduler();
+        var region = Bukkit.getRegionScheduler();
+        var location = new org.bukkit.Location(Bukkit.getWorlds().get(0), 160.0, 64.0, -160.0);
+        var tick = new java.util.concurrent.atomic.AtomicInteger();
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var cancelledWhileRunning = new java.util.concurrent.atomic.AtomicReference<
+            io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState>();
+        var cancelled = region.runDelayed(first, location, task -> calls.add("cancelled"), 2);
+        assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.CANCELLED_BY_CALLER,
+            cancelled.cancel());
+        assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.CANCELLED_ALREADY,
+            cancelled.cancel());
+
+        try {
+            region.runDelayed(first, location, task -> calls.add("first delayed"), 3);
+            region.runAtFixedRate(first, location, task -> calls.add("first:" + tick.get()), 1, 2);
+            region.runAtFixedRate(second, location, task -> {
+                calls.add("second:" + tick.get());
+                cancelledWhileRunning.set(task.cancel());
+            }, 2, 2);
+            var secondDelayed = region.runDelayed(second, location, task -> calls.add("delayed:" + tick.get()), 3);
+
+            tick.set(1);
+            SchedulerBridge.heartbeat();
+            assertEquals(List.of("first:1"), calls);
+            global.cancelTasks(first);
+            for (int i = 2; i <= 5; i++) {
+                tick.set(i);
+                SchedulerBridge.heartbeat();
+            }
+            assertEquals(List.of("first:1", "second:2", "delayed:3"), calls);
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.NEXT_RUNS_CANCELLED,
+                cancelledWhileRunning.get());
+            assertEquals(io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState.ALREADY_EXECUTED,
+                secondDelayed.cancel());
+        } finally {
+            global.cancelTasks(first);
+            global.cancelTasks(second);
+        }
     }
 
     @Test

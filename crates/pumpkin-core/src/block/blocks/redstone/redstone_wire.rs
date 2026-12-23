@@ -372,7 +372,7 @@ fn get_incoming_wire_signal(world: &World, pos: &BlockPos) -> u8 {
 }
 
 pub fn update_neighbors_at(world: &Arc<World>, pos: &BlockPos, source_block: &Block) {
-    world.update_block_neighbors_at(pos, source_block, None);
+    world.update_neighbors_at(pos, source_block, None);
 }
 
 fn check_corner_change_at(world: &Arc<World>, pos: &BlockPos) {
@@ -819,7 +819,7 @@ mod tests {
                 None,
             );
 
-        world.update_block_neighbors_at(&source, &Block::REDSTONE_BLOCK, None);
+        world.update_neighbors_at(&source, &Block::REDSTONE_BLOCK, None);
         let events = recorder.0.lock().unwrap().clone();
         assert_eq!(events[0], (BlockPos::new(4, 64, 8), source));
         assert_eq!(

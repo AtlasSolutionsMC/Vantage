@@ -31,12 +31,12 @@ enum TaskHandler {
 }
 
 static TASK_HANDLERS: Registry<TaskHandler> = Registry::new();
-struct TaskIds {
-    by_task: BTreeMap<u32, u32>,
-    by_handler: BTreeMap<u32, u32>,
+struct TaskIds<T> {
+    by_task: BTreeMap<T, u32>,
+    by_handler: BTreeMap<u32, T>,
 }
 
-impl TaskIds {
+impl<T: Copy + Ord> TaskIds<T> {
     const fn new() -> Self {
         Self {
             by_task: BTreeMap::new(),
@@ -44,12 +44,12 @@ impl TaskIds {
         }
     }
 
-    fn insert(&mut self, task_id: u32, handler_id: u32) {
+    fn insert(&mut self, task_id: T, handler_id: u32) {
         self.by_task.insert(task_id, handler_id);
         self.by_handler.insert(handler_id, task_id);
     }
 
-    fn remove_task(&mut self, task_id: u32) -> Option<u32> {
+    fn remove_task(&mut self, task_id: T) -> Option<u32> {
         let handler_id = self.by_task.remove(&task_id)?;
         self.by_handler.remove(&handler_id);
         Some(handler_id)
@@ -62,7 +62,8 @@ impl TaskIds {
     }
 }
 
-static TASK_IDS: Mutex<TaskIds> = Mutex::new(TaskIds::new());
+static TASK_IDS: Mutex<TaskIds<u32>> = Mutex::new(TaskIds::new());
+static REGION_TASK_IDS: Mutex<TaskIds<u64>> = Mutex::new(TaskIds::new());
 
 pub(crate) async fn dispatch(handler_id: u32, server: Server) {
     let Some(handler) = TASK_HANDLERS.get(handler_id) else {
@@ -72,6 +73,10 @@ pub(crate) async fn dispatch(handler_id: u32, server: Server) {
         TaskHandler::Delayed(callback) => {
             TASK_HANDLERS.take(handler_id);
             TASK_IDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_handler(handler_id);
+            REGION_TASK_IDS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove_handler(handler_id);
@@ -171,6 +176,62 @@ pub fn cancel_task(task_id: u32) {
     if let Some(handler_id) = handler_id {
         TASK_HANDLERS.take(handler_id);
     }
+}
+
+/// Schedules a synchronous callback for an exact chunk in a loaded world.
+///
+/// A missing period runs once. A zero period or an unknown world is rejected.
+/// Unloaded chunks defer execution. The callback must return without waiting for
+/// work that requires the current tick to finish.
+pub fn schedule_region_task<F>(
+    world: &str,
+    chunk_x: i32,
+    chunk_z: i32,
+    delay_ticks: u64,
+    period_ticks: Option<u64>,
+    handler: F,
+) -> Option<u64>
+where
+    F: Fn(Server) + Send + Sync + 'static,
+{
+    let handler = if period_ticks.is_some() {
+        let callback: RepeatingHandler = Box::new(move |server| {
+            handler(server);
+            Box::pin(std::future::ready(()))
+        });
+        TaskHandler::Repeating(callback)
+    } else {
+        let callback: DelayedHandler = Box::new(move |server| {
+            handler(server);
+            Box::pin(std::future::ready(()))
+        });
+        TaskHandler::Delayed(Mutex::new(Some(callback)))
+    };
+    let id = TASK_HANDLERS.register(Arc::new(handler));
+    let Some(task_id) =
+        scheduler::schedule_region_task(id, world, chunk_x, chunk_z, delay_ticks, period_ticks)
+    else {
+        TASK_HANDLERS.take(id);
+        return None;
+    };
+    REGION_TASK_IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(task_id, id);
+    Some(task_id)
+}
+
+/// Cancels a region task belonging to this plugin.
+pub fn cancel_region_task(task_id: u64) -> bool {
+    let cancelled = scheduler::cancel_region_task(task_id);
+    let handler_id = REGION_TASK_IDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove_task(task_id);
+    if let Some(handler_id) = handler_id {
+        TASK_HANDLERS.take(handler_id);
+    }
+    cancelled
 }
 
 #[cfg(test)]

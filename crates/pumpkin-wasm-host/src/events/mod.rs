@@ -430,6 +430,24 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_packet_sent,
         set_packet_sent
     );
+
+    fn fail_packet_sent(&mut self, event: Resource<WasmEvent>) -> wasmtime::Result<Result<(), ()>> {
+        let mut handle = self
+            .get_mut(&event)?
+            .take()
+            .ok_or(wasmtime::Error::msg("event resource is empty"))?;
+        let result = handle
+            .write::<pumpkin_core::plugin::events::server::PacketSentEvent>()
+            .map_or(Err(()), |packet| {
+                if packet.player.client.java().is_none() {
+                    return Err(());
+                }
+                packet.forwarding_failed = true;
+                Ok(())
+            });
+        self.get_mut(&event)?.replace(handle);
+        Ok(result)
+    }
     impl_event_getter_setter!(
         pumpkin_core::plugin::events::server::JavaConnectionPacketReceivedEvent,
         get_java_connection_packet_received,

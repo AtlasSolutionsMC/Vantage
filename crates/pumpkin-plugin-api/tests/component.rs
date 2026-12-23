@@ -485,6 +485,29 @@ fn install_sdk_host(linker: &mut Linker<Arc<State>>) {
             },
         )
         .expect("schedule repeating task");
+    scheduler
+        .func_wrap(
+            "schedule-region-task",
+            |store, (id, world, x, z, delay, period): (u32, String, i32, i32, u64, Option<u64>)| {
+                if world == "missing" {
+                    return Ok((None::<u64>,));
+                }
+                assert_eq!((world.as_str(), x, z, delay), ("fixture", -3, 4, 20));
+                let key = if period.is_some() {
+                    "region-repeat"
+                } else {
+                    "region-once"
+                };
+                store.data().ids.lock().expect("ids").insert(key, id);
+                Ok((Some((1u64 << 32) + u64::from(id)),))
+            },
+        )
+        .expect("schedule region task");
+    scheduler
+        .func_wrap("cancel-region-task", |_, (id,): (u64,)| {
+            Ok((id > u64::from(u32::MAX),))
+        })
+        .expect("cancel region task");
     let mut server = interface!("server", "server" => ServerResource);
     server
         .func_wrap(
@@ -785,7 +808,7 @@ async fn sdk_helpers_and_registered_callbacks_run_in_a_component() {
         let request = Val::Record(vec![("input".into(), Val::String("fixture f".into())), ("cursor".into(), Val::U32(9)), ("start".into(), Val::U32(8)), ("remaining".into(), Val::String("f".into()))]);
         suggest.call_concurrent(accessor, &[Val::U32(id("suggestion")), owned::<SenderResource>(accessor), owned::<ServerResource>(accessor), request], &mut result).await.expect("suggestions");
         assert!(matches!(&result[0], Val::Record(fields) if fields[0].1 == Val::U32(8) && fields[1].1 == Val::U32(1)));
-        for key in ["task", "task", "repeating", "repeating"] {
+        for key in ["task", "task", "repeating", "repeating", "region-once", "region-once", "region-repeat", "region-repeat"] {
             task.call_concurrent(accessor, &[Val::U32(id(key)), owned::<ServerResource>(accessor)], &mut []).await.expect("task");
         }
         for (index, hook) in ai.iter().enumerate() {
@@ -803,7 +826,7 @@ async fn sdk_helpers_and_registered_callbacks_run_in_a_component() {
         on_unload.call_concurrent(accessor, &[owned::<ContextResource>(accessor)], &mut result).await.expect("unload");
         assert!(matches!(&result[0], Val::Result(Ok(None))));
     }).await.expect("SDK exercise");
-    assert_eq!(state.cancelled_tasks.load(Ordering::SeqCst), 6);
+    assert_eq!(state.cancelled_tasks.load(Ordering::SeqCst), 9);
     let slots = state.ender_chest_slots.lock().expect("ender chest");
     assert_eq!(slots.len(), 81);
     for (batch, writes) in slots.as_chunks::<27>().0.iter().enumerate() {

@@ -532,7 +532,8 @@ public class PatchBukkitEventFactory {
                     ev.getMaxPlayers(),
                     version,
                     protocolVersion,
-                    null
+                    null,
+                    ""
                 );
             }
             case MAP_INITIALIZE -> {
@@ -3022,9 +3023,10 @@ public class PatchBukkitEventFactory {
             int maxPlayers,
             String version,
             int protocolVersion,
-            org.bukkit.util.CachedServerIcon favicon
+            org.bukkit.util.CachedServerIcon favicon,
+            String hostname
         ) {
-            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon);
+            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon, hostname);
         }
 
         @Override

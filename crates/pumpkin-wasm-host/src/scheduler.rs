@@ -257,6 +257,53 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
 }
 
 impl scheduler::Host for PluginHostState {
+    fn schedule_region_task(
+        &mut self,
+        handler_id: u32,
+        world_name: String,
+        chunk_x: i32,
+        chunk_z: i32,
+        delay: u64,
+        period: Option<u64>,
+    ) -> wasmtime::Result<Option<u64>> {
+        use pumpkin_core::server::region_tasks::RegionTaskTarget;
+        let Some(plugin) = self.plugin.as_ref().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+        let Some(server) = self.server.as_ref() else {
+            return Ok(None);
+        };
+
+        if period == Some(0) {
+            return Ok(None);
+        }
+        let Some(world) = server
+            .get_world_by_name(&world_name)
+            .and_then(|world| world.region_domain_id())
+        else {
+            return Ok(None);
+        };
+        let Some(tick) = server.region_tasks.current_tick().checked_add(delay) else {
+            return Ok(None);
+        };
+        Ok(plugin.region_tasks.schedule(
+            &plugin,
+            server,
+            handler_id,
+            RegionTaskTarget::new(world, chunk_x, chunk_z),
+            tick,
+            period,
+        ))
+    }
+
+    fn cancel_region_task(&mut self, task_id: u64) -> wasmtime::Result<bool> {
+        Ok(self
+            .plugin
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|plugin| plugin.region_tasks.cancel(task_id)))
+    }
+
     fn schedule_delayed_task(&mut self, handler_id: u32, delay: u64) -> wasmtime::Result<u32> {
         let plugin = self
             .plugin
@@ -303,5 +350,145 @@ impl scheduler::Host for PluginHostState {
             .ok_or_else(|| wasmtime::Error::msg("Plugin not found"))?;
         plugin.task_scheduler.cancel_task(task_id);
         Ok(())
+    }
+}
+
+/// Tracks region tasks for one plugin instance.
+#[derive(Default)]
+pub struct RegionTasks {
+    state: Mutex<RegionTaskState>,
+}
+
+#[derive(Default)]
+struct RegionTaskState {
+    disabled: bool,
+    registration: Option<(
+        Weak<Server>,
+        pumpkin_core::server::region_tasks::RegionTaskOwner,
+    )>,
+}
+
+impl RegionTasks {
+    fn schedule(
+        &self,
+        plugin: &Arc<WasmPlugin>,
+        server: &Arc<Server>,
+        handler_id: u32,
+        target: pumpkin_core::server::region_tasks::RegionTaskTarget,
+        tick: u64,
+        period: Option<u64>,
+    ) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.disabled {
+            return None;
+        }
+        if state.registration.is_none() {
+            let handler = Arc::new(WasmRegionHandler(Arc::downgrade(plugin)));
+            let owner = server.region_tasks.register_handler(handler)?;
+            state.registration = Some((Arc::downgrade(server), owner));
+        }
+        let owner = state.registration.as_ref()?.1;
+        server.region_tasks.schedule(
+            owner,
+            target,
+            tick,
+            period,
+            handler_id.to_le_bytes().to_vec(),
+        )
+    }
+
+    fn cancel(&self, task_id: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.registration.as_ref().is_some_and(|(server, owner)| {
+            server
+                .upgrade()
+                .is_some_and(|server| server.region_tasks.cancel(*owner, task_id))
+        })
+    }
+
+    /// Stops admission and removes all tasks for this plugin instance.
+    pub fn disable(&self) {
+        let registration = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.disabled = true;
+            state.registration.take()
+        };
+        if let Some((server, owner)) = registration
+            && let Some(server) = server.upgrade()
+        {
+            server.region_tasks.unregister_handler(owner);
+        }
+    }
+}
+
+struct WasmRegionHandler(Weak<WasmPlugin>);
+
+impl pumpkin_core::server::region_tasks::RegionTaskHandler for WasmRegionHandler {
+    fn run(
+        &self,
+        world: &Arc<pumpkin_core::world::World>,
+        task: &pumpkin_core::server::region_tasks::RegionTask,
+    ) {
+        let _ = self.try_run(world, task);
+    }
+
+    fn try_run(
+        &self,
+        world: &Arc<pumpkin_core::world::World>,
+        task: &pumpkin_core::server::region_tasks::RegionTask,
+    ) -> bool {
+        let (Some(plugin), Some(server), Ok(bytes)) = (
+            self.0.upgrade(),
+            world.server.upgrade(),
+            <[u8; 4]>::try_from(task.payload.as_slice()),
+        ) else {
+            return true;
+        };
+        let handler_id = u32::from_le_bytes(bytes);
+        let instance = Arc::clone(&plugin.plugin_instance);
+        let callback_server = Arc::clone(&server);
+        let run = plugin.store.try_call_guest(move |mut guest| {
+            Box::pin(async move {
+                let exports = crate::runtime::guest_exports::<crate::Plugin>(&instance)?;
+                let (resource, rep) = guest.with(|mut store| {
+                    let resource = store.data_mut().add(callback_server)?;
+                    let rep = resource.rep();
+                    Ok::<_, wasmtime::Error>((resource, rep))
+                })?;
+                let result = exports
+                    .call_handle_task(&mut guest, handler_id, resource)
+                    .await;
+                guest.with(|mut store| {
+                    let _ = store
+                        .data_mut()
+                        .resource_table
+                        .delete::<Arc<Server>>(wasmtime::component::Resource::new_own(rep));
+                });
+                result
+            })
+        });
+        // The tick owns the chunk pin until the guest callback has returned.
+        let result = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| server.runtime.block_on(run))
+        } else {
+            server.runtime.block_on(run)
+        };
+        match result {
+            Ok(Some(())) => true,
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(handler_id, %error, "Wasm region task failed");
+                true
+            }
+        }
     }
 }

@@ -33,6 +33,8 @@ pub struct PacketSentEvent {
     pub payload: Bytes,
     pub packet: Arc<dyn std::any::Any + Send + Sync>,
     pub extra_packets: Vec<(i32, Bytes)>,
+    /// A forwarding bridge failed before the writer could send the packet.
+    pub forwarding_failed: bool,
 }
 
 impl PacketSentEvent {
@@ -48,6 +50,7 @@ impl PacketSentEvent {
             payload,
             packet,
             extra_packets: Vec::new(),
+            forwarding_failed: false,
             cancelled: false,
         }
     }

@@ -1945,3 +1945,25 @@ fn driver_failure(state: DriverState) -> Option<Arc<DriverError>> {
         _ => None,
     }
 }
+
+#[tokio::test]
+async fn nonblocking_root_admission_defers_until_the_current_chain_releases() {
+    let policy = LegacySyncReentry::new();
+    let store = legacy_store(test_store(), &policy).await;
+    let root = policy.acquire_root().await.expect("root admission");
+    let blocked = store
+        .try_call_guest(|_| Box::pin(async { Ok(42) }))
+        .await
+        .expect("try call");
+    assert!(blocked.is_none());
+    drop(root);
+    let admitted = store
+        .try_call_guest(|_| Box::pin(async { Ok(42) }))
+        .await
+        .expect("try call");
+    assert_eq!(admitted, Some(42));
+    store
+        .shutdown(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect("shutdown");
+}

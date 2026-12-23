@@ -16,10 +16,10 @@ use pumpkin_util::math::vector2::Vector2;
 use rustc_hash::FxBuildHasher;
 use slotmap::Key;
 use std::cmp::{Ordering, max};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::mem::swap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
@@ -74,6 +74,8 @@ pub struct GenerationSchedule {
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
+    task_chunk_pins: Arc<Mutex<rustc_hash::FxHashMap<Vector2<i32>, usize>>>,
+    deferred_results: VecDeque<(ChunkPos, RecvChunk)>,
     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
     chunk_map: HashMap<ChunkPos, ChunkHolder>,
     unload_chunks: HashSetType<ChunkPos>,
@@ -176,6 +178,8 @@ impl GenerationSchedule {
                     last_high_priority: Vec::new(),
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
+                    task_chunk_pins: level_sched.task_chunk_pins.clone(),
+                    deferred_results: VecDeque::new(),
                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
                     unload_chunks: HashSetType::default(),
                     waiting_for_chunks: HashSetType::default(),
@@ -952,6 +956,22 @@ impl GenerationSchedule {
         }
     }
 
+    fn take_unload_candidate(&mut self, pos: ChunkPos) -> Option<ChunkHolder> {
+        let holder = self.chunk_map.remove(&pos)?;
+        if holder.target_stage != StagedChunkEnum::None
+            || holder.dependency_stage != StagedChunkEnum::None
+        {
+            self.chunk_map.insert(pos, holder);
+            return None;
+        }
+        if !holder.occupied.is_null() {
+            self.chunk_map.insert(pos, holder);
+            self.unload_chunks.insert(pos);
+            return None;
+        }
+        Some(holder)
+    }
+
     fn process_unload_queue(&mut self, level: &Level) {
         if self.unload_chunks.is_empty() {
             return;
@@ -964,16 +984,16 @@ impl GenerationSchedule {
         let mut chunks = Vec::with_capacity(unload_chunks.len());
         let mut clean = Vec::new();
         for pos in unload_chunks {
-            let Some(mut holder) = self.chunk_map.remove(&pos) else {
+            let Some(mut holder) = self.take_unload_candidate(pos) else {
                 continue;
             };
-            if holder.target_stage != StagedChunkEnum::None
-                || holder.dependency_stage != StagedChunkEnum::None
-            {
-                self.chunk_map.insert(pos, holder);
-                continue;
-            }
-            if !holder.occupied.is_null() {
+
+            // Keep task pins and unpublication atomic.
+            let task_pins = level
+                .task_chunk_pins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if task_pins.contains_key(&pos) {
                 self.chunk_map.insert(pos, holder);
                 self.unload_chunks.insert(pos);
                 continue;
@@ -981,16 +1001,8 @@ impl GenerationSchedule {
 
             // Keep the reservation check and unpublication atomic without
             // changing the order of task cleanup and the unload notification.
-            let finishing = holder.public.then(|| {
-                level
-                    .finishing_veins
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            if finishing
-                .as_ref()
-                .is_some_and(|reserved| reserved.contains(&pos))
-            {
+            let finishing = holder.public.then(|| level.unload_gate());
+            if finishing.as_ref().is_some_and(|gate| gate.defers(pos)) {
                 self.chunk_map.insert(pos, holder);
                 self.unload_chunks.insert(pos);
                 continue;
@@ -1023,6 +1035,7 @@ impl GenerationSchedule {
                 holder.public = false;
             }
             drop(finishing);
+            drop(task_pins);
 
             if let Some(chunk) = holder.chunk {
                 let dirty = match &chunk {
@@ -1236,6 +1249,27 @@ impl GenerationSchedule {
                 self.drop_node(*task);
                 *task = NodeKey::null();
             }
+        }
+    }
+
+    fn accept_chunk(&mut self, pos: ChunkPos, data: RecvChunk) {
+        let pins = Arc::clone(&self.task_chunk_pins);
+        let pins = pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A result can replace a published chunk, so defer it while a task holds that chunk.
+        let pinned = match &data {
+            RecvChunk::IO(_) => pins.contains_key(&pos),
+            RecvChunk::Generation(cache) if !pins.is_empty() => (0..cache.size).any(|dx| {
+                (0..cache.size)
+                    .any(|dz| pins.contains_key(&ChunkPos::new(cache.x + dx, cache.z + dz)))
+            }),
+            _ => false,
+        };
+        if pinned {
+            self.deferred_results.push_back((pos, data));
+        } else {
+            self.receive_chunk(pos, data);
         }
     }
 
@@ -1593,6 +1627,10 @@ impl GenerationSchedule {
                 break;
             }
 
+            for (pos, data) in std::mem::take(&mut self.deferred_results) {
+                self.accept_chunk(pos, data);
+            }
+
             // 1. Get latest world state (player moves, etc)
             if self.resort_work(self.send_level.get()) {
                 self.check_waiting_tasks();
@@ -1618,7 +1656,7 @@ impl GenerationSchedule {
 
             // 2. Process all pending chunk results from workers
             while let Ok((pos, data)) = self.recv_chunk.try_recv() {
-                self.receive_chunk(pos, data);
+                self.accept_chunk(pos, data);
             }
 
             // 3. Re-sort if world state changed or new tasks added
@@ -1633,7 +1671,7 @@ impl GenerationSchedule {
                 // Drain completed tasks before popping so newly unlocked higher-stage tasks
                 // for closer chunks enter the priority queue immediately.
                 while let Ok((pos, data)) = self.recv_chunk.try_recv() {
-                    self.receive_chunk(pos, data);
+                    self.accept_chunk(pos, data);
                     if self.resort_work(self.send_level.get()) {
                         self.check_waiting_tasks();
                         self.queue_dirty = true;
@@ -1894,7 +1932,7 @@ impl GenerationSchedule {
                 if self.running_task_count > 0 {
                     match self.recv_chunk.recv_timeout(Duration::from_millis(5)) {
                         Ok((pos, data)) => {
-                            self.receive_chunk(pos, data);
+                            self.accept_chunk(pos, data);
                             if self.resort_work(self.send_level.get()) {
                                 self.check_waiting_tasks();
                             }
@@ -1961,7 +1999,7 @@ impl GenerationSchedule {
                 // Wait for an in-flight worker to finish instead of busy-spinning.
                 match self.recv_chunk.recv_timeout(Duration::from_millis(5)) {
                     Ok((pos, data)) => {
-                        self.receive_chunk(pos, data);
+                        self.accept_chunk(pos, data);
                         if self.resort_work(self.send_level.get()) {
                             self.check_waiting_tasks();
                         }
@@ -1986,8 +2024,11 @@ impl GenerationSchedule {
         let mut wait_iterations = 0;
         let max_wait_iterations = 100; // 5 seconds max wait
         while self.running_task_count > 0 && wait_iterations < max_wait_iterations {
+            for (pos, data) in std::mem::take(&mut self.deferred_results) {
+                self.accept_chunk(pos, data);
+            }
             if let Ok((pos, data)) = self.recv_chunk.try_recv() {
-                self.receive_chunk(pos, data);
+                self.accept_chunk(pos, data);
                 wait_iterations = 0;
             } else {
                 wait_iterations += 1;

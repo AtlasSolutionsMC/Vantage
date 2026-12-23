@@ -1583,6 +1583,7 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        crate::entity::ai::test_support::enable_chunk_ticks(&world, Vector2::new(0, 0));
         let mut inventories = Vec::new();
         for (x, block) in [(4, &Block::DISPENSER), (10, &Block::DROPPER)] {
             let pos = BlockPos::new(x, 64, 8);

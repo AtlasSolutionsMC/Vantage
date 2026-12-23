@@ -176,6 +176,7 @@ impl PluginRuntime {
             binding_language,
             store,
             task_scheduler: Arc::clone(&self.task_scheduler),
+            region_tasks: crate::scheduler::RegionTasks::default(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -263,6 +264,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
             binding_language: Some("native-wit".to_string()),
             store,
             task_scheduler,
+            region_tasks: crate::scheduler::RegionTasks::default(),
         });
         let weak_plugin = Arc::downgrade(&wasm_plugin);
         wasm_plugin
@@ -568,6 +570,7 @@ pub async fn on_unload(
 
     if let Some(plugin) = loaded_plugin {
         plugin.task_scheduler.disable_plugin(&plugin);
+        plugin.region_tasks.disable();
     }
 
     let plugin_instance = wasm_plugin.plugin_instance.clone();

@@ -25,12 +25,13 @@ public class ProtocolPluginsLoadTest {
     private static final String PROTOCOLLIB_URL =
             "https://repo1.maven.org/maven2/net/dmulloy2/ProtocolLib/5.4.0/ProtocolLib-5.4.0.jar";
     private static final String PACKETEVENTS_URL =
-            "https://github.com/retrooper/packetevents/releases/download/v2.14.0/packetevents-spigot-2.14.0.jar";
+            "https://github.com/retrooper/packetevents/releases/download/v2.15.1/packetevents-spigot-2.15.1.jar";
 
     private static Path testPluginsDir;
 
     @BeforeAll
     public static void setUp() throws Exception {
+        org.patchbukkit.bootstrap.TestPluginConfiguration.install(false);
         HeadlessPaperServer.boot(root);
 
         testPluginsDir = Path.of("build", "test-plugins");
@@ -49,7 +50,7 @@ public class ProtocolPluginsLoadTest {
 
     @Test
     public void testLoadPacketEvents() throws Exception {
-        File jarFile = ensurePluginJar("PacketEvents.jar", PACKETEVENTS_URL);
+        File jarFile = ensurePluginJar("PacketEvents-2.15.1.jar", PACKETEVENTS_URL);
         assertTrue(jarFile.exists(), "PacketEvents jar must exist");
 
         Plugin plugin = Bukkit.getPluginManager().loadPlugin(jarFile);
@@ -82,7 +83,7 @@ public class ProtocolPluginsLoadTest {
 
     @Test
     public void testLoadGrimAC() throws Exception {
-        File grimFile = ensurePluginJar("GrimAC.jar", "https://cdn.modrinth.com/data/LJNGWSvH/versions/nKI7MWZj/grimac-bukkit-2.3.74-f5bbe9c.jar");
+        File grimFile = ensurePluginJar("GrimAC-2.3.75-6cedb68.jar", "https://cdn.modrinth.com/data/LJNGWSvH/versions/Fmf3w1G6/grimac-bukkit-2.3.75-6cedb68.jar");
         assertTrue(grimFile.exists(), "GrimAC jar must exist");
 
         Plugin plugin = Bukkit.getPluginManager().loadPlugin(grimFile);
@@ -242,7 +243,7 @@ public class ProtocolPluginsLoadTest {
     public void testPolarLoaderPatternClassCast() throws Exception {
         Plugin plugin = Bukkit.getPluginManager().getPlugin("GrimAC");
         if (plugin == null) {
-            File grimFile = ensurePluginJar("GrimAC.jar", "https://cdn.modrinth.com/data/LJNGWSvH/versions/nKI7MWZj/grimac-bukkit-2.3.74-f5bbe9c.jar");
+            File grimFile = ensurePluginJar("GrimAC-2.3.75-6cedb68.jar", "https://cdn.modrinth.com/data/LJNGWSvH/versions/Fmf3w1G6/grimac-bukkit-2.3.75-6cedb68.jar");
             plugin = Bukkit.getPluginManager().loadPlugin(grimFile);
         }
         assertNotNull(plugin, "GrimAC plugin must load successfully");

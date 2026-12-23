@@ -373,6 +373,7 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), chunk.clone());
+        test_support::enable_chunk_ticks(&world, Vector2::new(0, 0));
         let pos = BlockPos::new(8, 64, 8);
         let props = ComparatorLikeProperties {
             facing: HorizontalFacing::North,
