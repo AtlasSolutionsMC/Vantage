@@ -60,6 +60,7 @@ pub mod sculk_sensor;
 pub mod sculk_shrieker;
 pub mod shelf;
 pub mod skull;
+pub(crate) mod spawn_data;
 pub mod structure_block;
 pub mod test_block;
 pub mod test_instance_block;
@@ -151,10 +152,17 @@ pub trait BlockEntity: Any + Send + Sync {
     /// Copies the block entity's state on the item stack dropped for it.
     fn collect_item_components(&self, _stack: &mut ItemStack) {}
 
+    fn is_loot_item(&self, block: &Block, stack: &ItemStack) -> bool {
+        Block::from_item_id(stack.item.id) == Some(block)
+    }
+
     /// Copies components onto a loot-table block drop, with the mining tool when available.
     fn collect_loot_components(&self, stack: &mut ItemStack, _tool: Option<&ItemStack>) {
         self.collect_item_components(stack);
     }
+
+    /// Components included even when picking without block entity data.
+    fn collect_clone_item_components(&self, _stack: &mut ItemStack) {}
 
     /// Copies all implicit components onto a Creative Ctrl+Pick Block item stack (`BlockEntity.collectComponents`).
     fn collect_pick_item_components(&self, stack: &mut ItemStack) {
@@ -895,6 +903,8 @@ mod test {
             "calibrated_sculk_sensor",
             "sculk_shrieker",
             "shulker_box",
+            "sign",
+            "hanging_sign",
             "piston",
         ];
         let pos = BlockPos::new(0, 64, 0);

@@ -33,6 +33,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:ban_ip_rejects_simulated_players" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/ban_ip_rejects_simulated_players.json"
         )),
+        "pumpkin:banner_placement_and_drops" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/banner_placement_and_drops.json"
+        )),
         "pumpkin:barrel_and_trapped_chest_store_items" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/barrel_and_trapped_chest_store_items.json"
         )),
@@ -245,6 +248,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:end_portal_frame_and_respawn_anchor_comparators" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/end_portal_frame_and_respawn_anchor_comparators.json"
+        )),
+        "pumpkin:end_portal_frame_ring" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/end_portal_frame_ring.json"
         )),
         "pumpkin:falling_concrete_powder_and_anvil_land" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/falling_concrete_powder_and_anvil_land.json"
@@ -777,6 +783,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:simulated_player_slot_change_stops_item_use" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/simulated_player_slot_change_stops_item_use.json"
         )),
+        "pumpkin:skull_placement_and_power" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/skull_placement_and_power.json"
+        )),
         "pumpkin:slab_placement_follows_the_click" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/slab_placement_follows_the_click.json"
         )),
@@ -821,6 +830,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:snow_golem_snow_trail_support" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/snow_golem_snow_trail_support.json"
+        )),
+        "pumpkin:spawner_egg_and_mining" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/spawner_egg_and_mining.json"
         )),
         "pumpkin:sponge_absorbs_multi_block_water_pool" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/sponge_absorbs_multi_block_water_pool.json"
@@ -1006,6 +1018,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:auto_command_block_executes_without_redstone",
         "pumpkin:bamboo_crimson_warped_doors_redstone",
         "pumpkin:ban_ip_rejects_simulated_players",
+        "pumpkin:banner_placement_and_drops",
         "pumpkin:barrel_and_trapped_chest_store_items",
         "pumpkin:beacon_payment",
         "pumpkin:birch_and_jungle_doors_redstone",
@@ -1077,6 +1090,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:dropper_drops_bucket_as_item_entity",
         "pumpkin:dropper_transfers_into_hopper_and_barrel",
         "pumpkin:end_portal_frame_and_respawn_anchor_comparators",
+        "pumpkin:end_portal_frame_ring",
         "pumpkin:falling_concrete_powder_and_anvil_land",
         "pumpkin:falling_gravel_and_red_sand_land",
         "pumpkin:falling_sand_lands",
@@ -1254,6 +1268,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:simulated_player_is_ephemeral",
         "pumpkin:simulated_player_lifecycle",
         "pumpkin:simulated_player_slot_change_stops_item_use",
+        "pumpkin:skull_placement_and_power",
         "pumpkin:slab_placement_follows_the_click",
         "pumpkin:sleep_skips_daytime_thunderstorm",
         "pumpkin:sleeper_wakes_at_daytime",
@@ -1269,6 +1284,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:snow_golem_pattern_spawns",
         "pumpkin:snow_golem_shearing_leash_and_snow_formation",
         "pumpkin:snow_golem_snow_trail_support",
+        "pumpkin:spawner_egg_and_mining",
         "pumpkin:sponge_absorbs_multi_block_water_pool",
         "pumpkin:sponge_absorbs_water",
         "pumpkin:sponge_does_not_absorb_lava",

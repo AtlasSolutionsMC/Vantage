@@ -482,3 +482,187 @@ pub(super) async fn test_suspicious_blocks_break_when_they_land(
         .then_succeed();
     Ok(())
 }
+
+pub(super) async fn test_banner_placement_and_drops(test: GameTestContext) -> GameTestResult<()> {
+    use crate::entity::{EntityBase, mob::raider::create_ominous_banner};
+    use pumpkin_data::block_properties::BannerProperties;
+    use pumpkin_world::world::BlockFlags;
+
+    test.set_dimensions(7, 4, 7).await?;
+    test.build_floor(7, 7, &Block::STONE).await?;
+    let placer = Placer::spawn(&test).await?;
+    let world = server_world(&test)?;
+    let center = BlockPos::new(3, 1, 3);
+    let pos = test.absolute_pos(&center);
+    let player = placer.player.get_entity();
+    for rotation in 0..16 {
+        player.set_rotation(f32::from(rotation) * 22.5 - 180.0, 0.0);
+        placer.place(&test, &Block::RED_BANNER, center.down(), Face::Up, 1.0)?;
+        let state = world.get_block_state_id(&pos);
+        test.assert_true(
+            state.to_block() == &Block::RED_BANNER
+                && BannerProperties::from_state_id(state).rotation == rotation,
+            format!("Wrong standing banner rotation at segment {rotation}"),
+        )?;
+        test.set_block_default(&center, &Block::AIR).await?;
+    }
+
+    // South has no support. The wall state on the east support must win before DOWN.
+    player.set_rotation(0.0, 25.0);
+    let support = pos.add(1, 0, 0);
+    world.set_block_state(
+        &support,
+        Block::STONE.default_state.id,
+        BlockFlags::NOTIFY_ALL,
+    );
+    test.set_block_default(&center, &Block::SHORT_GRASS).await?;
+    let banner = create_ominous_banner();
+    let context = BlockPlaceContext {
+        clicked_pos: pos,
+        clicked_face: BlockDirection::Up,
+        cursor_pos: Vector3::new(0.5, 0.5, 0.5),
+    };
+    let placed = placer.server.block_registry.place_block(
+        &placer.player,
+        &Block::WHITE_BANNER,
+        &placer.server,
+        &context,
+        &banner,
+    );
+    test.assert_true(
+        matches!(placed, Ok(Some(_))) && world.get_block(&pos) == &Block::WHITE_WALL_BANNER,
+        "Banner did not attach to the available wall",
+    )?;
+    world.set_block_state(
+        &support,
+        Block::AIR.default_state.id,
+        BlockFlags::NOTIFY_ALL,
+    );
+    test.assert_true(
+        world.get_block_state(&pos).is_air(),
+        "Unsupported wall banner remained",
+    )?;
+    test.assert_true(
+        world
+            .get_nearby_entities(pos.to_centered_f64(), 1.0)
+            .values()
+            .any(|entity| {
+                entity.get_item_entity().is_some_and(|item| {
+                    item.get_item_stack()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .are_equal(&banner)
+                })
+            }),
+        "Wall banner lost its ominous components on support removal",
+    )?;
+    test.succeed();
+    Ok(())
+}
+
+pub(super) async fn test_end_portal_frame_ring(test: GameTestContext) -> GameTestResult<()> {
+    use pumpkin_data::block_properties::EndPortalFrameLikeProperties;
+    use pumpkin_util::Hand;
+
+    test.set_dimensions(7, 4, 7).await?;
+    test.build_floor(7, 7, &Block::STONE).await?;
+    let player = test
+        .spawn_simulated_player("Portal", Vector3::new(2.5, 1., 0.5), GameMode::Survival)
+        .await?;
+    player.set_held_item(Hand::Right, ItemStack::new(2, &Item::ENDER_EYE))?;
+    let center = BlockPos::new(3, 1, 3);
+    let last = BlockPos::new(2, 1, 1);
+    let frame = &Block::END_PORTAL_FRAME;
+    for side in BlockDirection::horizontal() {
+        let outward = side.to_offset();
+        let facing = absolute_facing(&test, center.offset(outward), center)
+            .ok_or_else(|| test.fail("missing frame direction"))?;
+        for offset in -1..=1 {
+            let pos = center
+                .offset_dir(outward, 2)
+                .offset_dir(side.rotate_clockwise().to_offset(), offset);
+            let mut props = EndPortalFrameLikeProperties::default(frame);
+            props.facing = facing;
+            props.eye = pos != last;
+            test.set_block(&pos, props.to_state_id(frame)).await?;
+        }
+    }
+    // An extra corner frame must not make the last frame look like the middle of a side.
+    test.set_block_default(&BlockPos::new(1, 1, 1), frame)
+        .await?;
+    test.set_block_default(&center, &Block::DIRT).await?;
+    player.use_block(&test.absolute_pos(&last), Hand::Right)?;
+    test.assert_true(
+        player.inventory_count(&Item::ENDER_EYE) == 1,
+        "expected one eye to be consumed",
+    )?;
+    for x in -1..=1 {
+        for z in -1..=1 {
+            test.assert_block_present(&center.add(x, 0, z), &Block::END_PORTAL)
+                .await?;
+        }
+    }
+    test.assert_item_entity_present("minecraft:dirt", &center, 2.)
+        .await?;
+    test.succeed();
+    Ok(())
+}
+
+pub(super) async fn test_skull_placement_and_power(test: GameTestContext) -> GameTestResult<()> {
+    use crate::entity::EntityBase;
+    use pumpkin_data::block_properties::{
+        SkeletonSkullLikeProperties, SkeletonWallSkullLikeProperties,
+    };
+    use pumpkin_world::world::BlockFlags;
+
+    test.set_dimensions(7, 4, 7).await?;
+    test.build_floor(7, 7, &Block::STONE).await?;
+    let placer = Placer::spawn(&test).await?;
+    let world = server_world(&test)?;
+    let center = BlockPos::new(3, 1, 3);
+    let pos = test.absolute_pos(&center);
+    let player = placer.player.get_entity();
+    for rotation in 0..16 {
+        player.set_rotation(f32::from(rotation) * 22.5, 0.0);
+        placer.place(&test, &Block::DRAGON_HEAD, center.down(), Face::Up, 1.0)?;
+        let state = world.get_block_state_id(&pos);
+        test.assert_true(
+            state.to_block() == &Block::DRAGON_HEAD
+                && SkeletonSkullLikeProperties::from_state_id(state).rotation == rotation,
+            format!("Wrong dragon head rotation at segment {rotation}"),
+        )?;
+        test.set_block_default(&center, &Block::AIR).await?;
+    }
+
+    // Looking south and down, a later horizontal support still beats the floor.
+    player.set_rotation(0.0, 25.0);
+    let support = pos.add(1, 0, 0);
+    world.set_block_state(
+        &support,
+        Block::REDSTONE_BLOCK.default_state.id,
+        BlockFlags::NOTIFY_ALL,
+    );
+    test.set_block_default(&center, &Block::SHORT_GRASS).await?;
+    placer.place(&test, &Block::PIGLIN_HEAD, center, Face::Up, 0.5)?;
+    let state = world.get_block_state_id(&pos);
+    test.assert_true(
+        state.to_block() == &Block::PIGLIN_WALL_HEAD
+            && SkeletonWallSkullLikeProperties::from_state_id(state).facing
+                == HorizontalFacing::West
+            && SkeletonWallSkullLikeProperties::from_state_id(state).powered,
+        "Piglin head did not attach to the powered support",
+    )?;
+    world.set_block_state(
+        &support,
+        Block::AIR.default_state.id,
+        BlockFlags::NOTIFY_ALL,
+    );
+    let state = world.get_block_state_id(&pos);
+    test.assert_true(
+        state.to_block() == &Block::PIGLIN_WALL_HEAD
+            && !SkeletonWallSkullLikeProperties::from_state_id(state).powered,
+        "Wall head must survive support removal and lose power",
+    )?;
+    test.succeed();
+    Ok(())
+}
