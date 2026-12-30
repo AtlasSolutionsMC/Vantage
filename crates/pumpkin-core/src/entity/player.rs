@@ -4048,10 +4048,7 @@ impl Player {
 
         self.try_bedrock_spawn();
         self.tick_counter.fetch_add(1, Ordering::Relaxed);
-        self.living_entity
-            .entity
-            .tick_count
-            .fetch_add(1, Ordering::Relaxed);
+        self.living_entity.entity.common_tick();
         if let Some(sleeping_since) = self.sleeping_since.load() {
             if self.is_sleeping() {
                 self.sleeping_since.store(Some(
@@ -10247,7 +10244,7 @@ impl EntityBase for Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invulnerable
-            && !self.get_entity().invulnerable.load(Ordering::Relaxed)
+            && !self.get_entity().is_invulnerable()
             && self.can_be_seen_by_anyone()
     }
 

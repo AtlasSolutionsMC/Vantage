@@ -2203,7 +2203,7 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn is_invulnerable_to_piercing_weapon(&self) -> bool {
-        self.get_entity().invulnerable.load(Ordering::Relaxed)
+        self.get_entity().is_invulnerable()
     }
 
     fn mob_max_up_step(&self) -> Option<f32> {

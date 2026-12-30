@@ -190,9 +190,9 @@ fn convert_common(from: &dyn Mob, to: &dyn Mob, params: ConversionParams) {
     to_entity.set_custom_name_visible(from_entity.custom_name_visible.load(Relaxed));
     to_entity.set_on_fire(from_entity.is_on_fire());
     to_entity.set_invulnerable(from_entity.invulnerable.load(Relaxed));
-    to_living
-        .hurt_cooldown
-        .store(from_living.hurt_cooldown.load(Relaxed), Relaxed);
+    to_entity
+        .invulnerable_time
+        .store(from_entity.invulnerable_time.load(Relaxed), Relaxed);
     to_entity.set_has_no_gravity(from_entity.has_no_gravity.load(Relaxed));
     to_entity
         .portal_cooldown

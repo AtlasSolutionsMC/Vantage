@@ -4454,6 +4454,7 @@ impl LivingEntity {
 
         // Fresh damage cooldown, as on a new vanilla player
         self.hurt_cooldown.store(0, Relaxed);
+        self.entity.invulnerable_time.store(0, Relaxed);
         self.last_damage_taken.store(0f32);
 
         self.entity.portal_cooldown.store(0, Relaxed);
@@ -4524,10 +4525,6 @@ impl LivingEntity {
         // Avoid persisting a lethal fall distance when the entity is dead to prevent death loops
         if self.dead.load(Relaxed) {
             nbt.put_double("fall_distance", 0.0);
-        }
-        let invulnerable_time = self.hurt_cooldown.load(Relaxed);
-        if invulnerable_time > 0 {
-            nbt.put_int("invulnerable_time", invulnerable_time);
         }
         nbt.put("Health", NbtTag::Float(self.health.load()));
         nbt.put_short("DeathTime", i16::from(self.death_time.load(Relaxed)));
@@ -4659,9 +4656,6 @@ impl LivingEntity {
         if self.dead.load(Relaxed) {
             self.entity.fall_distance.store(0.0);
         }
-        self.hurt_cooldown
-            .store(nbt.get_int("invulnerable_time").unwrap_or(0), Relaxed);
-
         self.absorption
             .store(nbt.get_numeric_float("AbsorptionAmount").unwrap_or(0.0));
 

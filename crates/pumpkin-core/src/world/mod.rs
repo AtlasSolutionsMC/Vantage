@@ -244,7 +244,7 @@ fn bedrock_chest_block_actor(state_id: BlockStateId, position: BlockPos) -> Opti
 
 fn tick_entity(entity: &dyn EntityBase, server: &Server) {
     let base = entity.get_entity();
-    base.tick_count.fetch_add(1, Relaxed);
+    base.common_tick();
     // Vanilla `rideTick`: a rider starts its tick without motion.
     if base.has_vehicle() {
         base.velocity.store(Vector3::default());

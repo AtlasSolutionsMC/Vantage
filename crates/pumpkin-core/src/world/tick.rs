@@ -1470,7 +1470,7 @@ impl World {
     fn discard_peaceful_tick(&self, entity: &dyn EntityBase) {
         if self.discard_entity(entity) {
             let base = entity.get_entity();
-            base.tick_count.fetch_add(1, Relaxed);
+            base.common_tick();
             base.tick_leash(entity);
             base.remove_leash();
         }

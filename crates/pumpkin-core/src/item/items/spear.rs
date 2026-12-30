@@ -723,7 +723,7 @@ impl SpearItem {
         if entity.entity_id == user.get_entity().entity_id
             || entity.is_removed()
             || target.get_mob().map_or_else(
-                || entity.invulnerable.load(Ordering::Relaxed),
+                || entity.is_invulnerable(),
                 Mob::is_invulnerable_to_piercing_weapon,
             )
             || target.is_spectator()
