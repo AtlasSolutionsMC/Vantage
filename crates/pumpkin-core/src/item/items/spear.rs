@@ -83,10 +83,7 @@ impl ItemBehaviour for SpearItem {
             return;
         };
 
-        let tps = f64::from(server.basic_config.tps);
-        let attack_delay = tps / Self::attack_speed(player, stack);
-        let elapsed = f64::from(player.last_attacked_ticks.load(Ordering::Acquire));
-        if elapsed + 5.0 < attack_delay {
+        if player.get_attack_cooldown_progress(5.0, Self::attack_speed(player, stack)) < 1.0 {
             return;
         }
 
@@ -190,12 +187,10 @@ impl SpearItem {
         let mut base_damage = base_damage;
         let mut magic_boost = Self::enchantment_damage(stack, target_entity) as f32;
         if !Self::is_using_hand(player, hand) {
-            let tps = f64::from(server.basic_config.tps);
             let charge =
-                player.get_attack_cooldown_progress(tps, 0.5, Self::attack_speed(player, stack))
-                    as f32;
+                player.get_attack_cooldown_progress(0.5, Self::attack_speed(player, stack));
             magic_boost *= charge;
-            base_damage *= charge.mul_add(charge * 0.8, 0.2);
+            base_damage *= 0.2 + charge * charge * 0.8;
         }
 
         let total_damage = if effects.damage {

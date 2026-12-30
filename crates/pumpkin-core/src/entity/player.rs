@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, Or
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::enchantment::EnchantmentHelper;
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::passive::abstract_horse::player_jump_pending_scale;
 use crate::plugin::api::events::enchantment::{EnchantItemEvent, PrepareItemEnchantEvent};
@@ -297,7 +298,7 @@ use pumpkin_data::HorizontalFacingExt;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageScaling;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::{AttributeModifiersImpl, EnchantmentsImpl, Operation};
+use pumpkin_data::data_component_impl::EnchantmentsImpl;
 use pumpkin_data::data_component_impl::{
     EquipmentSlot, EquippableImpl, GliderImpl, ToolImpl, WeaponImpl,
 };
@@ -2012,44 +2013,20 @@ impl Player {
             self.living_entity
                 .get_attribute_value(&Attributes::ATTACK_DAMAGE)
         };
-        let base_attack_speed = 4.0;
-
-        let mut damage_multiplier = 1.0;
-        let mut add_speed = 0.0;
+        let attack_speed = self
+            .living_entity
+            .get_attribute_value(&Attributes::ATTACK_SPEED);
+        let knockback_level = EnchantmentHelper::modify_melee_knockback(&item_stack, 0.0) as u32;
         let mut extra_ench_damage = 0.0;
-        let mut knockback_level = 0u32;
-
-        {
-            let stack = &item_stack;
-            if stack.is_empty() {
-                // Vanilla fist: base_attack_speed = -2.4
-                add_speed = -2.4;
-            } else if let Some(modifiers) = stack.get_data_component::<AttributeModifiersImpl>() {
-                // Only attack speed is read from the item here.
-                // Attack damage is already  part of `base_damage` via the held item's live
-                // ATTACK_DAMAGE modifier, re-adding it here would double it.
-                for item_mod in modifiers.attribute_modifiers.iter() {
-                    if item_mod.operation == Operation::AddValue
-                        && item_mod.id == "minecraft:base_attack_speed"
-                    {
-                        add_speed = item_mod.amount;
-                    }
-                }
-            }
-            knockback_level +=
-                crate::enchantment::EnchantmentHelper::modify_melee_knockback(stack, 0.0) as u32;
-            if let Some(enchantments) = stack.get_data_component::<EnchantmentsImpl>() {
-                for (enchantment, level) in enchantments.enchantment.iter() {
-                    enchantment.modify_damage_against(
-                        *level,
-                        &mut extra_ench_damage,
-                        Some(victim_entity.entity_type),
-                    );
-                }
+        if let Some(enchantments) = item_stack.get_data_component::<EnchantmentsImpl>() {
+            for (enchantment, level) in enchantments.enchantment.iter() {
+                enchantment.modify_damage_against(
+                    *level,
+                    &mut extra_ench_damage,
+                    Some(victim_entity.entity_type),
+                );
             }
         }
-
-        let attack_speed = base_attack_speed + add_speed;
 
         let is_bedrock = matches!(self.client.as_ref(), ClientPlatform::Bedrock(_));
         if !is_bedrock
@@ -2057,20 +2034,14 @@ impl Player {
                 .get_data_component::<pumpkin_data::data_component_impl::MinimumAttackChargeImpl>(
             )
             && min_charge.charge > 0.0
+            && self.get_attack_cooldown_progress(5.0, attack_speed) < min_charge.charge
         {
-            let charge_progress = self.get_attack_cooldown_progress(
-                f64::from(server.basic_config.tps),
-                5.0,
-                attack_speed,
-            );
-            if (charge_progress as f32) < min_charge.charge {
-                return;
-            }
+            return;
         }
-        let attack_cooldown_progress = if is_bedrock {
+        let charge = if is_bedrock {
             1.0
         } else {
-            self.get_attack_cooldown_progress(f64::from(server.basic_config.tps), 0.5, attack_speed)
+            self.get_attack_cooldown_progress(0.5, attack_speed)
         };
         self.last_attacked_ticks.store(0, Ordering::Relaxed);
 
@@ -2078,31 +2049,15 @@ impl Player {
             return;
         }
 
-        // Only reduce attack damage if in cooldown
-        // TODO: Enchantments are reduced in the same way, just without the square.
-        if attack_cooldown_progress < 1.0 {
-            damage_multiplier = attack_cooldown_progress.powi(2).mul_add(0.8, 0.2);
+        let mut damage = base_damage as f32 * (0.2 + charge * charge * 0.8);
+        let magic_boost = extra_ench_damage as f32 * charge;
+        if damage <= 0.0 && magic_boost <= 0.0 {
+            EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
+            return;
         }
-
-        // Modify the added damage based on the multiplier.
-        let mut damage = base_damage * damage_multiplier;
-
-        if let Some(strength) = self
-            .living_entity
-            .get_effect(&pumpkin_data::effect::StatusEffect::STRENGTH)
-        {
-            damage += 3.0 * (f64::from(strength.amplifier) + 1.0);
-        }
-        if let Some(weakness) = self
-            .living_entity
-            .get_effect(&pumpkin_data::effect::StatusEffect::WEAKNESS)
-        {
-            damage -= 4.0 * (f64::from(weakness.amplifier) + 1.0);
-        }
-        damage = damage.max(0.0);
 
         let pos = victim_entity.pos.load();
-        let attack_type = AttackType::new(self, victim.as_ref(), attack_cooldown_progress as f32);
+        let attack_type = AttackType::new(self, victim.as_ref(), charge);
 
         let is_mace_smash = item_stack.item.id == pumpkin_data::item::Item::MACE.id
             && can_smash_attack(&self.living_entity);
@@ -2115,16 +2070,16 @@ impl Player {
                     enchantment.modify_fall_based_damage(*level, &mut smash_bonus_per_block);
                 }
             }
-            damage += smash_bonus_per_block
-                .mul_add(fall_distance, mace_smash_damage_bonus(fall_distance));
+            damage += (mace_smash_damage_bonus(fall_distance)
+                + smash_bonus_per_block * fall_distance) as f32;
         }
 
         if matches!(attack_type, AttackType::Critical) {
             damage *= 1.5;
         }
 
-        let magic_boost = extra_ench_damage * attack_cooldown_progress;
-        damage = (damage + magic_boost).max(0.0);
+        let base_damage = damage;
+        let damage = damage + magic_boost;
 
         let old_movement = victim_entity.velocity.load();
         let damage_type = if is_mace_smash {
@@ -2136,7 +2091,7 @@ impl Player {
         };
         if !victim.damage_with_context(
             victim.as_ref(),
-            damage as f32,
+            damage,
             damage_type,
             None,
             Some(self),
@@ -2147,10 +2102,7 @@ impl Player {
                 SoundCategory::Players,
                 &self.living_entity.entity.pos.load(),
             );
-            crate::enchantment::EnchantmentHelper::on_post_piercing_attack(
-                self,
-                &self.living_entity,
-            );
+            EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
             return;
         }
 
@@ -2188,12 +2140,7 @@ impl Player {
             mace_smash_knockback(&world, self, hurt_target);
         }
 
-        crate::enchantment::EnchantmentHelper::on_post_attack(
-            self,
-            victim.as_ref(),
-            &item_stack,
-            damage_type,
-        );
+        EnchantmentHelper::on_post_attack(self, victim.as_ref(), &item_stack, damage_type);
 
         if is_mace_smash_living {
             self.living_entity.entity.fall_distance.store(0.0);
@@ -2243,7 +2190,7 @@ impl Player {
                     attacker_entity,
                     victim.as_ref(),
                     knockback_strength,
-                    damage as f32,
+                    damage,
                 );
             } else {
                 let strength = knockback_strength / 2.0;
@@ -2267,10 +2214,10 @@ impl Player {
             combat::sweep_attack(
                 self,
                 victim.as_ref(),
-                damage - extra_ench_damage * attack_cooldown_progress,
+                f64::from(base_damage),
                 &item_stack,
                 damage_type,
-                attack_cooldown_progress as f32,
+                charge,
                 config.knockback,
             );
         }
@@ -2305,7 +2252,7 @@ impl Player {
         // case returned early above.
         self.add_exhaustion(0.1);
 
-        crate::enchantment::EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
+        EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
         if config.swing {}
     }
 
@@ -4654,12 +4601,10 @@ impl Player {
         }
     }
 
-    pub fn get_attack_cooldown_progress(&self, tps: f64, base_time: f64, attack_speed: f64) -> f64 {
-        let x = f64::from(self.last_attacked_ticks.load(Ordering::Acquire)) + base_time;
-
-        let progress_per_tick = tps / attack_speed;
-        let progress = x / progress_per_tick;
-        progress.clamp(0.0, 1.0)
+    pub fn get_attack_cooldown_progress(&self, base_time: f32, attack_speed: f64) -> f32 {
+        let ticks = self.last_attacked_ticks.load(Ordering::Acquire) as f32 + base_time;
+        let delay = (1.0 / attack_speed * 20.0) as f32;
+        (ticks / delay).clamp(0.0, 1.0)
     }
 
     pub async fn fire_packet_sent<P: Send + Sync + std::any::Any>(

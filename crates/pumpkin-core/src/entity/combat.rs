@@ -928,7 +928,7 @@ mod tests {
         entity.set_pos(pos);
         entity.on_ground.store(false, Ordering::Relaxed);
         entity.fall_distance.store(2.0);
-        let attack = || {
+        let attack = |ticks| {
             let target = crate::entity::r#type::from_type(
                 &EntityType::COW,
                 pos,
@@ -937,15 +937,12 @@ mod tests {
             );
             let living = target.get_living_entity().ok_or("missing cow")?;
             let before = living.health.load();
-            player.last_attacked_ticks.store(40, Ordering::Relaxed);
+            player.last_attacked_ticks.store(ticks, Ordering::Relaxed);
             player.attack(&target);
             Ok::<_, &'static str>(before - living.health.load())
         };
-        assert_eq!(attack()?, 1.5);
-        assert_eq!(
-            AttackType::new(&player, vehicle.as_ref(), 0.9),
-            AttackType::Weak
-        );
+        assert_eq!(attack(5)?, 1.5);
+        assert!((attack(4)? - 0.848).abs() < 1.0e-6);
         assert_eq!(
             AttackType::new(&player, vehicle.as_ref(), 1.0),
             AttackType::Strong
@@ -954,20 +951,25 @@ mod tests {
         player
             .living_entity
             .add_effect(Effect::new(&StatusEffect::BLINDNESS, 40, 0));
-        assert_eq!(attack()?, 1.0);
+        assert_eq!(attack(5)?, 1.0);
         player.living_entity.remove_effect(&StatusEffect::BLINDNESS);
         entity.touching_water.store(true, Ordering::Relaxed);
-        assert_eq!(attack()?, 1.0);
+        assert_eq!(attack(5)?, 1.0);
         entity.touching_water.store(false, Ordering::Relaxed);
 
         let feet = entity.block_pos.load();
         let flags = BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
         world.set_block_state(&feet, Block::LADDER.default_state.id, flags);
-        assert_eq!(attack()?, 1.0);
+        assert_eq!(attack(5)?, 1.0);
         world.set_block_state(&feet, Block::AIR.default_state.id, flags);
-        assert_eq!(attack()?, 1.5);
+        assert_eq!(attack(5)?, 1.5);
+        player
+            .living_entity
+            .add_effect(Effect::new(&StatusEffect::STRENGTH, 40, 0));
+        assert_eq!(attack(5)?, 6.0);
+        player.living_entity.remove_effect(&StatusEffect::STRENGTH);
         vehicle.add_passenger_silently(vehicle.clone(), player.clone());
-        assert_eq!(attack()?, 1.0);
+        assert_eq!(attack(5)?, 1.0);
         Ok(())
     }
 
