@@ -178,6 +178,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
     }
 
     fn contains_command_name(commands: &FxHashSet<String>, name: &str) -> bool {
+        if commands.is_empty() {
+            return false;
+        }
         let name = Self::normalize_command_name(name);
         if commands.contains(&name) {
             return true;
@@ -187,6 +190,15 @@ impl<S: CommandSource> CommandDispatcher<S> {
         commands.contains(base_name)
             || commands.contains(&format!("/{base_name}"))
             || commands.contains(&format!("//{base_name}"))
+    }
+
+    fn can_use(&self, node: NodeId, source: &S) -> bool {
+        if let NodeIdClassification::Command(id) = self.tree.classify_id(node)
+            && self.is_disabled(&self.tree[id].meta.literal_lowercase)
+        {
+            return false;
+        }
+        self.tree.can_use(node, source)
     }
 
     fn reactivate_plugin_command(&mut self, name: &str) {
@@ -330,35 +342,21 @@ impl<S: CommandSource> CommandDispatcher<S> {
         aliases: &[Str],
     ) -> CommandNodeId {
         let main_node_id = self.register(command_node);
-
-        let main_node = &self.tree[main_node_id];
-        let description = &main_node.meta.description;
-
-        let mut built_nodes = Vec::with_capacity(aliases.len());
-
         for alias in aliases {
-            let mut alias =
-                CommandArgumentBuilder::new(alias.as_ref().to_string(), description.clone());
-
-            // We take a look at the original node's owned data.
-            let reference = &main_node.owned;
-            alias = alias.overwrite_requirements(reference.requirements.clone());
-            if let Some(executor) = &reference.command {
-                alias = alias.executes_arc(executor.clone());
-            }
-
-            // And we redirect to the node.
-            alias = alias.redirect(Redirection::Local(main_node_id.into()));
-
-            // Build the nodes.
-            built_nodes.push(alias.build());
+            self.register_alias(main_node_id, alias.as_ref());
         }
-
-        for alias in built_nodes {
-            self.register(alias);
-        }
-
         main_node_id
+    }
+
+    /// Attach another root literal with the target's requirements and no-argument executor.
+    pub fn register_alias(&mut self, target: CommandNodeId, name: &str) {
+        let node = &self.tree[target];
+        let mut alias = CommandArgumentBuilder::new(name.to_owned(), node.meta.description.clone())
+            .overwrite_requirements(node.owned.requirements.clone());
+        if let Some(executor) = &node.owned.command {
+            alias = alias.executes_arc(executor.clone());
+        }
+        self.register(alias.redirect(Redirection::Local(target.into())));
     }
 
     /// Executes the given command with the provided source, returning a result of execution.
@@ -466,7 +464,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
         let cursor = original_reader.cursor();
 
         for child in self.tree.get_relevant_nodes(original_reader, node) {
-            if !self.tree.can_use(child, &source) {
+            if !self.can_use(child, &source) {
                 continue;
             }
             let mut context = context_so_far.clone();
@@ -677,6 +675,9 @@ impl<S: CommandSource> CommandDispatcher<S> {
         let mut suggestions = Vec::with_capacity(children.len());
 
         for child in children {
+            if !self.can_use(child, &context.source) {
+                continue;
+            }
             let builder = SuggestionsBuilder::new(truncated_input, start);
 
             match self.tree.classify_id(child) {
@@ -772,11 +773,8 @@ impl<S: CommandSource> CommandDispatcher<S> {
         let mut commands: BTreeMap<&str, &str> = BTreeMap::new();
 
         for command in self.tree.get_root_children() {
-            if self.tree.can_use(command.into(), source) {
+            if self.can_use(command.into(), source) {
                 let meta = &self.tree[command].meta;
-                if self.is_disabled(&meta.literal_lowercase) {
-                    continue;
-                }
                 commands.insert(&meta.literal_lowercase, &meta.description);
             }
         }
@@ -903,7 +901,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
         deep: bool,
         redirector_usage_text: Option<String>,
     ) -> Option<String> {
-        if !self.tree.can_use(node, source) {
+        if !self.can_use(node, source) {
             return None;
         }
 
@@ -919,7 +917,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
         if !deep {
             if let Some(redirect) = self.tree[node].redirect() {
                 if let Some(target) = self.tree.resolve(redirect) {
-                    let target_usage = if target == node {
+                    let target_usage = if target == ROOT_NODE_ID || target == node {
                         "...".to_string()
                     } else if self.tree.is_command_node(node) && self.tree.is_command_node(target) {
                         // Show the target's usage under the alias name, not as a redirect.
@@ -938,16 +936,20 @@ impl<S: CommandSource> CommandDispatcher<S> {
             } else {
                 let mut children = Vec::new();
                 for child in self.tree.get_children(node) {
-                    if self.tree.can_use(child, source) {
+                    if self.can_use(child, source) {
                         children.push(child);
                     }
                 }
 
                 if children.len() == 1 {
                     let child = children[0];
-                    if let Some(child_usage_text) =
-                        self.get_usage_recursive(child, source, child_optional, true, None)
-                    {
+                    if let Some(child_usage_text) = self.get_usage_recursive(
+                        child,
+                        source,
+                        child_optional,
+                        child_optional,
+                        None,
+                    ) {
                         return Some(format!("{usage_text}{ARG_SEPARATOR}{child_usage_text}"));
                     }
                 } else if !children.is_empty() {
@@ -955,7 +957,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
                     // TODO: Optimize this set algorithm while keeping insertion order.
                     for child in children {
                         if let Some(child_usage_text) =
-                            self.get_usage_recursive(child, source, child_optional, true, None)
+                            self.get_usage_recursive(child, source, false, true, None)
                             && !child_usages.contains(&child_usage_text)
                         {
                             child_usages.push(child_usage_text);
@@ -963,7 +965,7 @@ impl<S: CommandSource> CommandDispatcher<S> {
                     }
                     if child_usages.len() == 1 {
                         let mut child_usage = child_usages.pop().unwrap_or_default();
-                        if is_optional {
+                        if child_optional {
                             child_usage =
                                 format!("{USAGE_OPTIONAL_OPEN}{child_usage}{USAGE_OPTIONAL_CLOSE}");
                         }
@@ -1248,6 +1250,33 @@ mod test {
     }
 
     #[test]
+    fn help_follows_required_arguments_and_hides_disabled_commands() {
+        let mut dispatcher = CommandDispatcher::new();
+        let source = DummySource::dummy();
+        let execute: fn(&CommandContext) -> CommandExecutorResult = |_| Ok(1);
+        dispatcher.register(
+            CommandArgumentBuilder::new("place", "Place a block").then(
+                LiteralArgumentBuilder::new("block").then(
+                    RequiredArgumentBuilder::new("id", IntegerArgumentType::any())
+                        .executes(execute)
+                        .then(LiteralArgumentBuilder::new("replace").executes(execute)),
+                ),
+            ),
+        );
+        let (_, usage) = dispatcher
+            .get_permitted_command_usage(&source, "place")
+            .unwrap();
+        assert_eq!(usage.as_ref(), "/place block <id> [replace]");
+        dispatcher.disable_command("place");
+        assert!(
+            dispatcher
+                .get_permitted_command_usage(&source, "place")
+                .is_none()
+        );
+        assert!(dispatcher.suggest("pla", &source).is_empty());
+    }
+
+    #[test]
     fn alias_inherits_root_permission_without_root_executor() {
         #[derive(Clone)]
         struct PermissionSource(bool);
@@ -1282,6 +1311,12 @@ mod test {
 
         let denied_commands = dispatcher.get_all_permitted_commands(&PermissionSource(false));
         let allowed_commands = dispatcher.get_all_permitted_commands(&PermissionSource(true));
+        assert!(
+            dispatcher
+                .suggest("ali", &PermissionSource(false))
+                .is_empty()
+        );
+        assert_eq!(dispatcher.suggest("ali", &PermissionSource(true)).len(), 1);
         for (name, input) in [
             ("primary", "primary 1"),
             ("alias", "alias 1"),
