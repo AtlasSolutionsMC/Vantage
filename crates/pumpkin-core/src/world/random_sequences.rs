@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hasher};
 
 use pumpkin_util::identifier::Identifier;
 use pumpkin_util::random::RandomImpl;
@@ -51,21 +50,22 @@ impl RandomSequences {
         }
     }
 
-    fn calculate_seed(
-        sequence: &Identifier,
+    fn create_sequence(
+        key: &str,
         world_seed: i64,
         salt: i32,
         include_world_seed: bool,
         include_sequence_id: bool,
-    ) -> u64 {
+    ) -> RandomSequence {
         let base_seed = if include_world_seed { world_seed } else { 0 };
-        let mut seed = (base_seed ^ i64::from(salt)) as u64;
+        let seed = (base_seed ^ i64::from(salt)) as u64;
         if include_sequence_id {
-            let mut hasher = DefaultHasher::new();
-            hasher.write(sequence.to_string().as_bytes());
-            seed ^= hasher.finish();
+            RandomSequence {
+                rng: Xoroshiro::from_named_seed(seed, key),
+            }
+        } else {
+            RandomSequence::new(seed)
         }
-        seed
     }
 
     pub fn get_or_create(&mut self, sequence: &Identifier, world_seed: i64) -> &mut RandomSequence {
@@ -73,28 +73,25 @@ impl RandomSequences {
         let salt = self.salt;
         let include_world_seed = self.include_world_seed;
         let include_sequence_id = self.include_sequence_id;
-        self.sequences.entry(key).or_insert_with(|| {
-            let seed = Self::calculate_seed(
-                sequence,
+        self.sequences.entry(key).or_insert_with_key(|key| {
+            Self::create_sequence(
+                key,
                 world_seed,
                 salt,
                 include_world_seed,
                 include_sequence_id,
-            );
-            RandomSequence::new(seed)
+            )
         })
     }
 
     pub fn reset(&mut self, sequence: &Identifier, world_seed: i64) {
-        let key = sequence.to_string();
-        let seed = Self::calculate_seed(
+        self.reset_with_options(
             sequence,
             world_seed,
             self.salt,
             self.include_world_seed,
             self.include_sequence_id,
         );
-        self.sequences.insert(key, RandomSequence::new(seed));
     }
 
     pub fn reset_with_options(
@@ -106,14 +103,14 @@ impl RandomSequences {
         include_sequence_id: bool,
     ) {
         let key = sequence.to_string();
-        let seed = Self::calculate_seed(
-            sequence,
+        let value = Self::create_sequence(
+            &key,
             world_seed,
             salt,
             include_world_seed,
             include_sequence_id,
         );
-        self.sequences.insert(key, RandomSequence::new(seed));
+        self.sequences.insert(key, value);
     }
 
     pub fn clear(&mut self) -> usize {

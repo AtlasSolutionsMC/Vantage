@@ -43,6 +43,14 @@ impl Xoroshiro {
         Self::new(lo, hi)
     }
 
+    /// Minecraft's named random sequences mix the identifier into both words before Stafford mixing.
+    #[must_use]
+    pub fn from_named_seed(seed: u64, name: &str) -> Self {
+        let (lo, hi) = Self::mix_u64(seed);
+        let (key_lo, key_hi) = hash_seed(name);
+        Self::new(mix_stafford_13(lo ^ key_lo), mix_stafford_13(hi ^ key_hi))
+    }
+
     /// Creates a new Xoroshiro generator with the given state words.
     ///
     /// If both state words are zero, they are replaced with default values
@@ -223,13 +231,19 @@ pub struct XoroshiroSplitter {
     hi: u64,
 }
 
+fn hash_seed(seed: &str) -> (u64, u64) {
+    let bytes = md5::compute(seed.as_bytes());
+    let (lo, hi) = bytes.0.split_at(8);
+    (
+        u64::from_be_bytes(lo.try_into().unwrap_or_default()),
+        u64::from_be_bytes(hi.try_into().unwrap_or_default()),
+    )
+}
+
 impl XoroshiroSplitter {
     #[must_use]
     pub fn split_string(&self, seed: &str) -> Xoroshiro {
-        let bytes = md5::compute(seed.as_bytes());
-        let l = u64::from_be_bytes(bytes[0..8].try_into().unwrap_or([0; 8]));
-        let m = u64::from_be_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
-
+        let (l, m) = hash_seed(seed);
         Xoroshiro::new(l ^ self.lo, m ^ self.hi)
     }
 

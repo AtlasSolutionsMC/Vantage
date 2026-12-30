@@ -1,6 +1,7 @@
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
+use pumpkin_util::random::RandomImpl;
 use pumpkin_util::text::TextComponent;
 
 use crate::command::argument_builder::{
@@ -20,6 +21,8 @@ use crate::command::suggestion::suggestions::SuggestionsBuilder;
 const DESCRIPTION: &str = "Draws a random value.";
 const PERMISSION: &str = "minecraft:command.random";
 const PERMISSION_RESET: &str = "minecraft:command.random.reset";
+const PERMISSION_ROLL_SEQUENCE: &str = "minecraft:command.random.sequence.roll";
+const PERMISSION_VALUE_SEQUENCE: &str = "minecraft:command.random.sequence.value";
 
 const ARG_RANGE: &str = "range";
 const ARG_SEQUENCE: &str = "sequence";
@@ -43,13 +46,15 @@ impl SuggestionProvider for RandomSequenceSuggestionProvider {
     fn suggest(
         &self,
         context: &CommandContext,
-        mut builder: SuggestionsBuilder,
+        builder: SuggestionsBuilder,
     ) -> SuggestionProviderResult {
-        let sequences = context.server().random_sequences.lock().unwrap();
-        for key in sequences.get_sequence_keys() {
-            builder = builder.suggest(key);
-        }
-        builder.build()
+        let keys = context
+            .server()
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_sequence_keys();
+        builder.filter_and_suggest_iter(keys).build()
     }
 }
 
@@ -75,12 +80,21 @@ impl CommandExecutor for RandomExecutor {
         let value = if self.has_sequence {
             let sequence = IdentifierArgumentType::get(context, ARG_SEQUENCE)?;
             let world_seed = context.server().level_info.load().world_gen_settings.seed;
-            let mut sequences = context.server().random_sequences.lock().unwrap();
+            let mut sequences = context
+                .server()
+                .random_sequences
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sequences
                 .get_or_create(&sequence, world_seed)
                 .random_between_inclusive(min, max)
         } else {
-            rand::random_range(min..=max)
+            context
+                .world()
+                .random
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_inbetween_i32(min, max)
         };
 
         if self.roll {
@@ -124,8 +138,12 @@ struct ResetSequenceExecutor {
 impl CommandExecutor for ResetSequenceExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let sequence = IdentifierArgumentType::get(context, ARG_SEQUENCE)?;
-        let world_seed = context.server().level_info.load().world_gen_settings.seed;
-        let mut sequences = context.server().random_sequences.lock().unwrap();
+        let world_seed = context.world().level.seed.0 as i64;
+        let mut sequences = context
+            .server()
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if self.has_seed {
             let seed = IntegerArgumentType::get(context, ARG_SEED)?;
@@ -149,6 +167,7 @@ impl CommandExecutor for ResetSequenceExecutor {
         } else {
             sequences.reset(&sequence, world_seed);
         }
+        drop(sequences);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -171,7 +190,11 @@ struct ResetAllSequencesExecutor {
 
 impl CommandExecutor for ResetAllSequencesExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let mut sequences = context.server().random_sequences.lock().unwrap();
+        let mut sequences = context
+            .server()
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if self.has_seed {
             let seed = IntegerArgumentType::get(context, ARG_SEED)?;
@@ -189,6 +212,7 @@ impl CommandExecutor for ResetAllSequencesExecutor {
         }
 
         let count = sequences.clear() as i32;
+        drop(sequences);
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -213,7 +237,11 @@ fn draw_random_value_tree(name: &'static str, announce: bool) -> LiteralArgument
             .then(
                 argument(ARG_SEQUENCE, IdentifierArgumentType)
                     .suggests(RandomSequenceSuggestionProvider)
-                    .requires(PERMISSION_RESET)
+                    .requires(if announce {
+                        PERMISSION_ROLL_SEQUENCE
+                    } else {
+                        PERMISSION_VALUE_SEQUENCE
+                    })
                     .executes(RandomExecutor {
                         roll: announce,
                         has_sequence: true,
@@ -229,11 +257,23 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Allow,
     ));
 
-    registry.register_permission_or_panic(Permission::new(
-        PERMISSION_RESET,
-        DESCRIPTION,
-        PermissionDefault::Op(PermissionLvl::Two),
-    ));
+    for (node, description) in [
+        (PERMISSION_RESET, "Reset random sequences"),
+        (
+            PERMISSION_ROLL_SEQUENCE,
+            "Roll from a named random sequence",
+        ),
+        (
+            PERMISSION_VALUE_SEQUENCE,
+            "Draw a value from a named random sequence",
+        ),
+    ] {
+        registry.register_permission_or_panic(Permission::new(
+            node,
+            description,
+            PermissionDefault::Op(PermissionLvl::Two),
+        ));
+    }
 
     dispatcher.register(
         command("random", DESCRIPTION)
