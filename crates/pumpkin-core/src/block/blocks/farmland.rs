@@ -219,6 +219,7 @@ mod tests {
         FarmlandBlock.random_tick(RandomTickArgs {
             world: &world,
             block: &Block::FARMLAND,
+            state_id: world.get_block_state_id(&pos),
             position: &pos,
         });
 

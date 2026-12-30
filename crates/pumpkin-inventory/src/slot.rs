@@ -315,12 +315,10 @@ impl Slot for NormalSlot {
             taken = target.split(count.min(max));
             !taken.is_empty()
         });
-        if changed {
+        changed.then(|| {
             self.mark_dirty();
-            Some(taken)
-        } else {
-            None
-        }
+            taken
+        })
     }
 
     fn replace_if_unchanged(&self, expected: &ItemStack, replacement: ItemStack) -> bool {

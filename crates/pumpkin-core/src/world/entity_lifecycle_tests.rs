@@ -18,7 +18,7 @@ use crate::entity::{
 };
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use crate::world::game_event::{GameEventContext, GameEventListener};
-use crate::world::portal::TeleportTransition;
+use crate::world::portal::{PortalDestination, TeleportTransition};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
 
@@ -167,21 +167,32 @@ async fn lifecycle_shutdown_discards_pending_portal_destinations() -> TestResult
     let destination = server.create_world("queued-destination".to_owned(), Dimension::OVERWORLD);
     let weak_source = Arc::downgrade(&source);
     let weak_destination = Arc::downgrade(&destination);
-    source.queue_portal_teleport(
-        123,
-        TeleportCause::NetherPortal,
-        TeleportTransition::absolute(
-            destination.clone(),
-            Vector3::new(1.0, 64.0, 1.0),
-            None,
-            None,
-        ),
-    );
-    source.queue_portal_teleport(
-        124,
-        TeleportCause::NetherPortal,
-        TeleportTransition::absolute(source.clone(), Vector3::new(1.0, 64.0, 1.0), None, None),
-    );
+    source
+        .queue_portal_teleport(
+            123,
+            0,
+            TeleportCause::NetherPortal,
+            PortalDestination::Ready(TeleportTransition::absolute(
+                destination.clone(),
+                Vector3::new(1.0, 64.0, 1.0),
+                None,
+                None,
+            )),
+        )
+        .await;
+    source
+        .queue_portal_teleport(
+            124,
+            0,
+            TeleportCause::NetherPortal,
+            PortalDestination::Ready(TeleportTransition::absolute(
+                source.clone(),
+                Vector3::new(1.0, 64.0, 1.0),
+                None,
+                None,
+            )),
+        )
+        .await;
     drop(destination);
     server.shutdown().await;
     assert!(source.pending_portal_teleports.is_empty());

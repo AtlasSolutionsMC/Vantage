@@ -33,6 +33,21 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
     private boolean encrypted = false;
     private volatile boolean suppressOutboundBridge = false;
     private int pipelineDepth = 0;
+    private final ThreadLocal<ChannelPromise> capturedPromise = new ThreadLocal<>();
+
+    public synchronized io.netty.channel.ChannelFuture writeCaptured(Object msg) {
+        ChannelPromise promise = newPromise();
+        ChannelPromise previous = capturedPromise.get();
+        capturedPromise.set(promise);
+        try {
+            return writeAndFlush(msg, promise);
+        } finally {
+            if (previous == null) capturedPromise.remove();
+            else capturedPromise.set(previous);
+            if (!promise.isDone()) promise.cancel(false);
+        }
+    }
+
 
     public PatchBukkitVirtualChannel(UUID playerUuid) {
         super();
@@ -223,13 +238,17 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
                         int readable = buf.readableBytes();
                         if (readable > 0 && !suppressOutboundBridge) {
                             try {
-                                if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf)) {
+                                ChannelPromise original = capturedPromise.get();
+                                int kind = original == null ? 0 : (original == promise ? 2 : 1);
+                                if (promise.isCancelled()) return;
+                                if (!org.patchbukkit.bridge.NativeFastPathFfi.sendRawPacket(playerUuid, buf, kind)) {
                                     byte[] bytes = new byte[readable];
                                     buf.getBytes(buf.readerIndex(), bytes);
                                     patchbukkit.bridge.NativeBridgeFfi.sendRawPacket(
                                         patchbukkit.entity.SendRawPacketRequest.newBuilder()
                                             .setUuid(org.patchbukkit.bridge.BridgeUtils.convertUuid(playerUuid))
                                             .setPayload(com.google.protobuf.ByteString.copyFrom(bytes))
+                                            .setCaptureKind(kind)
                                             .build()
                                     );
                                 }

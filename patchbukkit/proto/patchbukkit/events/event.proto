@@ -305,6 +305,7 @@ message Event {
 message FireEventResponse {
   bool cancelled = 1;
   Event data = 2;
+  bool packet_handled = 3;
 }
 
 message CallEventRequest {

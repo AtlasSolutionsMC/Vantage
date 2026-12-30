@@ -49,6 +49,7 @@ public final class VirtualChannelManager {
             }
         } catch (Throwable t) {
             LOGGER.log(Level.SEVERE, "Failed to register player: " + name, t);
+            throw new IllegalStateException("Failed to register player " + name, t);
         }
     }
 
@@ -56,10 +57,19 @@ public final class VirtualChannelManager {
         return getOrCreateServerPlayer(uuid, name, -1);
     }
 
-    public synchronized net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(
-        UUID uuid,
-        String name,
-        int entityId
+    public net.minecraft.server.level.ServerPlayer getOrCreateServerPlayer(
+        UUID uuid, String name, int entityId
+    ) {
+        if (uuid == null || !org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) return null;
+        var existing = serverPlayers.get(uuid);
+        if (existing != null && (entityId <= 0 || existing.getId() == entityId)) return existing;
+        return org.patchbukkit.bootstrap.SchedulerBridge.onServerThread(
+            () -> getOrCreateServerPlayerOnThread(uuid, name, entityId)
+        );
+    }
+
+    private synchronized net.minecraft.server.level.ServerPlayer getOrCreateServerPlayerOnThread(
+        UUID uuid, String name, int entityId
     ) {
         if (uuid == null) return null;
         net.minecraft.server.level.ServerPlayer existing = serverPlayers.get(uuid);
@@ -393,6 +403,17 @@ public final class VirtualChannelManager {
 
     public void removePlayer(UUID uuid) {
         if (uuid == null) return;
+        if (org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
+            org.patchbukkit.bootstrap.SchedulerBridge.onServerThread(() -> {
+                removePlayerOnThread(uuid);
+                return null;
+            });
+        } else {
+            removePlayerOnThread(uuid);
+        }
+    }
+
+    private void removePlayerOnThread(UUID uuid) {
         PatchBukkitVirtualChannel channel = channels.remove(uuid);
         net.minecraft.server.level.ServerPlayer sp = serverPlayers.remove(uuid);
 
@@ -834,7 +855,7 @@ public final class VirtualChannelManager {
                     net.minecraft.network.protocol.Packet<?> packet = protocol.codec().decode(buffer);
                     if (packet != null) {
                         io.netty.util.ReferenceCountUtil.release(buffer);
-                        io.netty.channel.ChannelFuture writeFuture = channel.writeAndFlush(packet);
+                        io.netty.channel.ChannelFuture writeFuture = channel.writeCaptured(packet);
                         if (writeFuture.cause() != null) {
                             LOGGER.log(Level.WARNING, "[VirtualChannelManager] Outbound write failed for 0x" + Integer.toHexString(packetId), writeFuture.cause());
                         }
@@ -873,7 +894,7 @@ public final class VirtualChannelManager {
                 }
             }
 
-            channel.writeAndFlush(buffer);
+            channel.writeCaptured(buffer);
             long n = OUTBOUND_COUNT.incrementAndGet();
             if (packetId == 0x49 || packetId == 73) {
                 LOGGER.warning("[VirtualChannelManager] OUTBOUND 0x49 FELL BACK TO RAW BYTEBUF!");

@@ -264,6 +264,7 @@ message GetEntityUuidResponse {
 message SendRawPacketRequest {
   patchbukkit.common.UUID uuid = 1;
   bytes payload = 2;
+  int32 capture_kind = 3;
 }
 
 message GetEntityInfoRequest {

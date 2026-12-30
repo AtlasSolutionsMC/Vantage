@@ -109,6 +109,7 @@ pub struct LivingEntity {
     pub death_time: AtomicU8,
     /// Indicates whether the entity is dead. (`on_death` called)
     pub dead: AtomicBool,
+    experience_consumed: AtomicBool,
     pub active_effects: std::sync::Mutex<FxHashMap<&'static StatusEffect, Effect>>,
     // Only effects observed during Bedrock pairing need an identity. Lock after active_effects.
     pairing_effects: std::sync::Mutex<FxHashMap<u8, Arc<()>>>,
@@ -221,8 +222,8 @@ impl EffectParticle {
             (effect.effect_type == effect_type).then_some(particle)
         });
 
-        own_particle.map_or_else(
-            || Self {
+        own_particle.map_or(
+            Self {
                 particle_id: VarInt(Particle::EntityEffect as i32),
                 color: Some(
                     (((if effect.ambient { 38 } else { 255 }) as u32) << 24
@@ -467,6 +468,29 @@ impl LivingEntity {
                 .mob_drops
     }
 
+    pub(crate) fn consume_experience(&self) -> bool {
+        !self.experience_consumed.swap(true, Relaxed)
+    }
+
+    pub(crate) fn restore_experience(&self) {
+        self.experience_consumed.store(false, Relaxed);
+    }
+
+    pub(crate) fn award_it_spreads(&self) {
+        use crate::entity::player::advancement::trigger::AdvancementTrigger;
+        if let Some(attacker) = self.get_last_hurt_by_mob()
+            && let Some(player) = attacker.get_player()
+            && let Some(pending) = player.begin_kill_credit()
+        {
+            let trigger = AdvancementTrigger::KillMobNearSculkCatalyst;
+            if Arc::ptr_eq(&player.world(), &self.entity.world.load()) {
+                player.credit_kill(&pending, trigger);
+            } else {
+                pending.push(trigger);
+            }
+        }
+    }
+
     #[must_use]
     pub fn should_drop_experience(&self) -> bool {
         !self.is_baby()
@@ -555,6 +579,7 @@ impl LivingEntity {
             absorption: AtomicCell::new(0.0),
             death_time: AtomicU8::new(0),
             dead: AtomicBool::new(false),
+            experience_consumed: AtomicBool::new(false),
             item_use_time: AtomicI32::new(0),
             item_in_use: std::sync::Mutex::new(None),
             active_hand: std::sync::Mutex::new(None),
@@ -761,9 +786,23 @@ impl LivingEntity {
     }
 
     pub fn send_equipment_changes(&self, equipment: &[(EquipmentSlot, ItemStack)]) {
+        self.update_equipment(equipment, true);
+    }
+
+    // Damage, repair and consumption mutate a stack without calling vanilla onEquipItem.
+    pub(crate) fn sync_equipment_mutation(&self, slot: &EquipmentSlot, stack: ItemStack) {
+        self.update_equipment(&[(slot.clone(), stack)], false);
+    }
+
+    pub(crate) fn update_equipment(
+        &self,
+        equipment: &[(EquipmentSlot, ItemStack)],
+        emit_events: bool,
+    ) {
         if equipment.is_empty() {
             return;
         }
+        let mut events = Vec::new();
         let (changed, replaced): (Vec<bool>, Vec<bool>) = {
             let mut reported = self
                 .reported_equipment
@@ -774,6 +813,19 @@ impl LivingEntity {
                 .map(|(slot, stack)| {
                     let previous = reported.insert(slot.clone(), stack.clone());
                     let previous = previous.as_ref().unwrap_or(ItemStack::EMPTY);
+                    if emit_events
+                        && !self.entity.first_tick.load(Relaxed)
+                        && (self.entity.entity_type != &EntityType::PLAYER
+                            || slot.slot_type()
+                                == pumpkin_data::data_component_impl::EquipmentType::HumanoidArmor)
+                        && !stack.are_items_and_components_equal(previous)
+                    {
+                        events.push(if stack.get_data_component::<EquippableImpl>().is_some() {
+                            GameEvent::Equip
+                        } else {
+                            GameEvent::Unequip
+                        });
+                    }
                     let replaced = stack.is_empty()
                         || stack.is_broken() != previous.is_broken()
                         || previous.item.id != stack.item.id
@@ -783,6 +835,31 @@ impl LivingEntity {
                 })
                 .unzip()
         };
+        self.sync_equipment_changes(equipment, &changed, &replaced);
+        if !events.is_empty()
+            && let Some(source) = self
+                .entity
+                .world
+                .load()
+                .get_entity_by_id(self.entity.entity_id)
+            && !source.is_spectator()
+        {
+            for event in events {
+                if let Some(player) = source.get_player() {
+                    player.queue_equipment_event(event);
+                } else {
+                    self.entity.emit_own_game_event(source.as_ref(), event);
+                }
+            }
+        }
+    }
+
+    fn sync_equipment_changes(
+        &self,
+        equipment: &[(EquipmentSlot, ItemStack)],
+        changed: &[bool],
+        replaced: &[bool],
+    ) {
         let any_changed = changed.contains(&true);
         let nested = any_changed && self.refreshing_location_effects.swap(true, Relaxed);
         self.apply_and_send_equipment_attribute_modifiers(equipment);
@@ -835,7 +912,7 @@ impl LivingEntity {
         if nested {
             for ((slot, _), _) in equipment
                 .iter()
-                .zip(changed.iter().zip(&replaced))
+                .zip(changed.iter().zip(replaced))
                 .filter(|(_, (changed, replaced))| **changed && **replaced)
             {
                 crate::enchantment::EnchantmentHelper::stop_location_based_effects_in_slot(
@@ -847,7 +924,7 @@ impl LivingEntity {
         }
         for ((slot, _), _) in equipment
             .iter()
-            .zip(&changed)
+            .zip(changed)
             .filter(|(_, changed)| **changed)
         {
             self.queue_location_refresh(slot);
@@ -1294,14 +1371,14 @@ impl LivingEntity {
         stack: &ItemStack,
         event: pumpkin_data::game_event::GameEvent,
     ) {
-        if stack
-            .get_data_component::<pumpkin_data::data_component_impl::UseEffectsImpl>()
-            .is_none_or(|u| u.interact_vibrations)
+        if !stack.is_empty()
+            && stack
+                .get_data_component::<pumpkin_data::data_component_impl::UseEffectsImpl>()
+                .is_some_and(|u| u.interact_vibrations)
         {
-            self.entity
-                .world
-                .load()
-                .emit_game_event(event.name(), self.entity.pos.load());
+            let world = self.entity.world.load();
+            let source = world.get_entity_by_id(self.entity.entity_id);
+            world.game_event(source.as_deref(), event, self.entity.pos.load());
         }
     }
 
@@ -2641,11 +2718,8 @@ impl LivingEntity {
 
         let mut velo = self.entity.velocity.load();
 
-        let can_powder_snow_climb = if self.entity.was_in_powder_snow.load(Relaxed) {
-            crate::block::blocks::powder_snow::can_entity_walk_on_powder_snow(caller)
-        } else {
-            false
-        };
+        let can_powder_snow_climb = self.entity.was_in_powder_snow.load(Relaxed)
+            && crate::block::blocks::powder_snow::can_entity_walk_on_powder_snow(caller);
 
         if (self.entity.horizontal_collision.load(SeqCst) || self.jumping.load(SeqCst))
             && (caller.on_climbable() || can_powder_snow_climb)
@@ -2891,7 +2965,7 @@ impl LivingEntity {
             return true;
         }
 
-        if block.has_tag(&tag::Block::MINECRAFT_TRAPDOORS) {
+        if block.has_built_in_tag(&tag::Block::MINECRAFT_TRAPDOORS) {
             let trapdoor = OakTrapdoorLikeProperties::from_state_id(state_id);
             if trapdoor.open {
                 let below = pos.down();
@@ -3349,16 +3423,9 @@ impl LivingEntity {
             let perished = killer
                 .and_then(EntityBase::get_mob)
                 .is_none_or(|mob| mob.killed_entity(&*dyn_self));
-            let emit_death_game_event = dyn_self
-                .get_mob()
-                .is_some_and(Mob::emits_entity_die_game_event);
-            if emit_death_game_event {
-                if perished {
-                    self.entity
-                        .emit_own_game_event(&*dyn_self, GameEvent::EntityDie);
-                }
-            } else {
-                world.send_entity_status(&self.entity, EntityStatus::Death, ActorEventID::Death);
+            if perished {
+                self.entity
+                    .emit_own_game_event(&*dyn_self, GameEvent::EntityDie);
             }
             let looting_level;
             let tool = if let Some(cause_ent) = cause {
@@ -3419,6 +3486,7 @@ impl LivingEntity {
 
             // Award experience
             if perished
+                && !self.experience_consumed.load(Relaxed)
                 && (dyn_self.get_player().is_some() || params.killed_by_player.unwrap_or(false))
                 && world.level_info.load().game_rules.mob_drops
                 && dyn_self.should_drop_experience()
@@ -3428,9 +3496,6 @@ impl LivingEntity {
                     ExperienceOrbEntity::spawn(&world, self.entity.pos.load(), amount);
                 }
             }
-            if !emit_death_game_event {
-                self.entity.pose.store(EntityPose::Dying);
-            }
 
             if should_drop_loot && dyn_self.get_player().is_none() {
                 self.drop_equipment(looting_level);
@@ -3438,10 +3503,8 @@ impl LivingEntity {
             if perished && let Some(mob) = dyn_self.get_mob() {
                 mob.drop_inventory();
             }
-            if emit_death_game_event {
-                world.send_entity_status(&self.entity, EntityStatus::Death, ActorEventID::Death);
-                self.entity.pose.store(EntityPose::Dying);
-            }
+            world.send_entity_status(&self.entity, EntityStatus::Death, ActorEventID::Death);
+            self.entity.pose.store(EntityPose::Dying);
 
             // Broadcast death message if it's a player and the gamerule is enabled
             self.broadcast_death_message(&*dyn_self, damage_type, source, cause);
@@ -3575,8 +3638,26 @@ impl LivingEntity {
             }
 
             if show_death_messages && let Some(server) = world.server.upgrade() {
-                for player in server.get_all_players() {
-                    player.send_system_message(&final_death_message);
+                use crate::world::scoreboard::NameTagVisibility;
+
+                let team = dyn_self.get_shared_team();
+                for recipient in server.get_all_players() {
+                    let visible =
+                        team.as_ref()
+                            .is_none_or(|team| match team.death_message_visibility {
+                                NameTagVisibility::Always => true,
+                                NameTagVisibility::Never => false,
+                                NameTagVisibility::HideForOtherTeams => {
+                                    recipient.gameprofile.id != self.entity.entity_uuid
+                                        && team.players.contains(&recipient.gameprofile.name)
+                                }
+                                NameTagVisibility::HideForOwnTeam => {
+                                    !team.players.contains(&recipient.gameprofile.name)
+                                }
+                            });
+                    if visible {
+                        recipient.send_system_message(&final_death_message);
+                    }
                 }
             }
             return;
@@ -3615,19 +3696,23 @@ impl LivingEntity {
         source: Option<&dyn EntityBase>,
     ) {
         use crate::entity::player::advancement::trigger::AdvancementTrigger;
+        use crate::world::scoreboard::criteria::ObjectiveCriterion;
 
+        let world = self.entity.world.load();
         if let Some(victim_player) = dyn_self.get_player() {
+            world
+                .scoreboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add_criterion_score(
+                    world.as_ref(),
+                    victim_player,
+                    ObjectiveCriterion::DeathCount,
+                    1,
+                );
             victim_player.increment_custom_stat(CustomStatistic::Deaths, 1);
-            victim_player.set_stat(
-                StatisticCategory::Custom,
-                CustomStatistic::TimeSinceDeath as i32,
-                0,
-            );
-            victim_player.set_stat(
-                StatisticCategory::Custom,
-                CustomStatistic::TimeSinceRest as i32,
-                0,
-            );
+            victim_player.reset_custom_stat(CustomStatistic::TimeSinceDeath);
+            victim_player.reset_custom_stat(CustomStatistic::TimeSinceRest);
             if let Some(killer_entity) = cause.map(EntityBase::get_entity) {
                 victim_player.increment_stat(
                     StatisticCategory::KilledBy,
@@ -3639,8 +3724,14 @@ impl LivingEntity {
 
         // Admit the entire kill before statistic listeners can remove the player.
         if let Some(killer_player) = cause.and_then(|c| c.get_player())
+            && killer_player.gameprofile.id != self.entity.entity_uuid
             && let Some(pending) = killer_player.begin_kill_credit()
         {
+            world
+                .scoreboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .award_kill_criteria(world.as_ref(), killer_player, dyn_self);
             killer_player.increment_stat(
                 StatisticCategory::Killed,
                 self.entity.entity_type.id as i32,
@@ -3677,7 +3768,6 @@ impl LivingEntity {
                     direct_entity_type: source
                         .map(|entity| entity.get_entity().entity_type.resource_name),
                 });
-                credit(AdvancementTrigger::KillMobNearSculkCatalyst);
             }
         }
     }
@@ -3883,7 +3973,7 @@ impl LivingEntity {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .equipment
                     .insert(slot.clone(), updated_stack.clone());
-                self.send_equipment_changes(&[(slot, updated_stack)]);
+                self.sync_equipment_mutation(&slot, updated_stack);
                 self.set_health(1.0);
             }
 
@@ -4048,7 +4138,7 @@ impl LivingEntity {
                         let broken_stack = stack.clone();
                         drop(equipment_guard);
 
-                        self.send_equipment_changes(&[(slot, broken_stack)]);
+                        self.sync_equipment_mutation(&slot, broken_stack);
                         self.clear_active_hand();
                     }
                 }
@@ -4148,7 +4238,7 @@ impl LivingEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .put(slot, stack.clone());
-        self.send_equipment_changes(&[(slot.clone(), stack)]);
+        self.sync_equipment_mutation(slot, stack);
         if result == DamageResult::Broken {
             world.send_entity_status(
                 &self.entity,
@@ -4199,7 +4289,7 @@ impl LivingEntity {
                 );
             }
             // The client looks up the old stack when handling the break event.
-            self.send_equipment_changes(&[(slot.clone(), updated.clone())]);
+            self.sync_equipment_mutation(slot, updated.clone());
         }
         *expected = updated;
         result != DamageResult::Broken && !expected.is_empty()
@@ -4273,15 +4363,18 @@ impl LivingEntity {
     /// Vanilla `getLastDamageSource`: the last damage type and the entity id of its causing
     /// entity (0 when none), forgotten after 40 ticks.
     pub fn get_last_damage_source(&self) -> Option<(DamageType, i32)> {
-        let stamp = self.last_damage_stamp.load(Ordering::Relaxed);
         let mut last = self
             .last_damage_type
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Most mobs have no recent damage. Only lock the world clock to check an expiry.
+        let damage_type = (*last)?;
+        let stamp = self.last_damage_stamp.load(Relaxed);
         if self.entity.world.load().get_world_age() - stamp > 40 {
             *last = None;
+            return None;
         }
-        last.map(|damage_type| (damage_type, self.last_damage_attacker.load(Relaxed)))
+        Some((damage_type, self.last_damage_attacker.load(Relaxed)))
     }
 
     #[must_use]
@@ -4392,6 +4485,7 @@ impl LivingEntity {
                 .store(false, Ordering::Relaxed);
         }
 
+        self.experience_consumed.store(false, Relaxed);
         self.dead.store(false, Relaxed);
     }
 
@@ -4972,18 +5066,19 @@ impl LivingEntity {
         };
         self.last_damage_taken.store(amount);
 
-        // Record the source once the hit is confirmed.
-        *self
+        let attacker = cause
+            .or(source)
+            .map_or(0, |attacker| attacker.get_entity().entity_id);
+        let stamp = world.get_world_age();
+        // Readers must see the type, attacker and timestamp of the same hit.
+        let mut last = self
             .last_damage_type
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(damage_type);
-        self.last_damage_attacker.store(
-            cause
-                .or(source)
-                .map_or(0, |attacker| attacker.get_entity().entity_id),
-            Relaxed,
-        );
-        self.last_damage_stamp.store(world.get_world_age(), Relaxed);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.last_damage_attacker.store(attacker, Relaxed);
+        self.last_damage_stamp.store(stamp, Relaxed);
+        *last = Some(damage_type);
+        drop(last);
 
         let Some(server) = world.server.upgrade() else {
             return false;
@@ -5193,6 +5288,10 @@ impl LivingEntity {
                     cause,
                 );
             }
+        }
+        if dmg_to_health > 0.0 {
+            self.entity
+                .emit_own_game_event(caller, GameEvent::EntityDamage);
         }
     }
 
@@ -5449,7 +5548,11 @@ impl EntityBase for LivingEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(item) = item_in_use.as_ref() {
-                // Consume item
+                let hand = self
+                    .active_hand
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or(Hand::Right);
                 self.consume_food_and_effects(caller, item);
 
                 if let Some(player) = caller.get_player() {
@@ -5475,50 +5578,14 @@ impl EntityBase for LivingEntity {
                         )
                     };
 
-                    // Prefer modifying the exact stack that matches the consumed item:
-                    // 1) selected hotbar (held_item)
-                    // 2) off-hand
-                    // 3) fallback to active_hand if the above didn't match
-                    let mut handled = false;
-
-                    // Check main hand (hotbar selected)
-                    let held = player.inventory.held_item();
-                    if held.are_items_and_components_equal(item) {
-                        player.inventory.set_held_item(finish_using(held));
-                        handled = true;
-                    }
-
-                    if !handled {
-                        // Check off-hand
-                        let off_hand = player.inventory.off_hand_item();
-                        if off_hand.are_items_and_components_equal(item) {
-                            player
-                                .inventory
-                                .set_stack_in_hand(Hand::Left, finish_using(off_hand));
-                            handled = true;
-                        }
-                    }
-
-                    if !handled {
-                        // Use stored active_hand (as a fallback)
-                        let active_hand = *self
-                            .active_hand
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let hand_to_modify = active_hand.unwrap_or(Hand::Right);
-                        let item_stack = self.get_stack_in_hand(caller, hand_to_modify);
+                    // A consume callback can replace the active stack.
+                    let current = player.inventory.get_stack_in_hand(hand);
+                    if current.are_items_and_components_equal(item) {
                         player
                             .inventory
-                            .set_stack_in_hand(hand_to_modify, finish_using(item_stack));
+                            .set_stack_in_hand(hand, finish_using(current));
                     }
-
-                    if let Some(cooldown) = item.get_use_cooldown() {
-                        let group = cooldown
-                            .cooldown_group
-                            .clone()
-                            .unwrap_or_else(|| item.item.registry_key.to_string());
-                        player.start_cooldown(group, (cooldown.seconds * 20.0) as i32);
-                    }
+                    player.apply_use_cooldown(item);
                 }
 
                 self.clear_active_hand();
@@ -5679,6 +5746,14 @@ impl LivingEntity {
                 }
             }
         }
+        if let Some(consumable) = item.get_data_component::<ConsumableImpl>() {
+            let event = if consumable.animation == ConsumeAnimation::Drink {
+                GameEvent::Drink
+            } else {
+                GameEvent::Eat
+            };
+            self.entity.emit_own_game_event(caller, event);
+        }
     }
 
     pub(crate) fn apply_use_remainder(
@@ -5819,7 +5894,7 @@ impl LivingEntity {
                     if let Some(vehicle) = caller.get_entity().get_vehicle() {
                         vehicle
                             .get_entity()
-                            .remove_passenger_sync(caller.get_entity().entity_id);
+                            .remove_passenger_before_teleport(caller.get_entity().entity_id);
                         if caller.get_entity().has_vehicle() {
                             continue;
                         }
@@ -5849,7 +5924,7 @@ impl LivingEntity {
                             EntityStatus::Teleport,
                             ActorEventID::None,
                         );
-                        world.emit_game_event("teleport", center);
+                        world.game_event(Some(caller), GameEvent::Teleport, center);
                         // Since 26.4 (MC-313358) a silent entity makes no teleport sound.
                         if !self.entity.is_silent() {
                             let (sound, category) =
@@ -6499,6 +6574,37 @@ mod ai_step_tests {
         fn is_mob_immobile(&self) -> bool {
             self.immobile || self.mob.living_entity.is_dead_or_dying()
         }
+    }
+
+    #[tokio::test]
+    async fn last_damage_source_expires_after_forty_ticks() -> TestResult {
+        use pumpkin_data::damage::DamageType;
+
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&pumpkin_data::dimension::Dimension::OVERWORLD);
+        let hit_time = 100;
+        world.set_world_age(hit_time)?;
+        let mob = ProbeMob {
+            mob: MobEntity::new(Entity::new(
+                world.clone(),
+                Vector3::new(0.5, 64.0, 0.5),
+                &EntityType::COW,
+            )),
+            immobile: false,
+        };
+        let living = &mob.mob.living_entity;
+        assert!(living.get_last_damage_source().is_none());
+        assert!(living.damage(&mob, 1.0, DamageType::DROWN));
+        world.set_world_age(hit_time + 40)?;
+        assert_eq!(
+            living.get_last_damage_source(),
+            Some((DamageType::DROWN, 0))
+        );
+        world.set_world_age(hit_time + 41)?;
+        assert!(living.get_last_damage_source().is_none());
+        server.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -7716,15 +7822,15 @@ mod equipment_enchantment_tests {
 
     use crate::enchantment::EnchantmentHelper;
     use crate::entity::EntityBase;
-    use crate::entity::ai::test_support::{java_sound_recipient, server};
+    use crate::entity::ai::test_support::java_sound_recipient;
+    use crate::test_support::TestServer;
     use pumpkin_inventory::Inventory;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreported_armor_change_updates_enchantment_effects() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let server = server(&folder).await?;
+        let server = TestServer::new();
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (player, _peer) = java_sound_recipient(&server, &world, "EquipmentSwapTest")?;
         let living = &player.living_entity;
@@ -7762,8 +7868,7 @@ mod equipment_enchantment_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mending_skips_damaged_unbreakable_items() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let server = server(&folder).await?;
+        let server = TestServer::new();
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (player, _peer) = java_sound_recipient(&server, &world, "MendingTest")?;
         let mut sword = ItemStack::new(1, &Item::IRON_SWORD);
@@ -7778,8 +7883,7 @@ mod equipment_enchantment_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sprint_knockback_stops_sprinting() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let server = server(&folder).await?;
+        let server = TestServer::new();
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let (player, _peer) = java_sound_recipient(&server, &world, "SprintTest")?;
         let target = crate::entity::r#type::from_type(
@@ -7811,20 +7915,24 @@ mod raid_omen_tests {
     use pumpkin_data::{
         dimension::Dimension, effect::StatusEffect, poi_type::PoiType, potion::Effect,
     };
-    use pumpkin_util::{
-        Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3,
-    };
+    use pumpkin_util::{Difficulty, GameMode, math::position::BlockPos, math::vector3::Vector3};
 
     use crate::entity::ai::test_support;
     use crate::world::raid::Raid;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bad_omen_converts_on_its_last_tick_only_when_eligible() -> Result<(), Box<dyn std::error::Error>> {
+    async fn bad_omen_converts_on_its_last_tick_only_when_eligible()
+    -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
         let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
         let player = server
-            .spawn_simulated_player(&world, "OmenTest", Vector3::new(0.5, 64.0, 0.5), GameMode::Survival)
+            .spawn_simulated_player(
+                &world,
+                "OmenTest",
+                Vector3::new(0.5, 64.0, 0.5),
+                GameMode::Survival,
+            )
             .await?;
         let player = player.player();
         let home = BlockPos::new(0, 64, 0);
@@ -7846,33 +7954,63 @@ mod raid_omen_tests {
         assert!(player.add_effect(omen(10)));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 9);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            9
+        );
 
         world.set_difficulty(Difficulty::Normal);
         let raid_position = BlockPos::new(64, 64, 0);
-        world.raids.lock().unwrap().raid_map.insert(
-            1,
-            Raid::new(1, raid_position, Difficulty::Normal),
-        );
-        player.living_entity.entity.set_pos(Vector3::new(64.5, 64.0, 0.5));
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .raid_map
+            .insert(1, Raid::new(1, raid_position, Difficulty::Normal));
+        player
+            .living_entity
+            .entity
+            .set_pos(Vector3::new(64.5, 64.0, 0.5));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 8);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            8
+        );
 
-        player.living_entity.entity.set_pos(Vector3::new(0.5, 64.0, 0.5));
-        world.raids.lock().unwrap().get_mut(1).unwrap()
+        player
+            .living_entity
+            .entity
+            .set_pos(Vector3::new(0.5, 64.0, 0.5));
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .get_mut(1)
+            .unwrap()
             .set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::RAID_OMEN));
-        assert_eq!(player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration, 7);
+        assert_eq!(
+            player.get_effect(&StatusEffect::BAD_OMEN).unwrap().duration,
+            7
+        );
 
-        world.raids.lock().unwrap().get_mut(1).unwrap().set_raid_omen_level(4);
+        world
+            .raids
+            .lock()
+            .unwrap()
+            .get_mut(1)
+            .unwrap()
+            .set_raid_omen_level(4);
         player.remove_effect(&StatusEffect::BAD_OMEN);
         assert!(player.add_effect(omen(1)));
         player.living_entity.tick_effects();
         assert!(!player.has_effect(&StatusEffect::BAD_OMEN));
         assert_eq!(
-            player.get_effect(&StatusEffect::RAID_OMEN).map(|effect| (effect.duration, effect.amplifier)),
+            player
+                .get_effect(&StatusEffect::RAID_OMEN)
+                .map(|effect| (effect.duration, effect.amplifier)),
             Some((600, 2)),
         );
         assert_eq!(player.get_raid_omen_position(), Some(home));

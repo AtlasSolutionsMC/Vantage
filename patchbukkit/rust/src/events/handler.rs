@@ -111,6 +111,20 @@ fn dispatch_event(data: Data, player: Option<&WitPlayer>) -> Option<FireEventRes
     dispatch_event_with_meta(data, player_meta)
 }
 
+fn split_captured_packet(bytes: &[u8]) -> Option<(i32, Vec<u8>)> {
+    let mut id = 0u32;
+    for (index, &byte) in bytes.iter().take(5).enumerate() {
+        if index == 4 && byte > 7 {
+            return None;
+        }
+        id |= u32::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            return (id <= i32::MAX as u32).then(|| (id as i32, bytes[index + 1..].to_vec()));
+        }
+    }
+    None
+}
+
 pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
     if event_id == crate::JOIN_GATE_HANDLER_ID {
         if !JVM_READY.load(Ordering::Acquire)
@@ -1102,32 +1116,70 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             let Ok(mut data) = event.get_packet_sent() else {
                 return;
             };
-            {
-                let meta = PlayerMeta::from_wit(&data.player);
-                let _guard = EventPlayerGuard::enter(meta.uuid, &data.player);
-                if let Some(res) = crate::java::jvm::worker::dispatch_packet_direct_result(
-                    &meta,
-                    data.packet_id,
-                    &data.raw_payload,
-                    true,
-                ) {
-                    if res == 1 {
-                        data.cancelled = true;
+            let meta = PlayerMeta::from_wit(&data.player);
+            let _guard = EventPlayerGuard::enter(meta.uuid, &data.player);
+            let (handled, packets) =
+                crate::java::native_callbacks::packet_capture::collect(meta.uuid, || {
+                    if let Some(result) = crate::java::jvm::worker::dispatch_packet_direct_result(
+                        &meta,
+                        data.packet_id,
+                        &data.raw_payload,
+                        true,
+                    ) {
+                        return result == 1;
                     }
-                } else {
                     let proto_data = Data::PacketSent(PacketSentEvent {
                         player_uuid: proto_uuid(meta.uuid),
                         packet_id: data.packet_id,
                         payload: data.raw_payload.clone(),
                     });
-                    if let Some(resp) = dispatch_event_with_meta(proto_data, Some(meta)) {
-                        data.cancelled = resp.cancelled;
+                    // The fallback dispatch owns the packet when it reached Java.
+                    dispatch_event_with_meta(proto_data, Some(meta.clone()))
+                        .is_some_and(|response| response.packet_handled)
+                });
+            if !blocking || (!handled && packets.is_empty()) {
+                return;
+            }
+            let mut order = event
+                .packet_sent_order()
+                .unwrap_or(wit_event::PacketSentOrder { prefix_count: 0 });
+            let old_prefix = (order.prefix_count as usize).min(data.extra_packets.len());
+            let old_suffix = data.extra_packets.split_off(old_prefix);
+            let mut before = std::mem::take(&mut data.extra_packets);
+            let mut after = Vec::new();
+            let mut main = false;
+            for (is_main, bytes) in packets {
+                let Some((id, payload)) = split_captured_packet(&bytes) else {
+                    continue;
+                };
+                if is_main && !main {
+                    main = true;
+                    if !data.cancelled {
+                        data.packet_id = id;
+                        data.raw_payload = payload;
+                    }
+                } else {
+                    let packet = wit_event::RawPacket {
+                        packet_id: id,
+                        payload,
+                    };
+                    if main {
+                        after.push(packet);
+                    } else {
+                        before.push(packet);
                     }
                 }
             }
-            if blocking && data.cancelled {
-                let _ = event.set_packet_sent(data);
+            if handled && !main {
+                data.cancelled = true;
             }
+            order.prefix_count = before.len() as u32;
+            before.extend(after);
+            before.extend(old_suffix);
+            data.extra_packets = before;
+            drop(_guard);
+            let _ = event.set_packet_sent(data);
+            let _ = event.set_packet_sent_order(order);
         }
         WitEventType::ChunkLoad => {
             let Ok(mut data) = event.get_chunk_load() else {
@@ -5041,5 +5093,18 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod packet_capture_tests {
+    use super::split_captured_packet;
+
+    #[test]
+    fn packet_ids_are_decoded_without_accepting_overflow() {
+        assert_eq!(split_captured_packet(&[13, 42]), Some((13, vec![42])));
+        assert_eq!(split_captured_packet(&[0x81, 0x01]), Some((129, vec![])));
+        assert_eq!(split_captured_packet(&[0x80]), None);
+        assert_eq!(split_captured_packet(&[0xff, 0xff, 0xff, 0xff, 0x10]), None);
     }
 }

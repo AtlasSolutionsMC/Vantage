@@ -348,7 +348,9 @@ mod tests {
     async fn freeze_cancels_steps_and_sprints() -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;
         let server = crate::entity::ai::test_support::server(&folder).await?;
-        let source = crate::command::CommandSender::Console.into_source(&server).with_silent();
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
         let dispatcher = server.command_dispatcher.load();
         let run = |cmd| dispatcher.execute_input(cmd, &source);
         let manager = &server.tick_rate_manager;
@@ -361,27 +363,33 @@ mod tests {
             assert!(run(cmd).is_err(), "{cmd}");
         }
         let world = server.worlds.load()[0].clone();
-        let age = || world.level_time.lock().unwrap_or_else(std::sync::PoisonError::into_inner).world_age;
-        let advance = || {
+        let age = || {
+            world
+                .level_time
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .world_age
+        };
+        let advance = async || {
             manager.tick();
-            server.tick();
+            server.tick().await.expect("tick succeeds");
         };
         let start = age();
         assert_eq!(run("tick freeze").ok(), Some(1));
         assert!(run("tick step").is_ok());
-        advance();
-        advance();
+        advance().await;
+        advance().await;
         assert_eq!(age(), start + 1);
         assert!(run("tick step 3").is_ok());
         for _ in 0..5 {
-            advance();
+            advance().await;
         }
         assert_eq!(age(), start + 4);
         assert!(run("tick step 200").is_ok());
         assert!(manager.is_stepping_forward());
         assert!(run("tick freeze").is_ok());
         assert!(!manager.is_stepping_forward());
-        advance();
+        advance().await;
         assert_eq!(age(), start + 4);
         for frozen in [true, false] {
             assert_eq!(manager.is_frozen(), frozen);
@@ -391,11 +399,11 @@ mod tests {
             assert!(run("tick freeze").is_ok());
             assert!(!manager.end_sprint_tick_work());
             assert!(!manager.is_sprinting());
-            advance();
+            advance().await;
             assert_eq!(age(), start + 4);
             assert_eq!(run("tick unfreeze").ok(), Some(0));
         }
-        advance();
+        advance().await;
         assert_eq!(age(), start + 5);
         server.shutdown().await;
         Ok(())

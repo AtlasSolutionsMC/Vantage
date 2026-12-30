@@ -262,6 +262,9 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), chunk.clone());
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(std::iter::once(Vector2::new(0, 0)).collect());
+        test_support::load_entities(&world, Vector2::new(0, 0));
         let pos = BlockPos::new(8, 64, 8);
         let props = RepeaterProperties {
             facing: HorizontalFacing::North,
@@ -290,16 +293,16 @@ mod tests {
         chunk.set_block_absolute_y(8, 64, 7, Block::AIR.default_state.id);
         notify();
         for _ in 0..3 {
-            world.tick_chunks();
+            world.tick_chunks().await.expect("tick succeeds");
             assert!(!powered());
         }
-        world.tick_chunks();
+        world.tick_chunks().await.expect("tick succeeds");
         assert!(powered());
         for _ in 0..3 {
-            world.tick_chunks();
+            world.tick_chunks().await.expect("tick succeeds");
             assert!(powered());
         }
-        world.tick_chunks();
+        world.tick_chunks().await.expect("tick succeeds");
         assert!(!powered());
         world.level.shutdown().await;
         Ok(())

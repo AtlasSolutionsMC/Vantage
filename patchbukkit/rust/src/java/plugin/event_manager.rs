@@ -10,7 +10,9 @@ use prost::Message;
 
 use crate::{
     events::handler::{JvmEventPayload, PlayerMeta},
-    java::native_callbacks::fast_path::try_dispatch_packet_upcall,
+    java::native_callbacks::fast_path::{
+        try_dispatch_packet_upcall, try_dispatch_packet_upcall_result,
+    },
     proto::patchbukkit::events::{FireEventResponse, event::Data},
 };
 
@@ -90,6 +92,7 @@ impl EventManager {
                     }
                     return Ok(FireEventResponse {
                         cancelled: false,
+                        packet_handled: false,
                         data: None,
                     });
                 }
@@ -99,7 +102,8 @@ impl EventManager {
                     pkt.player_uuid
                         .as_ref()
                         .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
-                }) && try_dispatch_packet_upcall(uuid, pkt.packet_id, &pkt.payload, true)
+                }) && let Some(result) =
+                    try_dispatch_packet_upcall_result(uuid, pkt.packet_id, &pkt.payload, true)
                 {
                     if env.exception_check() {
                         env.exception_describe();
@@ -107,6 +111,7 @@ impl EventManager {
                     }
                     return Ok(FireEventResponse {
                         cancelled: false,
+                        packet_handled: result == 1,
                         data: None,
                     });
                 }
@@ -142,6 +147,7 @@ impl EventManager {
         if obj.is_null() {
             return Ok(FireEventResponse {
                 cancelled: false,
+                packet_handled: false,
                 data: Some(payload.event),
             });
         }

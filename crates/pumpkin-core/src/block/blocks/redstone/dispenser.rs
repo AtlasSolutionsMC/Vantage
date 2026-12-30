@@ -3,7 +3,7 @@ use pumpkin_data::data_component_impl::DispenseBehaviorImpl;
 use pumpkin_data::dispense_behavior::{
     DEFAULT_PROJECTILE, DispenseBehaviorKind, ShootProjectile, behavior_kinds, shoot_projectile,
 };
-use pumpkin_util::random::{RandomGenerator, get_seed, xoroshiro128::Xoroshiro};
+use pumpkin_util::random::{RandomGenerator, RandomImpl, get_seed, xoroshiro128::Xoroshiro};
 use rand::{Rng, RngExt, rng};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -164,6 +164,12 @@ fn is_allowed_entity(
         Some(IDSet::Tag(tag)) => entity_type.is_tagged_with(tag).unwrap_or(false),
         Some(IDSet::IDs(types)) => types.contains(&entity_type),
     }
+}
+
+/// Vanilla wants both the tag and a `BeehiveBlock`.
+fn is_beehive(block: &Block) -> bool {
+    block.has_tag(&tag::Block::MINECRAFT_BEEHIVES)
+        && block.has_built_in_tag(&tag::Block::MINECRAFT_BEEHIVES)
 }
 
 fn water_bottle() -> ItemStack {
@@ -775,6 +781,8 @@ impl DispenserBlock {
             return false;
         }
         item.decrement(1);
+        ctx.world
+            .game_event(None, GameEvent::EntityPlace, ctx.position.to_centered_f64());
         true
     }
 
@@ -1106,7 +1114,7 @@ impl DispenserBlock {
 
         let target = Self::target_position(ctx);
         let (block, state_id) = ctx.world.get_block_and_state_id(&target);
-        if !block.has_tag(&tag::Block::MINECRAFT_BEEHIVES) {
+        if !is_beehive(block) {
             return false;
         }
 
@@ -1136,6 +1144,8 @@ impl DispenserBlock {
         ctx.world
             .set_block_state(&target, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
 
+        ctx.world
+            .game_event(None, GameEvent::Shear, target.to_centered_f64());
         true
     }
 
@@ -1202,7 +1212,7 @@ impl DispenserBlock {
         let target = Self::target_position(ctx);
         let (block, state_id) = ctx.world.get_block_and_state_id(&target);
 
-        if block.has_tag(&tag::Block::MINECRAFT_BEEHIVES) {
+        let filled = if is_beehive(block) {
             let mut props = BeeNestLikeProperties::from_state_id(state_id);
             if props.honey_level < FULL_HONEY_LEVEL {
                 return false;
@@ -1211,17 +1221,16 @@ impl DispenserBlock {
             props.honey_level = 0;
             ctx.world
                 .set_block_state(&target, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
-            *item = ItemStack::new(1, &Item::HONEY_BOTTLE);
-            return true;
-        }
-
-        let fluid = ctx.world.get_fluid(&target);
-        if fluid.matches_type(&Fluid::WATER) {
-            *item = water_bottle();
-            return true;
-        }
-
-        false
+            ItemStack::new(1, &Item::HONEY_BOTTLE)
+        } else if ctx.world.get_fluid(&target).matches_type(&Fluid::WATER) {
+            water_bottle()
+        } else {
+            return false;
+        };
+        ctx.world
+            .game_event(None, GameEvent::FluidPickup, ctx.position.to_centered_f64());
+        *item = filled;
+        true
     }
 
     fn play_fill_bottle_success(ctx: &DispenseContext<'_>) {
@@ -1335,9 +1344,9 @@ impl DispenserBlock {
 
         ctx.world
             .set_block_state(&target, state_id, BlockFlags::NOTIFY_ALL);
+        ctx.world
+            .game_event(None, GameEvent::BlockPlace, target.to_centered_f64());
         if block == &Block::WITHER_SKELETON_SKULL {
-            ctx.world
-                .emit_game_event(GameEvent::BlockPlace.name(), target.to_centered_f64());
             wither_skull::check_spawn(ctx.world, &target);
         }
         let _ = item.split(1);
@@ -1426,7 +1435,6 @@ impl DispenserBlock {
 
             living.send_equipment_changes(&[(slot.clone(), stack)]);
             let pos = entity.get_entity().pos.load();
-            ctx.world.emit_game_event(GameEvent::Equip.name(), pos);
             if let Some(mob) = entity.get_mob() {
                 let mob_entity = mob.get_mob_entity();
                 mob_entity.set_guaranteed_drop(slot);
@@ -1465,24 +1473,50 @@ impl DispenserBlock {
 
     fn eject_item(ctx: &DispenseContext<'_>, stack: ItemStack) {
         let facing = to_normal(ctx.facing);
-        let mut position = ctx.position.to_centered_f64().add(&(facing * 0.7));
+        let position = ctx.position.to_centered_f64().add(&(facing * 0.7));
+        Self::spawn_item(ctx.world, stack, 6.0, ctx.facing, position, 40, |_, _| true);
+    }
 
-        position.y -= match ctx.facing {
+    pub(crate) fn spawn_item(
+        world: &Arc<World>,
+        stack: ItemStack,
+        accuracy: f64,
+        direction: Facing,
+        mut position: Vector3<f64>,
+        pickup_delay: u8,
+        can_spawn: impl FnOnce(&Entity, &ItemStack) -> bool,
+    ) -> bool {
+        let facing = to_normal(direction);
+        let deviation = 0.017_227_5 * accuracy;
+        position.y -= match direction {
             Facing::Up | Facing::Down => 0.125,
             _ => 0.15625,
         };
 
-        let entity = Entity::new(ctx.world.clone(), position, &EntityType::ITEM);
-        let rd = rng().random::<f64>().mul_add(0.1, 0.2);
+        let entity = Entity::new(world.clone(), position, &EntityType::ITEM);
+        if !can_spawn(&entity, &stack) {
+            return false;
+        }
+        let velocity = {
+            let mut random = world
+                .random
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let power = random.next_f64() * 0.1 + 0.2;
+            Vector3::new(
+                random.next_triangular(facing.x * power, deviation),
+                random.next_triangular(0.2, deviation),
+                random.next_triangular(facing.z * power, deviation),
+            )
+        };
 
-        let velocity = Vector3::new(
-            triangle(&mut rng(), facing.x * rd, 0.017_227_5 * 6.),
-            triangle(&mut rng(), 0.2, 0.017_227_5 * 6.),
-            triangle(&mut rng(), facing.z * rd, 0.017_227_5 * 6.),
-        );
-
-        let item_entity = Arc::new(ItemEntity::new_with_velocity(entity, stack, velocity, 40));
-        ctx.world.spawn_entity(item_entity);
+        let item_entity = Arc::new(ItemEntity::new_with_velocity(
+            entity,
+            stack,
+            velocity,
+            pickup_delay,
+        ));
+        world.spawn_entity(item_entity)
     }
 }
 
@@ -1490,7 +1524,7 @@ impl DispenserBlock {
 mod tests {
     use super::*;
     use crate::entity::ageable::AgeableMob;
-    use crate::entity::ai::test_support::world;
+    use crate::entity::ai::test_support::{load_entities, world};
     use crate::entity::mob::skeleton::bogged::BoggedSkeletonEntity;
     use crate::entity::passive::abstract_horse::AbstractHorse;
     use crate::entity::passive::copper_golem::CopperGolemEntity;
@@ -1498,6 +1532,7 @@ mod tests {
     use crate::entity::passive::donkey::DonkeyEntity;
     use crate::entity::passive::snow_golem::SnowGolemEntity;
     use crate::entity::shearable::Shearable;
+    use crate::test_support::TestWorld;
     use pumpkin_data::data_component_impl::SulfurCubeContentImpl;
     use pumpkin_world::chunk::ChunkData;
 
@@ -1583,6 +1618,9 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(std::iter::once(Vector2::new(0, 0)).collect());
+        load_entities(&world, Vector2::new(0, 0));
         let mut inventories = Vec::new();
         for (x, block) in [(4, &Block::DISPENSER), (10, &Block::DROPPER)] {
             let pos = BlockPos::new(x, 64, 8);
@@ -1622,12 +1660,12 @@ mod tests {
             inventories.push((pos, inventory));
         }
         for _ in 0..3 {
-            world.tick_chunks();
+            world.tick_chunks().await.expect("tick succeeds");
             for (_, inventory) in &inventories {
                 assert_eq!(inventory.get_stack(0).item_count, 2);
             }
         }
-        world.tick_chunks();
+        world.tick_chunks().await.expect("tick succeeds");
         for (pos, inventory) in inventories {
             assert_eq!(inventory.get_stack(0).item_count, 1);
             assert!(
@@ -1673,6 +1711,7 @@ mod tests {
             world,
             position: &pos,
             block: &Block::DISPENSER,
+            state_id: world.get_block_state_id(&pos),
         });
         dispenser.get_stack(0)
     }
@@ -1694,6 +1733,7 @@ mod tests {
             world: &world,
             position: &pos,
             block: &Block::DISPENSER,
+            state_id: world.get_block_state_id(&pos),
         });
 
         assert_eq!(dispenser.get_stack(0).item.id, Item::BUCKET.id);
@@ -1702,6 +1742,62 @@ mod tests {
         assert_eq!(dispenser.get_stack(1).item_count, 1);
         assert_eq!(world.get_block(&pos.south()), &Block::AIR);
         world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispenser_summons_a_sideways_wither_with_wall_skulls() -> TestResult {
+        use crate::entity::boss::wither::WitherEntity;
+        use pumpkin_util::Difficulty;
+        use pumpkin_world::chunk::ChunkData;
+
+        let world = TestWorld::new();
+        let target = BlockPos::new(6, 64, 6);
+        world
+            .level
+            .loaded_chunks
+            .insert(target.chunk_position(), ChunkData::empty_sync(0, 0));
+        let base = target.add(0, 0, 2);
+        for x in -1..=1 {
+            world.set_block_state(
+                &target.add(x, 0, 1),
+                Block::SOUL_SOIL.default_state.id,
+                BlockFlags::empty(),
+            );
+            if x != 0 {
+                world.set_block_state(
+                    &target.add(x, 0, 0),
+                    Block::WITHER_SKELETON_WALL_SKULL.default_state.id,
+                    BlockFlags::empty(),
+                );
+            }
+        }
+        world.set_block_state(
+            &base,
+            Block::SOUL_SAND.default_state.id,
+            BlockFlags::empty(),
+        );
+        world.set_difficulty(Difficulty::Peaceful);
+        assert!(!wither_skull::can_spawn_wither(&world, &target));
+        world.set_difficulty(Difficulty::Normal);
+        let rest = fire_dispenser(
+            &world,
+            target.up(),
+            Facing::Down,
+            ItemStack::new(2, &Item::WITHER_SKELETON_SKULL),
+        );
+        assert_eq!(rest.item_count, 1);
+        assert!(world.get_block_state(&base).is_air());
+        let entities = world.entities.load();
+        let wither = entities
+            .iter()
+            .find_map(|entity| entity.cast_any().downcast_ref::<WitherEntity>())
+            .ok_or("missing wither")?;
+        assert_eq!(wither.get_invulnerable_ticks(), 220);
+        assert_eq!(
+            wither.get_entity().pos.load(),
+            base.to_f64().add_raw(0.0, 0.55, 0.0)
+        );
         Ok(())
     }
 

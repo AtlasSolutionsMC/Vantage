@@ -342,12 +342,16 @@ pub unsafe extern "C" fn ffi_fast_send_raw_packet(
     player_lsb: i64,
     data_ptr: *const u8,
     data_len: i32,
+    capture_kind: i32,
 ) -> i32 {
     if data_ptr.is_null() || data_len <= 0 {
         return 0;
     }
     let slice = unsafe { std::slice::from_raw_parts(data_ptr, data_len as usize) };
     let player_uuid = uuid::Uuid::from_u64_pair(player_msb as u64, player_lsb as u64);
+    if super::packet_capture::record(player_uuid, slice, capture_kind) {
+        return 1;
+    }
 
     if let Some(()) = with_player_uuid(player_uuid, |player| {
         if let Some(java_player) = player.as_java() {

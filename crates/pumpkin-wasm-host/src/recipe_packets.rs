@@ -4,7 +4,7 @@ use pumpkin_protocol::{
     java::client::play::{CPlaceGhostRecipe, RecipeDisplayRef},
 };
 
-pub(crate) fn ghost_packet<'a>(
+pub fn ghost_packet<'a>(
     window_id: u8,
     recipe_id: &str,
     recipes: &'a [DynamicRecipe],
@@ -39,7 +39,7 @@ fn same_static_display(left: RecipeDisplayRef<'_>, right: RecipeDisplayRef<'_>) 
     }
 }
 
-pub(crate) fn ghost_recipe_id(display: RecipeDisplayRef<'_>) -> Option<String> {
+pub fn ghost_recipe_id(display: RecipeDisplayRef<'_>) -> Option<String> {
     let displays = recipe_book_displays(&[]);
     let id = match display {
         RecipeDisplayRef::Dynamic(recipe) => recipe.recipe_id()?,

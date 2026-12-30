@@ -735,7 +735,7 @@ impl Raid {
             return false;
         }
         if !is_entity_chunk_live(&center_chunk) {
-            world.request_raid_entity_chunk(center_chunk);
+            world.request_entity_chunk(center_chunk);
             return false;
         }
         if !self.restoring_entities {
@@ -757,7 +757,7 @@ impl Raid {
                 if in_core && !loaded {
                     all_ready = false;
                 } else if loaded && !is_entity_chunk_live(&cp) {
-                    world.request_raid_entity_chunk(cp);
+                    world.request_entity_chunk(cp);
                     all_ready = false;
                 }
             }
@@ -1021,6 +1021,27 @@ impl Raids {
         Some((id, triggered))
     }
 
+    /// A raid already waiting on an unloaded village has no players or
+    /// raiders to update. A newly inactive raid still needs its last update
+    /// to remove the boss bar.
+    pub(super) fn tick_if_idle(&mut self, world: &World) -> bool {
+        if !self.raid_map.is_empty() {
+            let info = world.level_info.load();
+            if !info.game_rules.raids
+                || info.difficulty == Difficulty::Peaceful
+                || self.raid_map.values().any(|raid| {
+                    raid.active
+                        || raid.status != RaidStatus::Ongoing
+                        || world.level.is_chunk_loaded(&raid.center.chunk_position())
+                })
+            {
+                return false;
+            }
+        }
+        self.tick_counter += 1;
+        true
+    }
+
     pub fn tick(&mut self, world: &Arc<World>) {
         self.tick_counter += 1;
 
@@ -1083,9 +1104,10 @@ mod tests {
         let origin = BlockPos::new(0, 64, 0);
         let mut nearby = Raid::new(2, BlockPos::new(10, 64, 0), Difficulty::Normal);
         nearby.set_raid_omen_level(Raid::MAX_RAID_OMEN_LEVEL);
-        raids
-            .raid_map
-            .insert(1, Raid::new(1, BlockPos::new(90, 64, 0), Difficulty::Normal));
+        raids.raid_map.insert(
+            1,
+            Raid::new(1, BlockPos::new(90, 64, 0), Difficulty::Normal),
+        );
         raids.raid_map.insert(2, nearby);
         assert_eq!(raids.get_raid_at(&origin).map(|raid| raid.id), Some(2));
         assert_eq!(

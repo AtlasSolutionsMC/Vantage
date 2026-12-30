@@ -1,3 +1,4 @@
+pub(crate) mod packet_capture;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;

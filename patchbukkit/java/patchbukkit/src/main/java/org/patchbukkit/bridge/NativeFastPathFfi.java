@@ -132,6 +132,7 @@ public final class NativeFastPathFfi {
                     ValueLayout.JAVA_LONG,
                     ValueLayout.JAVA_LONG,
                     ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_INT
                 )
             );
@@ -364,7 +365,7 @@ public final class NativeFastPathFfi {
      * Sends a raw outbound packet from a Netty {@link ByteBuf} to a player in Pumpkin
      * without Protobuf {@code SendRawPacketRequest} / {@code ByteString} allocation.
      */
-    public static boolean sendRawPacket(UUID playerUuid, ByteBuf buf) {
+    public static boolean sendRawPacket(UUID playerUuid, ByteBuf buf, int captureKind) {
         MethodHandle h = sendRawPacketHandle;
         if (h == null || playerUuid == null || buf == null) return false;
         int readable = buf.readableBytes();
@@ -376,7 +377,8 @@ public final class NativeFastPathFfi {
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     seg,
-                    readable
+                    readable,
+                    captureKind
                 );
                 return res != 0;
             }
@@ -388,7 +390,8 @@ public final class NativeFastPathFfi {
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     scratch,
-                    readable
+                    readable,
+                    captureKind
                 );
                 return res != 0;
             }
@@ -399,7 +402,8 @@ public final class NativeFastPathFfi {
                     playerUuid.getMostSignificantBits(),
                     playerUuid.getLeastSignificantBits(),
                     seg,
-                    readable
+                    readable,
+                    captureKind
                 );
                 return res != 0;
             }

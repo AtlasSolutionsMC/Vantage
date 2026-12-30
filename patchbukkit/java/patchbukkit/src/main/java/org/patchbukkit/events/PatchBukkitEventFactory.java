@@ -70,6 +70,14 @@ public class PatchBukkitEventFactory {
         synchronized (org.patchbukkit.bootstrap.SchedulerBridge.class) {
             Boolean prevThreadState = org.patchbukkit.bootstrap.HeadlessPaperServer.enterPrimaryThread();
             try {
+                if (protoEvent.getDataCase() == Event.DataCase.PACKET_SENT) {
+                    var packet = protoEvent.getPacketSent();
+                    boolean handled = packet.hasPlayerUuid()
+                        && org.patchbukkit.network.VirtualChannelManager.getInstance().handlePacketSent(
+                            java.util.UUID.fromString(packet.getPlayerUuid().getValue()),
+                            packet.getPacketId(), packet.getPayload().toByteArray());
+                    return FireEventResponse.newBuilder().setPacketHandled(handled).build().toByteArray();
+                }
                 org.bukkit.event.Event event = createEvent(protoEvent);
                 if (event == null) {
                     return FireEventResponse.newBuilder().setCancelled(false).build().toByteArray();
@@ -3024,7 +3032,8 @@ public class PatchBukkitEventFactory {
             int protocolVersion,
             org.bukkit.util.CachedServerIcon favicon
         ) {
-            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon);
+            // The native ping event does not currently carry a server contact address.
+            super(client, motd, numPlayers, maxPlayers, version, protocolVersion, favicon, null);
         }
 
         @Override

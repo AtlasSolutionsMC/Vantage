@@ -77,7 +77,7 @@ impl FallingBlock {
     /// Vanilla `ConcretePowderBlock.concrete`: the block a powder hardens into.
     #[must_use]
     pub fn concrete_of(block: &Block) -> Option<&'static Block> {
-        if !block.has_tag(&tag::Block::MINECRAFT_CONCRETE_POWDERS) {
+        if !block.has_built_in_tag(&tag::Block::MINECRAFT_CONCRETE_POWDERS) {
             return None;
         }
         Block::from_name(block.name.strip_suffix("_powder")?)
@@ -155,7 +155,7 @@ mod tests {
     use super::*;
     use crate::entity::ai::test_support;
     use pumpkin_util::math::vector2::Vector2;
-    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+    use pumpkin_world::{chunk::ChunkData, level::TickData, world::BlockFlags};
     use rustc_hash::FxHashSet;
 
     #[test]
@@ -189,14 +189,15 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), chunk.clone());
+        test_support::load_entities(&world, Vector2::new(0, 0));
+        let active: FxHashSet<_> = std::iter::once(Vector2::new(0, 0)).collect();
         let pos = BlockPos::new(8, 65, 8);
         chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);
         world.set_block_state(&pos, Block::SAND.default_state.id, BlockFlags::NOTIFY_ALL);
         let step = || {
-            world
-                .level
-                .get_tick_data(&FxHashSet::default(), 0)
-                .block_ticks
+            let mut ticks = TickData::default();
+            world.level.get_tick_data(&mut ticks, &active, 0);
+            ticks.block_ticks
         };
         assert!(step().is_empty());
         let placed = step();
@@ -206,6 +207,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::SAND);
 
@@ -228,6 +230,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::SAND);
         assert!(world.entities.load().is_empty());
@@ -246,6 +249,7 @@ mod tests {
             world: &world,
             block: &Block::SAND,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert_eq!(world.get_block(&pos), &Block::AIR);
         assert_eq!(world.entities.load().len(), 1);

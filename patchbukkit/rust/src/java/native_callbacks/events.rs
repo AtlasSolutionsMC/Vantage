@@ -39,6 +39,7 @@ pub fn ffi_native_bridge_call_event_impl(request: CallEventRequest) -> Option<Ca
     Some(CallEventResponse {
         response: Some(FireEventResponse {
             cancelled: false,
+            packet_handled: false,
             data: request.event,
         }),
     })

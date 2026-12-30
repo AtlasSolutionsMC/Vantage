@@ -17,6 +17,22 @@ public final class SchedulerBridge {
     private static final Logger LOGGER = Logger.getLogger("PatchBukkit");
     private static java.util.concurrent.ScheduledExecutorService fallbackTicker;
     private static volatile boolean inPluginBootstrap = false;
+
+    /** Serialize access with the Paper heartbeat and synchronous event bridge. */
+    public static <T> T onServerThread(java.util.concurrent.Callable<T> action) {
+        if (HeadlessPaperServer.get() == null) throw new IllegalStateException("Server is not booted");
+        synchronized (SchedulerBridge.class) {
+            Boolean previous = HeadlessPaperServer.enterPrimaryThread();
+            try {
+                return action.call();
+            } catch (Exception e) {
+                throw new IllegalStateException("Server task failed", e);
+            } finally {
+                HeadlessPaperServer.restoreThreadState(previous);
+            }
+        }
+    }
+
     private static final java.util.concurrent.atomic.AtomicLong HEARTBEAT_COUNT = new java.util.concurrent.atomic.AtomicLong(0);
     private static final java.lang.reflect.Field TICK_COUNT_FIELD = resolveTickCountField();
     private static final java.lang.reflect.Method RUN_ALL_TASKS_METHOD = resolveRunAllTasksMethod();
