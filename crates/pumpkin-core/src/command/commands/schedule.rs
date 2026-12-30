@@ -1,14 +1,11 @@
-use std::sync::atomic::Ordering;
-
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
 
-use super::function::FunctionSuggestionProvider;
+use super::function::{ERROR_UNKNOWN_FUNCTION, FunctionSuggestionProvider};
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::client_parsed::IdStringArgumentType;
-use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::function::FunctionArgumentType;
 use crate::command::argument_types::time::TimeArgumentType;
 use crate::command::context::command_context::CommandContext;
@@ -32,7 +29,11 @@ pub const ERROR_CANT_REMOVE: CommandErrorType<1> = CommandErrorType::new(
     translation::java::COMMANDS_SCHEDULE_CLEARED_FAILURE,
 );
 
-#[expect(dead_code)]
+const ERROR_UNKNOWN_TAG: CommandErrorType<1> = CommandErrorType::new(
+    translation::java::ARGUMENTS_FUNCTION_TAG_UNKNOWN,
+    translation::java::ARGUMENTS_FUNCTION_TAG_UNKNOWN,
+);
+
 pub const ERROR_MACRO: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_SCHEDULE_MACRO,
     translation::java::COMMANDS_SCHEDULE_MACRO,
@@ -55,55 +56,65 @@ impl SuggestionProvider for ScheduleSuggestionProvider {
 }
 
 fn execute_schedule(context: &CommandContext, replace: bool) -> Result<i32, CommandSyntaxError> {
-    let function_name = StringArgumentType::get(context, "function")?.to_string();
+    let id = FunctionArgumentType::get(context, "function")?;
+    let server = context.server();
+    let (function_name, is_tag, is_macro) = if let Some(tag) = id.strip_prefix('#') {
+        if !server.datapack_manager.has_function_tag(tag) {
+            return Err(
+                ERROR_UNKNOWN_TAG.create_without_context(TextComponent::text(tag.to_owned()))
+            );
+        }
+        (tag, true, false)
+    } else {
+        let Some(lines) = server.datapack_manager.function_lines(id) else {
+            return Err(
+                ERROR_UNKNOWN_FUNCTION.create_without_context(TextComponent::text(id.to_owned()))
+            );
+        };
+        (id, false, lines.iter().any(|line| line.starts_with('$')))
+    };
     let time = TimeArgumentType::get(context, "time")?;
 
     if time == 0 {
         return Err(ERROR_SAME_TICK.create_without_context());
     }
 
-    let server = context.server();
-    let current_tick = server.tick_count.load(Ordering::Relaxed) as u64;
-    let tick_time = current_tick + (time as u64);
-    let is_tag = function_name.starts_with('#');
+    if is_macro {
+        return Err(ERROR_MACRO.create_without_context());
+    }
+    let tick_time = context
+        .source
+        .world()
+        .get_world_age()
+        .wrapping_add(i64::from(time));
 
     server.scheduled_functions.schedule(
-        function_name.clone(),
+        id.to_owned(),
         tick_time,
-        function_name.clone(),
+        function_name.to_owned(),
         is_tag,
         replace,
     );
 
-    if is_tag {
-        context.source.send_feedback(
-            TextComponent::translate_cross(
-                translation::java::COMMANDS_SCHEDULE_CREATED_TAG,
-                translation::java::COMMANDS_SCHEDULE_CREATED_TAG,
-                [
-                    TextComponent::text(function_name),
-                    TextComponent::text(time.to_string()),
-                    TextComponent::text(tick_time.to_string()),
-                ],
-            ),
-            true,
-        );
+    let key = if is_tag {
+        translation::java::COMMANDS_SCHEDULE_CREATED_TAG
     } else {
-        context.source.send_feedback(
-            TextComponent::translate_cross(
-                translation::java::COMMANDS_SCHEDULE_CREATED_FUNCTION,
-                translation::java::COMMANDS_SCHEDULE_CREATED_FUNCTION,
-                [
-                    TextComponent::text(function_name),
-                    TextComponent::text(time.to_string()),
-                    TextComponent::text(tick_time.to_string()),
-                ],
-            ),
-            true,
-        );
-    }
+        translation::java::COMMANDS_SCHEDULE_CREATED_FUNCTION
+    };
+    context.source.send_feedback(
+        TextComponent::translate_cross(
+            key,
+            key,
+            [
+                TextComponent::text(function_name.to_owned()),
+                TextComponent::text(time.to_string()),
+                TextComponent::text(tick_time.to_string()),
+            ],
+        ),
+        true,
+    );
 
-    Ok((tick_time % (i32::MAX as u64)) as i32)
+    Ok(tick_time.rem_euclid(i64::from(i32::MAX)) as i32)
 }
 
 struct ScheduleExecutor {
@@ -120,7 +131,7 @@ struct ClearExecutor;
 
 impl CommandExecutor for ClearExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let function_name = StringArgumentType::get(context, "function")?;
+        let function_name = IdStringArgumentType::get(context, "function")?;
         let server = context.server();
         let count = server.scheduled_functions.remove(function_name);
 

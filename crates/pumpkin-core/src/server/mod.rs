@@ -513,7 +513,7 @@ impl Server {
             runtime: tokio::runtime::Handle::current(),
             simulation_executor,
             compute_executor,
-            scheduled_functions: Arc::new(crate::server::scheduler::ScheduledFunctionQueue::new()),
+            scheduled_functions: Arc::new(scheduler::ScheduledFunctionQueue::load(&world_path)?),
             server_guid: rand::random(),
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
@@ -1153,8 +1153,10 @@ impl Server {
             level_data.day_time = time.time_of_day;
             level_data.time = time.world_age;
         }
+        let folder = self.basic_config.get_world_path();
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(&level_data, &folder)?;
+        self.scheduled_functions.save(&folder)
     }
 
     // TODO: load off this thread into new state and swap it in at once, like vanilla
@@ -2342,11 +2344,6 @@ impl Server {
                         .execute_function(&server, &source, "#minecraft:tick");
 
                 server.plugin_manager.tick_loaders(&server);
-                server.scheduled_functions.tick(
-                    &server,
-                    server.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                );
-
                 server.sync_game_time();
             })
             .await?;

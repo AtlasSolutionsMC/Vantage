@@ -1266,6 +1266,21 @@ impl DatapackManager {
         .map_err(|error| error.to_string())?
     }
 
+    pub(crate) fn has_function_tag(&self, name: &str) -> bool {
+        self.function_tags
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(name)
+    }
+
+    pub(crate) fn function_lines(&self, name: &str) -> Option<Arc<[String]>> {
+        self.functions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
     pub fn get_function_names(&self) -> Vec<String> {
         let fns = self
             .functions
