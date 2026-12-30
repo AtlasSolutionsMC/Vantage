@@ -27,20 +27,19 @@ static ERROR_CHAIN_LIMIT_EXCEEDED: LiteralCommandErrorType =
 static ERROR_COMMAND_CHAIN_LIMIT_EXCEEDED: LiteralCommandErrorType =
     LiteralCommandErrorType::new("Maximum number of commands in a function chain reached");
 
-struct FunctionSuggestionProvider;
+pub(super) struct FunctionSuggestionProvider;
 
 impl SuggestionProvider for FunctionSuggestionProvider {
     fn suggest(
         &self,
         context: &CommandContext,
-        mut builder: SuggestionsBuilder,
+        builder: SuggestionsBuilder,
     ) -> SuggestionProviderResult {
-        let server = context.server();
-        let function_names = server.datapack_manager.get_function_names();
-        for name in function_names {
-            builder = builder.suggest(name);
-        }
-        builder.build()
+        let names = context.server().datapack_manager.get_function_names();
+        builder
+            .filter_and_suggest_tags(names.iter().filter_map(|name| name.strip_prefix('#')))
+            .filter_and_suggest_iter(names.into_iter().filter(|name| !name.starts_with('#')))
+            .build()
     }
 }
 

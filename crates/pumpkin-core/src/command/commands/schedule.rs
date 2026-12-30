@@ -5,6 +5,7 @@ use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
 
+use super::function::FunctionSuggestionProvider;
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::client_parsed::IdStringArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
@@ -37,23 +38,6 @@ pub const ERROR_MACRO: CommandErrorType<0> = CommandErrorType::new(
     translation::java::COMMANDS_SCHEDULE_MACRO,
 );
 
-struct FunctionSuggestionProvider;
-
-impl SuggestionProvider for FunctionSuggestionProvider {
-    fn suggest(
-        &self,
-        context: &CommandContext,
-        mut builder: SuggestionsBuilder,
-    ) -> SuggestionProviderResult {
-        let server = context.server();
-        let function_names = server.datapack_manager.get_function_names();
-        for name in function_names {
-            builder = builder.suggest(name);
-        }
-        builder.build()
-    }
-}
-
 struct ScheduleSuggestionProvider;
 
 impl SuggestionProvider for ScheduleSuggestionProvider {
@@ -64,7 +48,7 @@ impl SuggestionProvider for ScheduleSuggestionProvider {
     ) -> SuggestionProviderResult {
         let server = context.server();
         for id in server.scheduled_functions.get_event_ids() {
-            builder = builder.suggest(id);
+            builder = builder.filter_and_suggest_one(id);
         }
         builder.build()
     }
