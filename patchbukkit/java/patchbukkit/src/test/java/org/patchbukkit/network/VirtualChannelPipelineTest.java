@@ -28,7 +28,13 @@ public class VirtualChannelPipelineTest {
 
     @BeforeAll
     public static void setUp() throws Exception {
-        HeadlessPaperServer.boot(root);
+        org.patchbukkit.bootstrap.TestPluginConfiguration.install();
+        assertNotNull(HeadlessPaperServer.boot(root));
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void shutdown() {
+        assertTrue(HeadlessPaperServer.disablePlugins());
     }
 
     @Test
