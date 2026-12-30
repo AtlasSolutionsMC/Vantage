@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use crate::enchantment::EnchantmentHelper;
 use pumpkin_data::damage::DamageType;
+use pumpkin_data::effect::StatusEffect;
 
 use crate::entity::EntityBase;
 use crate::entity::decoration::armor_stand::ArmorStandEntity;
@@ -35,27 +36,32 @@ pub enum AttackType {
 }
 
 impl AttackType {
-    pub fn new(player: &Player, attack_cooldown_progress: f32) -> Self {
-        let entity = &player.get_entity();
-
-        let sprinting = entity.is_sprinting();
-        let on_ground = entity.on_ground.load(Ordering::Relaxed);
-        let fall_distance = player.living_entity.entity.fall_distance.load();
-        let held_item = player.inventory().held_item();
-
-        let sword = held_item.is_sword();
-        let is_bedrock = matches!(player.client.as_ref(), ClientPlatform::Bedrock(_));
-
-        let is_strong = attack_cooldown_progress > 0.9;
-        if sprinting && is_strong {
+    pub fn new(player: &Player, target: &dyn EntityBase, attack_cooldown_progress: f32) -> Self {
+        let full_strength = attack_cooldown_progress > 0.9;
+        if !full_strength {
+            return Self::Weak;
+        }
+        let entity = player.get_entity();
+        if entity.is_sprinting() {
             return Self::Knockback;
         }
 
-        if is_strong && !on_ground && fall_distance > 0.0 {
+        let on_ground = entity.on_ground.load(Ordering::Relaxed);
+        if entity.fall_distance.load() > 0.0
+            && !on_ground
+            && !player.on_climbable()
+            && !entity.is_in_water()
+            && !player.living_entity.has_effect(&StatusEffect::BLINDNESS)
+            && !entity.has_vehicle()
+            && target.get_living_entity().is_some()
+        {
             return Self::Critical;
         }
 
-        if sword && is_strong && !is_bedrock && on_ground {
+        if on_ground
+            && !matches!(player.client.as_ref(), ClientPlatform::Bedrock(_))
+            && player.inventory().held_item().is_sword()
+        {
             let max_speed = player
                 .living_entity
                 .get_attribute_value(&Attributes::MOVEMENT_SPEED)
@@ -66,15 +72,12 @@ impl AttackType {
             }
         }
 
-        if is_strong { Self::Strong } else { Self::Weak }
+        Self::Strong
     }
 }
 
-/// Checks smash eligibility, rejecting stale fall distance after a ground-only packet.
 pub fn can_smash_attack(attacker: &LivingEntity) -> bool {
-    attacker.entity.fall_distance.load() > 1.5
-        && !attacker.entity.on_ground.load(Ordering::Relaxed)
-        && !attacker.entity.is_fall_flying()
+    attacker.entity.fall_distance.load() > 1.5 && !attacker.entity.is_fall_flying()
 }
 
 /// Vanilla `MaceItem.getAttackDamageBonus`, before the enchantment part.
@@ -903,6 +906,70 @@ impl CombatTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::ai::test_support::java_sound_recipient;
+    use crate::test_support::TestServer;
+    use pumpkin_data::{Block, dimension::Dimension, entity::EntityType, potion::Effect};
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn falling_attacks_check_the_attacker_and_the_actual_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = TestServer::new();
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        let (player, _peer) = java_sound_recipient(&server, &world, "Attacker")?;
+        let pos = Vector3::new(1.5, 64.0, 1.5);
+        let vehicle = Arc::new(Entity::new(world.clone(), pos, &EntityType::MINECART));
+        let entity = player.get_entity();
+        entity.set_pos(pos);
+        entity.on_ground.store(false, Ordering::Relaxed);
+        entity.fall_distance.store(2.0);
+        let attack = || {
+            let target = crate::entity::r#type::from_type(
+                &EntityType::COW,
+                pos,
+                &world,
+                uuid::Uuid::new_v4(),
+            );
+            let living = target.get_living_entity().ok_or("missing cow")?;
+            let before = living.health.load();
+            player.last_attacked_ticks.store(40, Ordering::Relaxed);
+            player.attack(&target);
+            Ok::<_, &'static str>(before - living.health.load())
+        };
+        assert_eq!(attack()?, 1.5);
+        assert_eq!(
+            AttackType::new(&player, vehicle.as_ref(), 0.9),
+            AttackType::Weak
+        );
+        assert_eq!(
+            AttackType::new(&player, vehicle.as_ref(), 1.0),
+            AttackType::Strong
+        );
+
+        player
+            .living_entity
+            .add_effect(Effect::new(&StatusEffect::BLINDNESS, 40, 0));
+        assert_eq!(attack()?, 1.0);
+        player.living_entity.remove_effect(&StatusEffect::BLINDNESS);
+        entity.touching_water.store(true, Ordering::Relaxed);
+        assert_eq!(attack()?, 1.0);
+        entity.touching_water.store(false, Ordering::Relaxed);
+
+        let feet = entity.block_pos.load();
+        let flags = BlockFlags::UPDATE_KNOWN_SHAPE | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK;
+        world.set_block_state(&feet, Block::LADDER.default_state.id, flags);
+        assert_eq!(attack()?, 1.0);
+        world.set_block_state(&feet, Block::AIR.default_state.id, flags);
+        assert_eq!(attack()?, 1.5);
+        vehicle.add_passenger_silently(vehicle.clone(), player.clone());
+        assert_eq!(attack()?, 1.0);
+        Ok(())
+    }
 
     fn breach_mace(level: u16) -> ItemStack {
         let mut mace = ItemStack::new(1, &pumpkin_data::item::Item::MACE);
