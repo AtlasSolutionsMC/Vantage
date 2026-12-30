@@ -8,7 +8,7 @@ use crate::context::command_context::CommandContext;
 use crate::errors::command_syntax_error::CommandSyntaxError;
 use crate::node::attached::NodeId;
 use crate::node::detached::GlobalNodeId;
-use crate::source::{CommandSource, DummySource};
+use crate::source::{CommandSource, DummySource, ReturnValue};
 use crate::suggestion::provider::SuggestionProvider;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -60,6 +60,9 @@ pub enum RedirectModifier<S: CommandSource = DummySource> {
     /// Always returns only the source from the given context.
     KeepSource,
 
+    /// Run the continuation as a return from the enclosing function frame.
+    Return(fn(&S, ReturnValue)),
+
     /// Returns multiple [`CommandSource`]s from one context via
     /// custom behavior.
     Custom(Arc<RedirectModifierExecutor<S>>),
@@ -70,7 +73,7 @@ impl<S: CommandSource> RedirectModifier<S> {
     /// given [`CommandContext`].
     pub fn sources(&self, command_context: &CommandContext<S>) -> RedirectModifierResult<S> {
         match self {
-            Self::KeepSource => Ok(vec![command_context.source.clone()]),
+            Self::KeepSource | Self::Return(_) => Ok(vec![command_context.source.clone()]),
             Self::Custom(function) => function(command_context),
         }
     }

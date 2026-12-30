@@ -1,6 +1,5 @@
 use crate::server::Server;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -12,28 +11,17 @@ pub struct ScheduledFunctionEvent {
     pub is_tag: bool,
 }
 
-impl PartialOrd for ScheduledFunctionEvent {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ScheduledFunctionEvent {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.trigger_tick.cmp(&self.trigger_tick)
-    }
-}
-
 #[derive(Default)]
 pub struct ScheduledFunctionQueue {
-    queue: Mutex<BinaryHeap<ScheduledFunctionEvent>>,
+    // A tick preserves insertion order and contains at most one event per ID.
+    queue: Mutex<BTreeMap<u64, VecDeque<ScheduledFunctionEvent>>>,
 }
 
 impl ScheduledFunctionQueue {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            queue: Mutex::new(BinaryHeap::new()),
+            queue: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -50,17 +38,13 @@ impl ScheduledFunctionQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if replace {
-            let mut retained = Vec::new();
-            while let Some(event) = queue.pop() {
-                if event.id != id {
-                    retained.push(event);
-                }
-            }
-            for event in retained {
-                queue.push(event);
-            }
+            Self::remove_id(&mut queue, &id);
         }
-        queue.push(ScheduledFunctionEvent {
+        let events = queue.entry(trigger_tick).or_default();
+        if events.iter().any(|event| event.id == id) {
+            return;
+        }
+        events.push_back(ScheduledFunctionEvent {
             id,
             trigger_tick,
             function_name,
@@ -73,18 +57,17 @@ impl ScheduledFunctionQueue {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::remove_id(&mut queue, id)
+    }
+
+    fn remove_id(queue: &mut BTreeMap<u64, VecDeque<ScheduledFunctionEvent>>, id: &str) -> usize {
         let mut count = 0;
-        let mut retained = Vec::new();
-        while let Some(event) = queue.pop() {
-            if event.id == id {
-                count += 1;
-            } else {
-                retained.push(event);
-            }
-        }
-        for event in retained {
-            queue.push(event);
-        }
+        queue.retain(|_, events| {
+            let before = events.len();
+            events.retain(|event| event.id != id);
+            count += before - events.len();
+            !events.is_empty()
+        });
         count
     }
 
@@ -94,33 +77,60 @@ impl ScheduledFunctionQueue {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ids: Vec<String> = queue.iter().map(|e| e.id.clone()).collect();
+        let mut ids: Vec<String> = queue.values().flatten().map(|e| e.id.clone()).collect();
+        drop(queue);
         ids.sort();
         ids.dedup();
         ids
     }
 
-    pub fn tick(&self, server: &Arc<Server>, current_tick: u64) {
-        let mut to_run = Vec::new();
-        {
-            let mut queue = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while let Some(event) = queue.peek() {
-                if event.trigger_tick > current_tick {
-                    break;
-                }
-                if let Some(event) = queue.pop() {
-                    to_run.push(event);
-                }
-            }
+    fn pop_due(&self, current_tick: u64) -> Option<ScheduledFunctionEvent> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entry = queue.first_entry()?;
+        if *entry.key() > current_tick {
+            return None;
         }
-        for event in to_run {
+        let event = entry.get_mut().pop_front();
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        event
+    }
+
+    pub fn tick(&self, server: &Arc<Server>, current_tick: u64) {
+        // A callback can cancel or replace the next event at this very tick.
+        while let Some(event) = self.pop_due(current_tick) {
             let _ = crate::data::datapack::DatapackManager::execute_function_from_console(
                 server,
                 &event.function_name,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_deduplicates_only_identical_times_and_replace_preserves_other_ids() {
+        let queue = ScheduledFunctionQueue::new();
+        let add = |name: &str, time, replace| {
+            queue.schedule(name.into(), time, name.into(), false, replace)
+        };
+        add("first", 2, false);
+        add("second", 2, false);
+        add("first", 2, false);
+        add("first", 3, false);
+        assert_eq!(queue.remove("first"), 2);
+        add("first", 1, false);
+        add("first", 2, true);
+        assert!(queue.pop_due(1).is_none());
+        assert_eq!(queue.pop_due(2).unwrap().id, "second");
+        assert_eq!(queue.remove("first"), 1);
+        assert!(queue.pop_due(2).is_none());
     }
 }

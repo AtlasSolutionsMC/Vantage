@@ -2342,10 +2342,11 @@ impl Server {
                         .execute_function(&server, &source, "#minecraft:tick");
 
                 server.plugin_manager.tick_loaders(&server);
-                server.scheduled_functions.tick(
-                    &server,
-                    server.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                );
+                // Use the same clock as /schedule so a callback requeued for 1t waits a tick.
+                let game_time = source.world().get_world_age();
+                server
+                    .scheduled_functions
+                    .tick(&server, game_time.max(0) as u64);
 
                 server.sync_game_time();
             })

@@ -5,6 +5,8 @@ mod dimension_type;
 pub mod dynamic_registry_loader;
 pub mod dynamic_registry_manager;
 pub mod function_loader;
+mod function_macros;
+pub use function_macros::MacroError;
 pub mod item_modifier_loader;
 pub mod loot_table_loader;
 pub mod predicate_loader;
@@ -36,7 +38,7 @@ use pumpkin_nbt::{NbtCompound, nbt_compress::read_gzip_compound_tag};
 use pumpkin_protocol::codec::recipe::DynamicRecipe;
 use pumpkin_util::loot_table::DynamicLootTable;
 
-use crate::command::context::command_source::CommandSource;
+use crate::command::context::command_source::{CommandSource, ResultValueTaker, ReturnValue};
 use crate::server::Server;
 use crate::server::recipe::RecipeManager;
 use crate::world::loot::LootTableHandle;
@@ -137,6 +139,7 @@ thread_local! {
 pub enum FunctionRunError {
     /// The function or function tag does not exist, or could not be read.
     Unknown(String),
+    Instantiation(String, MacroError),
     /// The command chain already nested [`MAX_FUNCTION_CHAIN_DEPTH`] functions.
     ChainLimitExceeded,
     /// The command chain dispatched [`MAX_FUNCTION_CHAIN_COMMANDS`] commands.
@@ -147,6 +150,7 @@ impl fmt::Display for FunctionRunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unknown(reason) => f.write_str(reason),
+            Self::Instantiation(id, reason) => write!(f, "Cannot instantiate {id}: {reason:?}"),
             Self::ChainLimitExceeded => write!(
                 f,
                 "Maximum number of nested function calls reached ({MAX_FUNCTION_CHAIN_DEPTH})"
@@ -156,6 +160,83 @@ impl fmt::Display for FunctionRunError {
                 "Maximum number of commands in a function chain reached ({MAX_FUNCTION_CHAIN_COMMANDS})"
             ),
         }
+    }
+}
+
+pub(crate) struct FunctionBody {
+    pub id: String,
+    lines: Arc<[String]>,
+}
+
+impl FunctionBody {
+    pub(crate) fn is_macro(&self) -> bool {
+        self.lines.iter().any(|line| line.starts_with('$'))
+    }
+
+    fn expand(
+        &self,
+        template: &str,
+        args: Option<&NbtCompound>,
+    ) -> Result<String, FunctionRunError> {
+        function_macros::expand(template, args)
+            .map_err(|reason| FunctionRunError::Instantiation(self.id.clone(), reason))
+    }
+
+    // Validate before the first side effect. Discard expanded text after each line
+    // instead of keeping every repetition of a large argument in memory.
+    fn validate(
+        &self,
+        server: &Server,
+        source: &CommandSource,
+        args: Option<&NbtCompound>,
+    ) -> Result<(), FunctionRunError> {
+        for template in self.lines.iter().filter_map(|line| line.strip_prefix('$')) {
+            let line = self.expand(template, args)?;
+            let dispatcher = server.command_dispatcher.load();
+            let parsed = dispatcher.parse_input(&line, source);
+            if parsed.reader.remaining_length() != 0
+                || parsed.context.last_child().command.is_none()
+            {
+                let reason = parsed.errors.values().next().map_or_else(
+                    || "Unknown or incomplete command".to_owned(),
+                    |error| error.message.clone().get_text(),
+                );
+                return Err(FunctionRunError::Instantiation(
+                    self.id.clone(),
+                    MacroError::Parse(line, reason),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit(
+        &self,
+        args: Option<&NbtCompound>,
+        mut visit: impl FnMut(&str) -> bool,
+    ) -> Result<usize, FunctionRunError> {
+        let mut count = 0;
+        for line in self.lines.iter() {
+            if let Some(error) = DatapackManager::boundary_limit() {
+                return Err(error);
+            }
+            if !FunctionChainGuard::count_command() {
+                return Err(FunctionRunError::CommandChainLimitExceeded);
+            }
+            let stop = if let Some(template) = line.strip_prefix('$') {
+                visit(&self.expand(template, args)?)
+            } else {
+                visit(line)
+            };
+            count += 1;
+            if let Some(error) = DatapackManager::boundary_limit() {
+                return Err(error);
+            }
+            if stop {
+                break;
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -1290,23 +1371,63 @@ impl DatapackManager {
         source: &CommandSource,
         name: &str,
     ) -> Result<usize, FunctionRunError> {
-        let Ok(_guard) = FunctionChainGuard::enter() else {
-            return Err(FunctionRunError::ChainLimitExceeded);
-        };
-
-        self.visit_function_lines(name, |line| {
-            server
-                .command_dispatcher
-                .load()
-                .handle_command(source, line);
-        })
+        let functions = self.resolve_functions(name)?;
+        Self::run_functions(server, source, &functions, None, |_, _| false)
     }
 
+    pub(crate) fn run_functions(
+        server: &Server,
+        source: &CommandSource,
+        functions: &[FunctionBody],
+        args: Option<&NbtCompound>,
+        mut returned: impl FnMut(&str, ReturnValue) -> bool,
+    ) -> Result<usize, FunctionRunError> {
+        let _guard = FunctionChainGuard::enter()?;
+        let mut executed = 0;
+        for body in functions {
+            let slot = Arc::new(std::sync::OnceLock::new());
+            let mut local = source
+                .clone()
+                .with_silent()
+                .with_command_result_taker(ResultValueTaker::new());
+            local.function_return = Some(slot.clone());
+            body.validate(server, &local, args)?;
+            executed += body.visit(args, |line| {
+                server
+                    .command_dispatcher
+                    .load()
+                    .handle_command(&local, line);
+                slot.get().is_some()
+            })?;
+            if let Some(value) = slot.get()
+                && returned(&body.id, *value)
+            {
+                break;
+            }
+        }
+        Ok(executed)
+    }
+
+    #[cfg(test)]
     fn visit_function_lines(
         &self,
         name: &str,
         mut visit: impl FnMut(&str),
     ) -> Result<usize, FunctionRunError> {
+        let mut total = 0;
+        for body in self.resolve_functions(name)? {
+            total += body.visit(None, |line| {
+                visit(line);
+                false
+            })?;
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn resolve_functions(
+        &self,
+        name: &str,
+    ) -> Result<Vec<FunctionBody>, FunctionRunError> {
         let (functions_to_run, is_tag) = if let Some(tag_name) = name.strip_prefix('#') {
             let tags = self
                 .function_tags
@@ -1337,32 +1458,15 @@ impl DatapackManager {
                     }
                     continue;
                 };
-                functions.push(Arc::clone(lines));
+                functions.push(FunctionBody {
+                    id: fn_id,
+                    lines: Arc::clone(lines),
+                });
             }
             functions
         };
 
-        let mut total_executed = 0;
-        for lines in functions {
-            if let Some(error) = Self::boundary_limit() {
-                return Err(error);
-            }
-            for line in lines.iter() {
-                if let Some(error) = Self::boundary_limit() {
-                    return Err(error);
-                }
-                if !FunctionChainGuard::count_command() {
-                    return Err(FunctionRunError::CommandChainLimitExceeded);
-                }
-                visit(line);
-                total_executed += 1;
-                if let Some(error) = Self::boundary_limit() {
-                    return Err(error);
-                }
-            }
-        }
-
-        Ok(total_executed)
+        Ok(functions)
     }
 
     fn boundary_limit() -> Option<FunctionRunError> {
@@ -3023,6 +3127,124 @@ mod tests {
                 .is_flat()
         );
         restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn function_arguments_are_validated_before_execution_and_returns_are_local() {
+        let server = disposable_server();
+        {
+            let mut functions = server.datapack_manager.functions.write().unwrap();
+            for (id, body) in [
+                (
+                    "test:macro",
+                    "data modify storage test:out started set value 1\n$return $(value)",
+                ),
+                (
+                    "test:outer",
+                    "function test:macro {value:6b}\nreturn run data get storage test:out started\ndata remove storage test:out started",
+                ),
+            ] {
+                functions.insert(id.to_owned(), body.lines().map(str::to_owned).collect());
+            }
+        }
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
+        let dispatcher = server.command_dispatcher.load();
+        let run = |input: &str| dispatcher.execute_input(input, &source);
+        for bad in [
+            "function test:macro",
+            "function test:macro {}",
+            "function test:macro {value:'not_an_integer'}",
+            "schedule function test:macro 10t",
+            "schedule function test:missing 10t",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
+        }
+        assert!(server.scheduled_functions.get_event_ids().is_empty());
+        assert_eq!(
+            run("execute unless data storage test:out started").ok(),
+            Some(1)
+        );
+        assert_eq!(run("function test:outer").ok(), Some(1));
+        assert_eq!(run("data get storage test:out started").ok(), Some(1));
+        assert_eq!(
+            run("data merge storage test:in {args:{value:27s}}").ok(),
+            Some(1)
+        );
+        assert_eq!(
+            run("function test:macro with storage test:in args").ok(),
+            Some(27)
+        );
+        assert!(run("function test:macro with storage test:in args.value").is_err());
+    }
+
+    #[tokio::test]
+    async fn function_stores_distinguish_failure_zero_and_fallthrough() {
+        let server = disposable_server();
+        {
+            let mut functions = server.datapack_manager.functions.write().unwrap();
+            for (id, body) in [
+                ("test:fail", "return fail\nreturn 1"),
+                ("test:zero", "return 0"),
+                ("test:none", "scoreboard players add calls out 1"),
+                ("test:nested", "return run function test:fail\nreturn 1"),
+                ("test:empty", "return run function test:none\nreturn 1"),
+                (
+                    "test:filtered",
+                    "return run execute if data storage test:out missing run return 1\nreturn 2",
+                ),
+                ("test:first", "return run function #test:group"),
+                ("test:four", "return 4"),
+                ("test:five", "return 5"),
+            ] {
+                functions.insert(id.to_owned(), body.lines().map(str::to_owned).collect());
+            }
+        }
+        server
+            .datapack_manager
+            .function_tags
+            .write()
+            .unwrap()
+            .insert(
+                "test:group".into(),
+                ["test:none", "test:four", "test:five"]
+                    .map(String::from)
+                    .into(),
+            );
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
+        let dispatcher = server.command_dispatcher.load();
+        let run = |input: &str| dispatcher.execute_input(input, &source).unwrap();
+        run("scoreboard objectives add out dummy");
+        for (command, success, result) in [
+            ("return fail", 0, 0),
+            ("function test:zero", 1, 0),
+            ("function test:fail", 0, 0),
+            ("function test:nested", 0, 0),
+            ("function test:empty", 0, 0),
+            ("function test:filtered", 0, 0),
+            ("function test:none", 42, 42),
+            ("function test:first", 1, 4),
+            ("function #test:group", 1, 9),
+        ] {
+            run("scoreboard players set success out 42");
+            run("scoreboard players set result out 42");
+            run(&format!(
+                "execute store success score success out store result score result out run {command}"
+            ));
+            assert_eq!(
+                run("scoreboard players get success out"),
+                success,
+                "{command}"
+            );
+            assert_eq!(
+                run("scoreboard players get result out"),
+                result,
+                "{command}"
+            );
+        }
     }
 
     #[tokio::test]

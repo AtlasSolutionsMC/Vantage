@@ -58,6 +58,7 @@ pub struct CommandSource {
     pub server: Option<Arc<Server>>,
     pub silent: bool,
     pub command_result_taker: ResultValueTaker,
+    pub(crate) function_return: Option<Arc<std::sync::OnceLock<ReturnValue>>>,
     pub entity_anchor: EntityAnchor,
 }
 
@@ -85,6 +86,7 @@ impl CommandSource {
             server: None,
             silent: false,
             command_result_taker: ResultValueTaker::new(),
+            function_return: None,
             entity_anchor: EntityAnchor::Feet,
         }
     }
@@ -112,6 +114,7 @@ impl CommandSource {
             server: Some(server),
             silent: false,
             command_result_taker: ResultValueTaker(Vec::new()),
+            function_return: None,
             entity_anchor: EntityAnchor::Feet,
         }
     }
@@ -120,19 +123,7 @@ impl CommandSource {
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_output(self, output: CommandSender) -> Self {
-        Self {
-            output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { output, ..self }
     }
 
     /// Returns a new [`CommandSource`] with the specified world and
@@ -140,17 +131,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_world(self, world: Arc<World>) -> Self {
         Self {
-            output: self.output,
             world: Some(world),
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: true,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -164,14 +146,9 @@ impl CommandSource {
             output: self.output,
             world: self.world,
             entity: Some(entity),
-            position: self.position,
-            rotation: self.rotation,
             name,
             display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -179,38 +156,14 @@ impl CommandSource {
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_position(self, position: Vector3<f64>) -> Self {
-        Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { position, ..self }
     }
 
     /// Returns a new [`CommandSource`] with the specified rotation and
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_rotation(self, rotation: Vector2<f32>) -> Self {
-        Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { rotation, ..self }
     }
 
     /// Merges the given takers with this one, returning a new [`CommandSource`] with
@@ -226,17 +179,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_silent(self) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
             silent: true,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -245,17 +189,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_command_result_taker(self, command_result_taker: ResultValueTaker) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
             command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -264,17 +199,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_entity_anchor(self, entity_anchor: EntityAnchor) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: true,
-            command_result_taker: self.command_result_taker,
             entity_anchor,
+            ..self
         }
     }
 
@@ -493,6 +419,7 @@ impl pumpkin_command::source::CommandSource for CommandSource {
 
     fn call_result(&self, result: ReturnValue) -> Result<(), CommandSyntaxError> {
         if result.success_value()
+            && self.function_return.is_none()
             && let crate::command::CommandSender::CommandBlock(block_entity, ..) = &self.output
         {
             block_entity
