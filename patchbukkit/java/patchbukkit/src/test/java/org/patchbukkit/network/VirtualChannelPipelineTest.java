@@ -18,6 +18,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.patchbukkit.bootstrap.HeadlessPaperServer;
+import org.patchbukkit.bootstrap.TestPluginConfiguration;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -28,6 +29,7 @@ public class VirtualChannelPipelineTest {
 
     @BeforeAll
     public static void setUp() throws Exception {
+        TestPluginConfiguration.install(true);
         HeadlessPaperServer.boot(root);
     }
 

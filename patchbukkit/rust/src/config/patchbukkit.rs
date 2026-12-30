@@ -52,13 +52,9 @@ pub struct PluginsConfig {
     /// List of plugin names to skip loading (case-insensitive)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
-    /// Only load plugins that declare folia-supported: true in their plugin descriptor
-    #[serde(default = "default_require_folia_support")]
-    pub require_folia_support: bool,
-}
-
-fn default_require_folia_support() -> bool {
-    true
+    /// Read old configurations without offering a policy switch in new ones.
+    #[serde(default, skip_serializing)]
+    require_folia_support: Option<bool>,
 }
 
 fn default_plugins_dir() -> String {
@@ -70,7 +66,7 @@ impl Default for PluginsConfig {
         Self {
             directory: default_plugins_dir(),
             disabled: Vec::new(),
-            require_folia_support: default_require_folia_support(),
+            require_folia_support: None,
         }
     }
 }
@@ -174,7 +170,7 @@ impl PatchBukkitConfig {
         plugins: PluginsConfig {
             directory: String::new(),
             disabled: Vec::new(),
-            require_folia_support: true,
+            require_folia_support: None,
         },
         libraries: LibrariesConfig {
             download_dependencies: true,
@@ -192,7 +188,13 @@ impl PatchBukkitConfig {
     };
 
     pub fn parse<S: AsRef<str>>(config: S) -> Result<Self, toml::de::Error> {
-        toml::from_str(config.as_ref())
+        let mut config: Self = toml::from_str(config.as_ref())?;
+        if config.plugins.require_folia_support.take() == Some(false) {
+            tracing::warn!(
+                "Ignoring require-folia-support = false: Java plugins must declare Folia support"
+            );
+        }
+        Ok(config)
     }
 
     pub fn get_or_create<P: AsRef<Path>>(config_path: P) -> anyhow::Result<Self> {
@@ -223,8 +225,7 @@ directory = "patchbukkit-plugins"
 # List of plugin names to skip loading (case-insensitive)
 disabled = []
 
-# Only load plugins that declare folia-supported: true in plugin.yml/paper-plugin.yml
-require-folia-support = true
+# Java plugins must declare folia-supported: true in the descriptor used by Paper.
 
 [libraries]
 # Automatically download declared Maven libraries for plugins

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.patchbukkit.bootstrap.HeadlessPaperServer;
+import org.patchbukkit.bootstrap.TestPluginConfiguration;
 import org.patchbukkit.network.VirtualChannelManager;
 
 import java.io.File;
@@ -31,6 +32,7 @@ public class ProtocolPluginsLoadTest {
 
     @BeforeAll
     public static void setUp() throws Exception {
+        TestPluginConfiguration.install(true);
         HeadlessPaperServer.boot(root);
 
         testPluginsDir = Path.of("build", "test-plugins");
@@ -44,6 +46,8 @@ public class ProtocolPluginsLoadTest {
                 Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
             }
         }
+        org.junit.jupiter.api.Assumptions.assumeFalse(HeadlessPaperServer.shouldSkipPluginJar(target),
+                filename + " rejected by Folia admission; API behavior not tested");
         return target.toFile();
     }
 

@@ -67,6 +67,10 @@ public class HeadlessPaperServerTest {
         PLUGIN_LIFECYCLE_LOG.add("load:" + plugin.getName());
     }
 
+    public static void recordInitialization(String name) {
+        PLUGIN_LIFECYCLE_LOG.add("init:" + name);
+    }
+
     public static void recordPluginOnEnable(org.bukkit.plugin.java.JavaPlugin plugin) {
         PLUGIN_LIFECYCLE_LOG.add("enable:" + plugin.getName() + ":worlds=" + Bukkit.getWorlds().size());
         if ("ZzCore".equals(plugin.getName())) {
@@ -88,6 +92,10 @@ public class HeadlessPaperServerTest {
         byte[] classBytes = new net.bytebuddy.ByteBuddy()
             .subclass(org.bukkit.plugin.java.JavaPlugin.class)
             .name(mainClassName)
+            .invokable(net.bytebuddy.matcher.ElementMatchers.isTypeInitializer())
+            .intercept(net.bytebuddy.implementation.MethodCall.invoke(
+                HeadlessPaperServerTest.class.getMethod("recordInitialization", String.class)
+            ).with(mainClassName))
             .method(net.bytebuddy.matcher.ElementMatchers.named("onLoad"))
             .intercept(net.bytebuddy.implementation.MethodCall.invoke(
                 HeadlessPaperServerTest.class.getMethod("recordPluginOnLoad", org.bukkit.plugin.java.JavaPlugin.class)
@@ -124,6 +132,7 @@ public class HeadlessPaperServerTest {
 
     @BeforeAll
     static void boot() throws Exception {
+        TestPluginConfiguration.install(false);
         Path pluginsDir = root.resolve("plugins");
         Files.createDirectories(pluginsDir);
 
@@ -138,12 +147,14 @@ public class HeadlessPaperServerTest {
                 "name: AaLeaf",
                 "version: '1.0.0'",
                 "main: testplugins.AaLeafPlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: POSTWORLD",
                 "depend:",
                 "  - ZzCore",
                 "softdepend:",
-                "  - MmMiddle"
+                "  - MmMiddle",
+                "  - Unsupported"
             ),
             "testplugins.AaLeafPlugin"
         );
@@ -154,6 +165,7 @@ public class HeadlessPaperServerTest {
                 "name: MmMiddle",
                 "version: '1.0.0'",
                 "main: testplugins.MmMiddlePlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: POSTWORLD",
                 "dependencies:",
@@ -174,14 +186,34 @@ public class HeadlessPaperServerTest {
                 "name: ZzCore",
                 "version: '1.0.0'",
                 "main: testplugins.ZzCorePlugin",
+                "folia-supported: true",
                 "api-version: '1.21'",
                 "load: STARTUP"
             ),
             "testplugins.ZzCorePlugin"
         );
 
+        writePluginJar(pluginsDir.resolve("unsupported.jar"), "plugin.yml",
+            "name: Unsupported\nversion: '1.0'\nmain: testplugins.Unsupported\napi-version: '1.21'\n"
+                + "custom:\n  folia-supported: true\n", "testplugins.Unsupported");
+        writePluginJar(pluginsDir.resolve("needs.jar"), "plugin.yml",
+            "name: NeedsUnsupported\nversion: '1.0'\nmain: testplugins.NeedsUnsupported\napi-version: '1.21'\n"
+                + "folia-supported: true\ndepend: [Unsupported]\n", "testplugins.NeedsUnsupported");
         server = HeadlessPaperServer.boot(root);
         bukkitServerAfterBoot = Bukkit.getServer();
+    }
+
+    @Test
+    void rejectionPrecedesInitializationAtBootAndRuntime() throws Exception {
+        assertTrue(PLUGIN_LIFECYCLE_LOG.contains("init:testplugins.AaLeafPlugin"), PLUGIN_LIFECYCLE_LOG::toString);
+        Path late = root.resolve("late.jar");
+        writePluginJar(late, "paper-plugin.yml",
+            "name: LateUnsupported\nversion: '1.0'\nmain: testplugins.LateUnsupported\napi-version: '1.21'\n"
+                + "folia-supported: 'true'\n", "testplugins.LateUnsupported");
+        assertThrows(org.bukkit.plugin.InvalidPluginException.class, () -> Bukkit.getPluginManager().loadPlugin(late.toFile()));
+        assertFalse(PLUGIN_LIFECYCLE_LOG.stream().anyMatch(s -> s.contains("Unsupported")), PLUGIN_LIFECYCLE_LOG::toString);
+        assertNull(Bukkit.getPluginManager().getPlugin("Unsupported"));
+        assertNull(Bukkit.getPluginManager().getPlugin("NeedsUnsupported"));
     }
 
     @Test
