@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1 align="center">Vantage · <img src="./assets/openai-astra-6.3.png" alt="OpenAI Astra 6.3" width="280" align="middle" /></h1>
+<h1 align="center">Vantage · <sup><img src="./assets/openai-astra-6.3.png" alt="OpenAI Astra 6.3" width="280" align="middle" /></sup></h1>
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-yellow.svg)](LICENSE)
 
