@@ -783,7 +783,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Op(PermissionLvl::Zero),
     ));
 
-    dispatcher.register_with_aliases(
+    dispatcher.register(
         command("pumpkin", DESCRIPTION)
             .requires(PERMISSION)
             .then(literal("contributors").executes(ContributorsExecutor))
@@ -796,7 +796,6 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                     ),
             )
             .executes(Executor),
-        &["version"],
     );
 }
 

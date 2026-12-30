@@ -98,6 +98,7 @@ mod title;
 mod tps;
 mod transfer;
 mod trigger;
+mod version;
 mod waypoint;
 mod weather;
 mod whitelist;
@@ -166,6 +167,7 @@ pub fn default_dispatcher(
     fill::register(&mut dispatcher, registry);
     clear::register(&mut dispatcher, registry);
     pumpkin::register(&mut dispatcher, registry);
+    version::register(&mut dispatcher, registry);
     me::register(&mut dispatcher, registry);
     msg::register(&mut dispatcher, registry);
     tps::register(&mut dispatcher, registry);
@@ -207,9 +209,29 @@ pub fn default_dispatcher(
     pardonip::register(&mut dispatcher, registry);
     whitelist::register(&mut dispatcher, registry);
 
+    register_namespaces(&mut dispatcher);
     apply_command_overrides(&mut dispatcher, registry, commands_config);
 
     dispatcher
+}
+
+fn register_namespaces(dispatcher: &mut CommandDispatcher) {
+    for id in dispatcher.tree.get_root_children() {
+        let name = &dispatcher.tree[id].meta.literal_lowercase;
+        if name.contains(':') {
+            continue;
+        }
+        let primary = dispatcher.primary_command_name(name);
+        let namespace = match primary.as_str() {
+            "help" | "version" | "plugins" => "bukkit",
+            "tps" | "mspt" => "paper",
+            "plugin" | "pumpkin" => "pumpkin",
+            _ => "minecraft",
+        };
+        if let Some(target) = dispatcher.tree.get(&primary) {
+            dispatcher.register_alias(target, &format!("{namespace}:{name}"));
+        }
+    }
 }
 
 /// Applies the per-command settings from the server configuration on top of the
@@ -248,6 +270,9 @@ fn apply_command_overrides(
             let primary = dispatcher.primary_command_name(&name);
 
             dispatcher.disable_command(name);
+            if matches!(primary.as_str(), "version" | "help") {
+                dispatcher.disable_command(format!("minecraft:{primary}"));
+            }
             dispatcher.disable_command(primary.clone());
             // Node-based commands keep their aliases as redirecting root nodes,
             // so flag those too.
@@ -291,14 +316,19 @@ fn apply_command_overrides(
 ///
 /// Follows the `<namespace>:command.<name>` convention by probing the registry.
 fn resolve_permission_node(
-    _dispatcher: &CommandDispatcher,
+    dispatcher: &CommandDispatcher,
     registry: &PermissionRegistry,
     name: &str,
 ) -> Option<String> {
-    for namespace in ["minecraft", "pumpkin"] {
-        let candidate = format!("{namespace}:command.{name}");
-        if registry.get_permission(&candidate).is_some() {
-            return Some(candidate);
+    let name = dispatcher.primary_command_name(name);
+    let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+    // Older permission nodes such as banip and pardonip omit the hyphen.
+    for spelling in [name, &name.replace('-', "")] {
+        for namespace in ["minecraft", "pumpkin"] {
+            let candidate = format!("{namespace}:command.{spelling}");
+            if registry.get_permission(&candidate).is_some() {
+                return Some(candidate);
+            }
         }
     }
 
@@ -471,13 +501,31 @@ mod override_tests {
     }
 
     #[test]
-    fn version_is_an_alias_of_pumpkin() {
+    fn version_aliases_share_overrides_without_disabling_pumpkin() {
+        let mut commands = CommandsConfig::default();
+        disabled(&mut commands, "ver");
+        permission(&mut commands, "pl", PermissionLvl::Four);
         let manager = PermissionManager::new();
-        let dispatcher = default_dispatcher(&manager, &CommandsConfig::default());
+        let dispatcher = default_dispatcher(&manager, &commands);
 
-        assert!(dispatcher.has_command("version"));
-        assert_eq!(dispatcher.primary_command_name("version"), "pumpkin");
-        assert!(!dispatcher.has_command("ver"));
+        for name in [
+            "version",
+            "ver",
+            "about",
+            "bukkit:version",
+            "bukkit:ver",
+            "minecraft:version",
+        ] {
+            assert!(dispatcher.is_disabled(name));
+        }
+        assert!(!dispatcher.is_disabled("pumpkin"));
+        assert_eq!(
+            manager
+                .get_permission("pumpkin:command.plugins")
+                .unwrap()
+                .default,
+            PermissionDefault::Op(PermissionLvl::Four)
+        );
     }
 }
 

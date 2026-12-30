@@ -328,6 +328,7 @@ notify = { version = "9.0.0", default-features = false, features = [
     "macos_fsevent",
 ] }
 
+strsim = "0.11"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 xxhash-rust = { version = "0.8", default-features = false, features = [
     "xxh64",

@@ -3216,6 +3216,7 @@ dependencies = [
  "serde_repr",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "strsim",
  "subtle",
  "sysinfo",
  "tempfile",

@@ -2109,36 +2109,64 @@ impl PluginManager {
         plugins.iter().map(|p| p.metadata.clone()).collect()
     }
 
+    fn resident_entries(&self, states: Option<&HashMap<String, PluginState>>) -> Vec<PluginEntry> {
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plugins
+            .iter()
+            .map(|p| PluginEntry {
+                status: if p.is_active && p.instance.is_some() {
+                    PluginStatus::Active
+                } else {
+                    match states.and_then(|states| states.get(&p.metadata.name)) {
+                        Some(PluginState::Loading) => PluginStatus::Loading,
+                        Some(PluginState::Failed(error)) => PluginStatus::Failed(error.clone()),
+                        _ => PluginStatus::Unloaded,
+                    }
+                },
+                metadata: Some(p.metadata.clone()),
+                path: p.path.clone(),
+                can_unload: p.loader.can_unload(),
+            })
+            .collect()
+    }
+
+    /// Public command listings only include named plugins, never file names or loader errors.
+    pub(crate) fn command_plugins(&self) -> Vec<PluginEntry> {
+        let mut entries = self.resident_entries(None);
+        {
+            let inactive = self
+                .inactive
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.extend(
+                inactive
+                    .values()
+                    .filter(|entry| entry.metadata.is_some())
+                    .cloned(),
+            );
+        };
+        entries.retain(|entry| {
+            entry
+                .metadata
+                .as_ref()
+                .is_some_and(PluginMetadata::has_valid_name)
+        });
+        entries.sort_by_cached_key(|entry| entry.name().to_ascii_lowercase());
+        entries.dedup_by(|a, b| a.name().eq_ignore_ascii_case(&b.name()));
+        entries
+    }
+
     /// Every plugin file the manager knows about: running, unloaded, failed or without a loader.
     ///
     /// Sorted by name; the first, richer record wins when a file is listed more than once.
     pub async fn plugin_entries(&self) -> Vec<PluginEntry> {
-        let states = self.plugin_states.read().await;
-
-        let mut entries: Vec<PluginEntry> = {
-            let plugins = self
-                .plugins
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            plugins
-                .iter()
-                .map(|p| PluginEntry {
-                    status: if p.is_active && p.instance.is_some() {
-                        PluginStatus::Active
-                    } else {
-                        match states.get(&p.metadata.name) {
-                            Some(PluginState::Loading) => PluginStatus::Loading,
-                            Some(PluginState::Failed(error)) => PluginStatus::Failed(error.clone()),
-                            _ => PluginStatus::Unloaded,
-                        }
-                    },
-                    metadata: Some(p.metadata.clone()),
-                    path: p.path.clone(),
-                    can_unload: p.loader.can_unload(),
-                })
-                .collect()
+        let mut entries = {
+            let states = self.plugin_states.read().await;
+            self.resident_entries(Some(&states))
         };
-        drop(states);
 
         {
             let inactive = self

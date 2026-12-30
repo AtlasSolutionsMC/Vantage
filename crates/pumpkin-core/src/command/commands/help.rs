@@ -1,371 +1,399 @@
-use crate::command::CommandSource;
-use crate::command::argument_builder::{ArgumentBuilder, argument, command};
-use crate::command::argument_types::argument_type::{ArgumentType, JavaClientArgumentType};
-use crate::command::argument_types::core::string::StringArgumentType;
-use crate::command::context::command_context::CommandContext;
-use crate::command::errors::command_syntax_error::CommandSyntaxError;
-use crate::command::errors::error_types::{
-    CommandErrorType, INTEGER_TOO_HIGH, INTEGER_TOO_LOW, LiteralCommandErrorType,
+use std::collections::{BTreeMap, BTreeSet};
+
+use pumpkin_util::{
+    permission::{Permission, PermissionDefault, PermissionRegistry},
+    text::{TextComponent, click::ClickEvent, color::NamedColor},
 };
-use crate::command::node::dispatcher::CommandDispatcher;
-use crate::command::node::{CommandExecutor, CommandExecutorResult};
-use crate::command::string_reader::StringReader;
-use pumpkin_protocol::java::client::play::StringProtoArgBehavior;
-use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
-use pumpkin_util::text::TextComponent;
-use pumpkin_util::text::click::ClickEvent;
-use pumpkin_util::text::color::{Color, NamedColor};
 
-const NO_COMMANDS_ERROR_TYPE: LiteralCommandErrorType =
-    LiteralCommandErrorType::new("No commands are available to show help for");
-const FAILED_ERROR_TYPE: CommandErrorType<0> =
-    CommandErrorType::new("commands.help.failed", "commands.help.failed");
-const PLUGIN_NOT_FOUND_ERROR_TYPE: LiteralCommandErrorType =
-    LiteralCommandErrorType::new("Plugin not found or has no commands");
+use crate::command::{
+    CommandSource,
+    argument_builder::{ArgumentBuilder, argument, command},
+    argument_types::core::string::StringArgumentType,
+    context::command_context::CommandContext,
+    errors::error_types::CommandErrorType,
+    node::{CommandExecutor, CommandExecutorResult, dispatcher::CommandDispatcher},
+    suggestion::{
+        provider::{SuggestionProvider, SuggestionProviderResult},
+        suggestions::SuggestionsBuilder,
+    },
+};
 
-const DESCRIPTION: &str = "Print a help message.";
+const DESCRIPTION: &str = "Shows the help menu";
 const PERMISSION: &str = "minecraft:command.help";
+const TOPIC: &str = "topic";
+const PAGE_HEIGHT: usize = 9;
+const PAGE_WIDTH: usize = 55;
+const MAX_FUZZY_TOPIC_LENGTH: usize = 256;
 
-const ARG: &str = "command";
+struct Help;
+struct VanillaHelp;
 
-const COMMANDS_PER_PAGE: usize = 7;
-
-enum HelpArgument {
-    CommandOrPlugin(String),
-    Page(usize),
-}
-
-struct HelpArgumentType;
-impl ArgumentType<CommandSource> for HelpArgumentType {
-    type Item = HelpArgument;
-
-    fn parse(&self, reader: &mut StringReader) -> Result<Self::Item, CommandSyntaxError> {
-        let reader_start = reader.cursor();
-
-        match reader.read_int() {
-            Ok(integer) => {
-                if integer < 1 {
-                    reader.set_cursor(reader_start);
-                    Err(INTEGER_TOO_LOW.create(
-                        reader,
-                        TextComponent::text("1"),
-                        TextComponent::text(integer.to_string()),
-                    ))
-                } else if let Ok(a) = integer.try_into() {
-                    Ok(HelpArgument::Page(a))
-                } else {
-                    reader.set_cursor(reader_start);
-                    Err(INTEGER_TOO_HIGH.create(
-                        reader,
-                        TextComponent::text(usize::MAX.to_string()),
-                        TextComponent::text(integer.to_string()),
-                    ))
-                }
-            }
-            Err(error) => {
-                // Hacky way to greedily parse the remaining text.
-                // This can never fail.
-                //
-                // We use greedy phrases for now
-                // as the `?` command as the argument
-                // doesn't work for the unquoted word one.
-                let mut text = ArgumentType::<CommandSource>::parse(
-                    &StringArgumentType::GreedyPhrase,
-                    reader,
-                )?;
-
-                {
-                    let mut integer_text = text.as_str();
-                    if let Some(magnitude) = integer_text.strip_prefix("-") {
-                        integer_text = magnitude;
-                    }
-                    if !integer_text.is_empty() && integer_text.chars().all(|c| c.is_ascii_digit())
-                    {
-                        // The number was too large/small to be parsed into an i32.
-                        // Instead of parsing it as a command,
-                        // we act like we parsed it like an integer.
-                        reader.set_cursor(reader_start);
-                        return Err(error);
-                    }
-                }
-
-                if text.starts_with('/') {
-                    text.remove(0);
-                }
-
-                Ok(HelpArgument::CommandOrPlugin(text))
-            }
-        }
-    }
-
-    fn client_side_parser(&'_ self) -> JavaClientArgumentType {
-        JavaClientArgumentType::String(StringProtoArgBehavior::GreedyPhrase)
-    }
-}
-
-impl HelpCommandExecutor {
-    fn create_help_command_with_given_page_number(
-        page_number: usize,
-        arrow: &'static str,
-    ) -> TextComponent {
-        let cmd = format!("/help {page_number}");
-        TextComponent::text(arrow)
-            .color(Color::Named(NamedColor::Aqua))
-            .click_event(ClickEvent::RunCommand {
-                command: cmd.into(),
-            })
-    }
-
-    fn page(context: &CommandContext, page_number: usize) -> CommandExecutorResult {
-        let server = context.server();
-
-        let dispatcher = server.command_dispatcher.load();
-        let commands = dispatcher.get_all_permitted_commands_usage(&context.source);
-
-        let commands_available = commands.len();
-        if commands_available == 0 {
-            return Err(NO_COMMANDS_ERROR_TYPE.create_without_context());
-        }
-
-        let total_pages = commands_available.div_ceil(COMMANDS_PER_PAGE);
-        let page = page_number.min(total_pages);
-
-        let start = (page - 1) * COMMANDS_PER_PAGE;
-        let end = (start + COMMANDS_PER_PAGE).min(commands_available);
-
-        let page_commands = commands.into_iter().skip(start).take(end - start);
-
-        let arrow_left = if page > 1 {
-            Self::create_help_command_with_given_page_number(page - 1, "<<<")
-        } else {
-            TextComponent::text("<<<").color(Color::Named(NamedColor::Gray))
-        };
-
-        let arrow_right = if page < total_pages {
-            Self::create_help_command_with_given_page_number(page + 1, ">>>")
-        } else {
-            TextComponent::text(">>>").color(Color::Named(NamedColor::Gray))
-        };
-
-        let header_text = format!(" Help - Page {page}/{total_pages} ");
-
-        let dashes = 52usize.saturating_sub(header_text.len() + 3) / 2;
-
-        let mut message = TextComponent::empty()
-            .add_child(
-                TextComponent::text("-".repeat(dashes) + " ").color_named(NamedColor::Yellow),
-            )
-            .add_child(arrow_left.clone())
-            .add_child(TextComponent::text(header_text))
-            .add_child(arrow_right.clone())
-            .add_child(
-                TextComponent::text(" ".to_owned() + &"-".repeat(dashes) + "\n")
-                    .color_named(NamedColor::Yellow),
-            );
-
-        for (command, (description, usage)) in page_commands {
-            let command_declaration = format!("/{command}");
-            message = message.add_child(
-                TextComponent::text(command_declaration.clone())
-                    .color_named(NamedColor::Gold)
-                    .add_child(TextComponent::text(" - ").color_named(NamedColor::Yellow))
-                    .add_child(
-                        TextComponent::text(description.to_owned() + "\n")
-                            .color_named(NamedColor::White),
-                    )
-                    .add_child(TextComponent::text("    Usage: ").color_named(NamedColor::Yellow))
-                    .add_child(
-                        TextComponent::text(usage.into_string()).color_named(NamedColor::White),
-                    )
-                    .add_child(TextComponent::text("\n").color_named(NamedColor::White))
-                    .click_event(ClickEvent::SuggestCommand {
-                        command: command_declaration.into(),
-                    }),
-            );
-        }
-
-        let footer_text = format!(" Page {page}/{total_pages} ");
-        message = message
-            .add_child(
-                TextComponent::text("-".repeat(dashes) + " ").color_named(NamedColor::Yellow),
-            )
-            .add_child(arrow_left)
-            .add_child(TextComponent::text(footer_text))
-            .add_child(arrow_right)
-            .add_child(
-                TextComponent::text(" ".to_owned() + &"-".repeat(dashes))
-                    .color_named(NamedColor::Yellow),
-            );
-
-        context.source.send_message(message);
-
-        Ok(commands_available as i32)
-    }
-
-    fn command(context: &CommandContext, command: &str) -> CommandExecutorResult {
-        let dispatcher = context.server().command_dispatcher.load();
-
-        let Some((description, usage)) =
-            dispatcher.get_permitted_command_usage(&context.source, command)
-        else {
-            return Err(FAILED_ERROR_TYPE.create_without_context());
-        };
-
-        let command_with_slash = format!("/{command}");
-        let header_text = format!(" Help - /{command} ");
-
-        let dashes = 52usize.saturating_sub(header_text.len()) / 2;
-
-        let mut message = TextComponent::empty()
-            .add_child(
-                TextComponent::text("-".repeat(dashes) + " ").color_named(NamedColor::Yellow),
-            )
-            .add_child(TextComponent::text(header_text))
-            .add_child(
-                TextComponent::text(" ".to_owned() + &"-".repeat(dashes) + "\n")
-                    .color_named(NamedColor::Yellow),
-            )
-            .add_child(
-                TextComponent::text("Command: ")
-                    .color_named(NamedColor::Aqua)
-                    .add_child(
-                        TextComponent::text(command_with_slash.clone())
-                            .color_named(NamedColor::Gold)
-                            .bold(),
-                    )
-                    .add_child(TextComponent::text("\n").color_named(NamedColor::White))
-                    .click_event(ClickEvent::SuggestCommand {
-                        command: command_with_slash.clone().into(),
-                    }),
-            )
-            .add_child(
-                TextComponent::text("Description: ")
-                    .color_named(NamedColor::Aqua)
-                    .add_child(
-                        TextComponent::text(format!("{description}\n"))
-                            .color_named(NamedColor::White),
-                    ),
-            )
-            .add_child(
-                TextComponent::text("Usage: ")
-                    .color_named(NamedColor::Aqua)
-                    .add_child(
-                        TextComponent::text(format!("{usage}\n")).color_named(NamedColor::White),
-                    )
-                    .click_event(ClickEvent::SuggestCommand {
-                        command: command_with_slash.into(),
-                    }),
-            );
-
-        message =
-            message.add_child(TextComponent::text("-".repeat(52)).color_named(NamedColor::Yellow));
-
-        context.source.send_message(message);
-
-        Ok(1)
-    }
-
-    fn plugin(context: &CommandContext, plugin_name: &str) -> CommandExecutorResult {
-        let server = context.server();
-        let dispatcher = server.command_dispatcher.load();
-        let commands =
-            dispatcher.get_all_permitted_commands_usage_by_plugin(&context.source, plugin_name);
-
-        if commands.is_empty() {
-            return Err(PLUGIN_NOT_FOUND_ERROR_TYPE.create_without_context());
-        }
-
-        let header_text = format!(" Help - Plugin: {plugin_name} ");
-        let dashes = 52usize.saturating_sub(header_text.len() + 3) / 2;
-
-        let mut message = TextComponent::empty()
-            .add_child(
-                TextComponent::text("-".repeat(dashes) + " ").color_named(NamedColor::Yellow),
-            )
-            .add_child(TextComponent::text(header_text))
-            .add_child(
-                TextComponent::text(" ".to_owned() + &"-".repeat(dashes) + "\n")
-                    .color_named(NamedColor::Yellow),
-            );
-
-        let commands_len = commands.len();
-        for (command, (description, usage)) in commands {
-            let command_declaration = format!("/{command}");
-            message = message.add_child(
-                TextComponent::text(command_declaration.clone())
-                    .color_named(NamedColor::Gold)
-                    .add_child(TextComponent::text(" - ").color_named(NamedColor::Yellow))
-                    .add_child(
-                        TextComponent::text(description.to_owned() + "\n")
-                            .color_named(NamedColor::White),
-                    )
-                    .add_child(TextComponent::text("    Usage: ").color_named(NamedColor::Yellow))
-                    .add_child(
-                        TextComponent::text(usage.into_string()).color_named(NamedColor::White),
-                    )
-                    .add_child(TextComponent::text("\n").color_named(NamedColor::White))
-                    .click_event(ClickEvent::SuggestCommand {
-                        command: command_declaration.into(),
-                    }),
-            );
-        }
-
-        message =
-            message.add_child(TextComponent::text("-".repeat(52)).color_named(NamedColor::Yellow));
-
-        context.source.send_message(message);
-        Ok(commands_len as i32)
-    }
-
-    fn command_or_plugin(context: &CommandContext, input: &str) -> CommandExecutorResult {
-        // Prioritize commands ig
-        {
-            let dispatcher = context.server().command_dispatcher.load();
-            if dispatcher
-                .get_permitted_command_usage(&context.source, input)
-                .is_some()
-            {
-                return Self::command(context, input);
-            }
-        }
-
-        {
-            let dispatcher = context.server().command_dispatcher.load();
-            let plugin_commands =
-                dispatcher.get_all_permitted_commands_usage_by_plugin(&context.source, input);
-
-            if !plugin_commands.is_empty() {
-                return Self::plugin(context, input);
-            }
-        }
-
-        Err(FAILED_ERROR_TYPE.create_without_context())
-    }
-}
-
-struct HelpCommandExecutor;
-impl CommandExecutor for HelpCommandExecutor {
+impl CommandExecutor for VanillaHelp {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let arg = context.get_argument(ARG).unwrap_or(&HelpArgument::Page(1));
-
-        match arg {
-            HelpArgument::CommandOrPlugin(input) => Self::command_or_plugin(context, input),
-            HelpArgument::Page(page_number) => Self::page(context, *page_number),
+        const FAILED: CommandErrorType<0> = CommandErrorType::new(
+            pumpkin_data::translation::java::COMMANDS_HELP_FAILED,
+            pumpkin_data::translation::java::COMMANDS_HELP_FAILED,
+        );
+        let dispatcher = context.server().command_dispatcher.load();
+        let source = &context.source;
+        let mut lines = if context.arguments.contains_key(TOPIC) {
+            let input = StringArgumentType::get(context, TOPIC)?;
+            let parsed = dispatcher.parse_input(input, source);
+            let last = parsed.context.last_child();
+            let node = last
+                .nodes
+                .last()
+                .ok_or_else(|| FAILED.create_without_context())?;
+            let target = dispatcher.tree[node.node]
+                .redirect()
+                .and_then(|r| dispatcher.tree.resolve(r))
+                .unwrap_or(node.node);
+            let prefix = &input[..node.range.end];
+            dispatcher
+                .get_usage_of_children(target, source)
+                .into_values()
+                .map(|usage| format!("/{prefix} {usage}"))
+                .collect::<Vec<_>>()
+        } else {
+            dispatcher
+                .get_all_permitted_commands_usage(source)
+                .into_iter()
+                .filter(|(name, _)| !name.contains(':'))
+                .map(|(_, (_, usage))| usage.into_string())
+                .collect()
+        };
+        lines.sort();
+        let count = lines.len() as i32;
+        for line in lines {
+            source.send_feedback(TextComponent::text(line), false);
         }
+        Ok(count)
+    }
+}
+
+fn topic_and_page(input: &str) -> (&str, usize) {
+    let input = input.trim();
+    let (topic, last) = input.rsplit_once(' ').unwrap_or(("", input));
+    if !last.is_empty() && last.bytes().all(|c| c.is_ascii_digit()) {
+        (
+            topic.trim_end(),
+            last.parse::<i32>().unwrap_or(1).max(1) as usize,
+        )
+    } else {
+        (input, 1)
+    }
+}
+
+// Paper compares only the prefix of the candidate and requires the first letter to match.
+fn matches_topic(query: &str, candidate: &str) -> bool {
+    if query.is_empty() || query.chars().next() != candidate.chars().next() {
+        return false;
+    }
+    if candidate.starts_with(query) {
+        return true;
+    }
+    let length = query.chars().count();
+    if length > MAX_FUZZY_TOPIC_LENGTH || candidate.chars().count() < length {
+        return false;
+    }
+    let prefix = candidate.chars().take(length).collect::<String>();
+    strsim::damerau_levenshtein(query, &prefix) < length / 5 + 3
+}
+
+fn label(name: &str, value: impl Into<String>) -> TextComponent {
+    TextComponent::text(format!("{name}: "))
+        .color_named(NamedColor::Gold)
+        .add_child(TextComponent::text(value.into()).color_named(NamedColor::White))
+}
+
+fn send_page(source: &CommandSource, topic: &str, page: usize, lines: Vec<TextComponent>) {
+    let height = if source.output.is_console() {
+        lines.len().max(1)
+    } else {
+        PAGE_HEIGHT
+    };
+    let pages = lines.len().div_ceil(height).max(1);
+    let page = page.min(pages);
+    let title = if pages > 1 {
+        format!("Help: {topic} ({page}/{pages}) ")
+    } else {
+        format!("Help: {topic} ")
+    };
+    let start = "--------- ";
+    let end = "-".repeat(PAGE_WIDTH.saturating_sub(start.len() + title.chars().count()));
+    let header = TextComponent::text(start)
+        .color_named(NamedColor::Yellow)
+        .add_child(TextComponent::text(title).color_named(NamedColor::White))
+        .add_child(TextComponent::text(end).color_named(NamedColor::Yellow));
+    source.send_message(header);
+    for line in lines.into_iter().skip((page - 1) * height).take(height) {
+        source.send_message(line);
+    }
+}
+
+fn command_help(
+    dispatcher: &CommandDispatcher,
+    source: &CommandSource,
+    name: &str,
+    commands: &BTreeMap<&str, &str>,
+) -> Option<Vec<TextComponent>> {
+    let (root, args) = name.split_once(' ').unwrap_or((name, ""));
+    if !commands.contains_key(root) {
+        return None;
+    }
+    let primary = dispatcher.primary_command_name(root);
+    let (description, usage) = dispatcher.get_permitted_command_usage(source, &primary)?;
+    let mut lines = Vec::new();
+    if primary != root {
+        lines.push(
+            TextComponent::text("Alias for ")
+                .color_named(NamedColor::Yellow)
+                .add_child(
+                    TextComponent::text(format!("/{primary}")).color_named(NamedColor::White),
+                ),
+        );
+    }
+    lines.push(label("Description", description));
+    let id = if args.is_empty() {
+        dispatcher.tree.get(&primary)?.into()
+    } else {
+        let parsed = dispatcher.parse_input(name, source);
+        if parsed.reader.peek().is_some() {
+            return None;
+        }
+        parsed.context.last_child().nodes.last()?.node
+    };
+    let usages = dispatcher.get_usage_of_children(id, source);
+    let syntax = if primary == "help" && args.is_empty() {
+        "/help <pageNumber>\n/help <topic>\n/help <topic> <pageNumber>".to_owned()
+    } else if !args.is_empty() || (usages.len() > 1 && dispatcher.tree[id].command().is_none()) {
+        let prefix = if args.is_empty() { &primary } else { name };
+        let mut variants: Vec<_> = usages
+            .values()
+            .map(|child| format!("/{prefix} {child}"))
+            .collect();
+        if variants.is_empty() {
+            variants.push(format!("/{name}"));
+        }
+        variants.sort();
+        variants.join("\n")
+    } else {
+        usage.into_string()
+    };
+    for (i, line) in syntax.lines().enumerate() {
+        let entry = if i == 0 {
+            label("Usage", line)
+        } else {
+            TextComponent::text(line.to_owned())
+        };
+        lines.push(entry.click_event(ClickEvent::SuggestCommand {
+            command: format!("/{name} ").into(),
+        }));
+    }
+    let mut aliases = dispatcher.tree_alias_names(&primary);
+    aliases.retain(|alias| !alias.contains(':') && commands.contains_key(alias.as_str()));
+    if !aliases.is_empty() {
+        aliases.sort();
+        lines.push(label("Aliases", aliases.join(", ")));
+    }
+    Some(lines)
+}
+
+fn plugin_for<'a>(dispatcher: &'a CommandDispatcher, name: &str) -> Option<&'a str> {
+    let id = dispatcher.tree.get(name)?;
+    dispatcher.tree[id].meta.source.as_deref().or_else(|| {
+        if name.contains(':') {
+            return None;
+        }
+        Some(match name {
+            "help" => "Bukkit",
+            "plugins" | "version" | "mspt" | "tps" => "Paper",
+            "plugin" | "pumpkin" => "Pumpkin",
+            _ => "Minecraft",
+        })
+    })
+}
+
+fn index_entry(name: &str, description: &str, player: bool) -> TextComponent {
+    let description = description.lines().next().unwrap_or_default();
+    let space = PAGE_WIDTH.saturating_sub(name.chars().count() + 2);
+    let short = if player && description.chars().count() > space {
+        format!(
+            "{}...",
+            description
+                .chars()
+                .take(space.saturating_sub(3))
+                .collect::<String>()
+        )
+    } else {
+        description.to_owned()
+    };
+    label(name, short).click_event(ClickEvent::RunCommand {
+        command: format!("/help {name}").into(),
+    })
+}
+
+impl CommandExecutor for Help {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let source = &context.source;
+        let dispatcher = context.server().command_dispatcher.load();
+        let commands = dispatcher.get_all_permitted_commands(source);
+        let input = if context.arguments.contains_key(TOPIC) {
+            StringArgumentType::get(context, TOPIC)?
+        } else {
+            ""
+        };
+        let (topic, page) = topic_and_page(input);
+        let query = topic
+            .strip_prefix('/')
+            .unwrap_or(topic)
+            .to_ascii_lowercase();
+        if let Some(lines) = command_help(&dispatcher, source, &query, &commands) {
+            send_page(source, &format!("/{query}"), page, lines);
+            return Ok(1);
+        }
+
+        let player = source.output.is_player();
+        let mut lines = Vec::new();
+        let aliases = query == "aliases";
+        let index = topic.is_empty();
+        let plugin = commands
+            .keys()
+            .filter_map(|name| plugin_for(&dispatcher, name))
+            .find(|name| name.eq_ignore_ascii_case(&query));
+        let searching = !index && !aliases && plugin.is_none();
+        let mut plugins = BTreeSet::new();
+        let mut has_aliases = false;
+        for (&name, &description) in &commands {
+            if name.contains(':') && !query.contains(':') {
+                continue;
+            }
+            let primary = dispatcher.primary_command_name(name);
+            if primary != name {
+                has_aliases = true;
+                if aliases || (searching && matches_topic(&query, name)) {
+                    lines.push(index_entry(
+                        &format!("/{name}"),
+                        &format!("Alias for /{primary}"),
+                        player,
+                    ));
+                }
+                continue;
+            }
+            let owner = plugin_for(&dispatcher, name);
+            if let Some(owner) = owner {
+                plugins.insert(owner);
+            }
+            if index
+                || plugin.is_some_and(|p| Some(p) == owner)
+                || (searching && matches_topic(&query, name))
+            {
+                lines.push(index_entry(&format!("/{name}"), description, player));
+            }
+        }
+        let count = lines.len();
+        let title = if index {
+            let mut topics = vec![
+                TextComponent::text("Use /help [n] to get page n of help.")
+                    .color_named(NamedColor::Gray),
+            ];
+            if has_aliases {
+                topics.push(index_entry("Aliases", "Lists command aliases", player));
+            }
+            for name in plugins {
+                topics.push(index_entry(
+                    name,
+                    &format!("All commands for {name}"),
+                    player,
+                ));
+            }
+            topics.append(&mut lines);
+            lines = topics;
+            "Index"
+        } else if lines.is_empty() {
+            source.send_message(
+                TextComponent::text(format!("No help for {topic}")).color_named(NamedColor::Red),
+            );
+            return Ok(0);
+        } else if aliases {
+            "Aliases"
+        } else if let Some(plugin) = plugin {
+            lines.insert(
+                0,
+                TextComponent::text(format!("Below is a list of all {plugin} commands:"))
+                    .color_named(NamedColor::Gray),
+            );
+            plugin
+        } else {
+            lines.insert(
+                0,
+                TextComponent::text(format!("Search for: {topic}")).color_named(NamedColor::Gray),
+            );
+            "Search"
+        };
+        send_page(source, title, page, lines);
+        Ok(count as i32)
+    }
+}
+
+impl SuggestionProvider for Help {
+    fn suggest(
+        &self,
+        context: &CommandContext,
+        mut builder: SuggestionsBuilder,
+    ) -> SuggestionProviderResult {
+        if builder.remaining().contains(' ') {
+            return builder.build();
+        }
+        let dispatcher = context.server().command_dispatcher.load();
+        let commands = dispatcher.get_all_permitted_commands(&context.source);
+        let mut topics = BTreeSet::new();
+        for &name in commands.keys() {
+            if name.contains(':') && !builder.remaining().contains(':') {
+                continue;
+            }
+            topics.insert(name);
+            if dispatcher.primary_command_name(name) != name {
+                topics.insert("Aliases");
+            }
+            if let Some(owner) = plugin_for(&dispatcher, name) {
+                topics.insert(owner);
+            }
+        }
+        let prefix = builder
+            .remaining_lowercase()
+            .trim_start_matches('/')
+            .to_owned();
+        for topic in topics {
+            if topic.to_ascii_lowercase().starts_with(&prefix) {
+                builder = builder.suggest(topic.to_owned());
+            }
+        }
+        builder.build()
     }
 }
 
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
+    dispatcher.register(
+        command("minecraft:help", "Shows command usage")
+            .requires(PERMISSION)
+            .then(argument(TOPIC, StringArgumentType::GreedyPhrase).executes(VanillaHelp))
+            .executes(VanillaHelp),
+    );
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
         DESCRIPTION,
         PermissionDefault::Allow,
     ));
-
-    dispatcher.register(
+    dispatcher.register_with_aliases(
         command("help", DESCRIPTION)
             .requires(PERMISSION)
-            .then(argument(ARG, HelpArgumentType).executes(HelpCommandExecutor))
-            .executes(HelpCommandExecutor),
+            .then(
+                argument(TOPIC, StringArgumentType::GreedyPhrase)
+                    .suggests(Help)
+                    .executes(Help),
+            )
+            .executes(Help),
+        &["?"],
     );
 }
