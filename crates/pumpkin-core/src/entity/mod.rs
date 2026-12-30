@@ -746,19 +746,13 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     fn on_lightning_strike(
         &self,
         caller: &dyn EntityBase,
-        lightning: &lightning::LightningBoltEntity,
+        _lightning: &lightning::LightningBoltEntity,
     ) {
-        // Vanilla `Entity.thunderHit` hits entities with 5 damage and sets them on fire for 8 seconds.
-        self.set_on_fire_for(8.0);
-        let cause = lightning.get_cause();
-        self.damage_with_context(
-            caller,
-            5.0,
-            DamageType::LIGHTNING_BOLT,
-            None,
-            Some(lightning),
-            cause.as_deref().map(|p| p as &dyn EntityBase),
-        );
+        if self.get_entity().fire_ticks.fetch_add(1, Relaxed) == -1 {
+            self.set_on_fire_for(8.0);
+        }
+        // Channeling credits the player for advancements, not for the damage.
+        caller.damage(caller, 5.0, DamageType::LIGHTNING_BOLT);
     }
 
     /// Leashed by four points when the holder supports it (horses, sniffers).

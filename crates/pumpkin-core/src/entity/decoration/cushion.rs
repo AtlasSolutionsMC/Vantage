@@ -5,6 +5,7 @@ use std::sync::{
 
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::data_component_impl::CustomNameImpl;
+use pumpkin_data::dye_color::DyeColor;
 use pumpkin_data::game_rules::{GameRule, GameRuleValue};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
@@ -154,11 +155,7 @@ impl CushionEntity {
             return;
         }
         let world = entity.world.load();
-        world.play_sound(
-            Sound::EntityCushionBreak,
-            SoundCategory::Blocks,
-            &entity.pos.load(),
-        );
+        self.play_entity_sound(Sound::EntityCushionBreak, 1.0, 1.0);
         self.show_breaking_particles();
         if matches!(
             world.get_game_rule(&GameRule::EntityDrops),
@@ -240,13 +237,17 @@ impl EntityBase for CushionEntity {
     }
 
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
-        nbt.put_byte("Color", self.color() as i8);
+        let color = DyeColor::by_id(self.color()).unwrap_or(DyeColor::White);
+        nbt.put_string("color", color.name().to_owned());
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
-        if let Some(color) = nbt.get_byte("Color") {
-            self.set_color(color as u8);
-        }
+        let color = nbt
+            .get_string("color")
+            .and_then(DyeColor::by_name)
+            .or_else(|| DyeColor::by_id(nbt.get_numeric_byte("Color")? as u8))
+            .unwrap_or(DyeColor::White);
+        self.set_color(color.id());
     }
 
     fn interact(&self, player: &Arc<Player>, _item_stack: &mut ItemStack) -> bool {
@@ -325,10 +326,16 @@ mod tests {
             Entity::new(world.clone(), pos, &EntityType::CUSHION),
             0,
         ));
+        let mut data = NbtCompound::new();
+        data.put_string("color", "red".to_owned());
+        cushion.read_custom_nbt(&data);
         cushion.entity.set_invulnerable(true);
         world.spawn_entity(cushion.clone());
         let bolt =
             LightningBoltEntity::new(Entity::new(world.clone(), pos, &EntityType::LIGHTNING_BOLT));
+        let (player, _peer) = java_sound_recipient(&server, &world, "Channeling")?;
+        player.gamemode.store(GameMode::Creative);
+        bolt.set_cause(Some(&player));
         assert!(!cushion.damage(cushion.as_ref(), 5.0, DamageType::LIGHTNING_BOLT));
         cushion.on_lightning_strike(cushion.as_ref(), &bolt);
         cushion.on_lightning_strike(cushion.as_ref(), &bolt);
@@ -339,15 +346,27 @@ mod tests {
             .filter(|e| e.get_entity().entity_type == &EntityType::ITEM);
         let drop = drops.next().ok_or("missing cushion drop")?;
         assert!(drops.next().is_none());
+        let item = drop
+            .cast_any()
+            .downcast_ref::<crate::entity::item::ItemEntity>()
+            .ok_or("wrong drop type")?;
+        assert_eq!(
+            item.get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .item,
+            &Item::RED_CUSHION
+        );
         let mut saved = NbtCompound::new();
         drop.get_entity().write_nbt(&mut saved);
         assert_eq!(saved.get_int("invulnerable_time"), Some(20));
         for _ in 0..19 {
             drop.get_entity().common_tick();
         }
-        assert!(!drop.damage(drop.as_ref(), 5.0, DamageType::LIGHTNING_BOLT));
+        drop.on_lightning_strike(drop.as_ref(), &bolt);
+        assert!(!drop.get_entity().is_removed());
         drop.get_entity().common_tick();
-        assert!(drop.damage(drop.as_ref(), 5.0, DamageType::LIGHTNING_BOLT));
+        drop.on_lightning_strike(drop.as_ref(), &bolt);
         assert!(drop.get_entity().is_removed());
         Ok(())
     }
