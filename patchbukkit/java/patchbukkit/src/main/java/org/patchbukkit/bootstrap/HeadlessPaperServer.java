@@ -372,7 +372,7 @@ public final class HeadlessPaperServer {
 
         File universe = (File) options.valueOf("world-dir");
         Services services = Services.create(
-            PaperServicesDiscoveryService.create(Proxy.NO_PROXY),
+            PaperServicesDiscoveryService.create(Proxy.NO_PROXY, SharedConstants.getCurrentVersion().name()),
             universe,
             root.resolve("usercache.json").toFile(),
             options

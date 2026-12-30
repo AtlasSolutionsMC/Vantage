@@ -280,7 +280,7 @@ impl Default for HarvestFarmland {
 }
 
 pub(super) fn is_crop_block(block: &Block) -> bool {
-    block.has_tag(&tag::Block::MINECRAFT_CROPS)
+    block.has_built_in_tag(&tag::Block::MINECRAFT_CROPS)
         && block != &Block::PITCHER_CROP
         && block != &Block::MELON_STEM
         && block != &Block::PUMPKIN_STEM
@@ -408,5 +408,38 @@ mod tests {
         assert_eq!(listener.seen.lock().unwrap().len(), 4);
         assert_eq!(villager.inventory_count(&Item::WHEAT_SEEDS), 2);
         server.shutdown().await;
+    }
+    use crate::test_support::{ChangedTags, runs_alone};
+    use pumpkin_data::tag::RegistryKey;
+
+    #[test]
+    fn crops_are_told_apart_by_class() {
+        if !runs_alone() {
+            return;
+        }
+        let _tags = ChangedTags::load(
+            RegistryKey::Block,
+            &[(
+                &tag::Block::MINECRAFT_CROPS,
+                &[Block::NETHER_WART.id.as_u16()],
+            )],
+        );
+        for block in [
+            &Block::WHEAT,
+            &Block::CARROTS,
+            &Block::POTATOES,
+            &Block::BEETROOTS,
+            &Block::TORCHFLOWER_CROP,
+        ] {
+            assert!(is_crop_block(block), "{}", block.name);
+        }
+        // `StemBlock`, `PitcherCropBlock` and `NetherWartBlock` are no `CropBlock`.
+        for block in [
+            &Block::MELON_STEM,
+            &Block::PITCHER_CROP,
+            &Block::NETHER_WART,
+        ] {
+            assert!(!is_crop_block(block), "{}", block.name);
+        }
     }
 }

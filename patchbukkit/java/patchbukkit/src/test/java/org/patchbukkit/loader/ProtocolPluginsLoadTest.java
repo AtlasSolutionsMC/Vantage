@@ -25,7 +25,7 @@ public class ProtocolPluginsLoadTest {
     private static final String PROTOCOLLIB_URL =
             "https://repo1.maven.org/maven2/net/dmulloy2/ProtocolLib/5.4.0/ProtocolLib-5.4.0.jar";
     private static final String PACKETEVENTS_URL =
-            "https://github.com/retrooper/packetevents/releases/download/v2.14.0/packetevents-spigot-2.14.0.jar";
+            "https://github.com/retrooper/packetevents/releases/download/v2.15.1/packetevents-spigot-2.15.1.jar";
 
     private static Path testPluginsDir;
 
@@ -49,8 +49,11 @@ public class ProtocolPluginsLoadTest {
 
     @Test
     public void testLoadPacketEvents() throws Exception {
-        File jarFile = ensurePluginJar("PacketEvents.jar", PACKETEVENTS_URL);
+        File jarFile = ensurePluginJar("PacketEvents-2.15.1.jar", PACKETEVENTS_URL);
         assertTrue(jarFile.exists(), "PacketEvents jar must exist");
+        assertEquals("7574f06ce5bbe2fc6c342c220465eeba4bae95b1aa9765d7ae2c636f370ddd53",
+                java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(Files.readAllBytes(jarFile.toPath()))), "PacketEvents release checksum must match");
 
         Plugin plugin = Bukkit.getPluginManager().loadPlugin(jarFile);
         assertNotNull(plugin, "PacketEvents plugin must load successfully");

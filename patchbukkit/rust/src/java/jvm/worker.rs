@@ -296,6 +296,7 @@ pub fn fire_event_direct(payload: JvmEventPayload, plugin: String) -> Option<Fir
             tracing::error!("Failed to fire event directly on JVM: {e}");
             Some(FireEventResponse {
                 cancelled: false,
+                packet_handled: false,
                 data: Some(original_event),
             })
         }
@@ -496,6 +497,7 @@ impl JvmWorker {
                     } else {
                         FireEventResponse {
                             cancelled: false,
+                            packet_handled: false,
                             data: Some(original_event),
                         }
                     };

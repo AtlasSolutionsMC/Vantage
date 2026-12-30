@@ -72,8 +72,14 @@ impl Inventory for CountedInventory {
     fn set_stack(&self, slot: usize, stack: ItemStack) {
         self.inventory.set_stack(slot, stack);
     }
-    fn on_close(&self) {
-        self.closes.fetch_add(1, Ordering::Relaxed);
+    fn change_viewers(
+        &self,
+        opening: bool,
+        _notify: &mut dyn FnMut(&pumpkin_inventory::ViewerCountTracker),
+    ) {
+        if !opening {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self

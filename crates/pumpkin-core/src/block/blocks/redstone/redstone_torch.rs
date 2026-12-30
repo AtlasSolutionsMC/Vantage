@@ -429,6 +429,7 @@ mod tests {
                 world: &world,
                 block: torch,
                 position: &pos,
+                state_id: world.get_block_state_id(&pos),
             });
             assert!(!RTorchProps::from_state_id(world.get_block_state_id(&pos)).lit);
             world.set_block_state(&pos, Block::AIR.default_state.id, BlockFlags::NOTIFY_ALL);
@@ -441,6 +442,7 @@ mod tests {
             world: &world,
             block: torch,
             position: &pos,
+            state_id: world.get_block_state_id(&pos),
         });
         assert!(!RTorchProps::from_state_id(world.get_block_state_id(&pos)).lit);
         world.level.shutdown().await;

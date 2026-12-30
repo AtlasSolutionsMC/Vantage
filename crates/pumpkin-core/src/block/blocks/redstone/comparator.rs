@@ -373,6 +373,9 @@ mod tests {
             .level
             .loaded_chunks
             .insert(Vector2::new(0, 0), chunk.clone());
+        *world.active_chunks.write().map_err(|_| "active chunks")? =
+            Arc::new(std::iter::once(Vector2::new(0, 0)).collect());
+        test_support::load_entities(&world, Vector2::new(0, 0));
         let pos = BlockPos::new(8, 64, 8);
         let props = ComparatorLikeProperties {
             facing: HorizontalFacing::North,
@@ -409,9 +412,9 @@ mod tests {
         chunk.set_block_absolute_y(9, 64, 8, wire(5));
         notify();
 
-        world.tick_chunks();
+        world.tick_chunks().await.expect("tick succeeds");
         assert_eq!(comparator.output_signal.load(Ordering::Relaxed), 0);
-        world.tick_chunks();
+        world.tick_chunks().await.expect("tick succeeds");
         assert_eq!(comparator.output_signal.load(Ordering::Relaxed), 7);
         assert!(ComparatorLikeProperties::from_state_id(world.get_block_state_id(&pos)).powered);
         world.level.shutdown().await;

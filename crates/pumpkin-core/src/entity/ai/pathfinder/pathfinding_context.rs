@@ -91,6 +91,7 @@ impl PathfindingContext {
             return PathType::Open;
         }
 
+        // TODO: vanilla `PathType` reads these from the `pathfinding/...` block tags.
         if block.has_tag(&tag::Block::MINECRAFT_TRAPDOORS)
             || block.id == Block::LILY_PAD.id
             || block.id == Block::BIG_DRIPLEAF.id
@@ -133,7 +134,7 @@ impl PathfindingContext {
             return PathType::DamageFire;
         }
 
-        if block.has_tag(&tag::Block::MINECRAFT_DOORS) {
+        if block.has_built_in_tag(&tag::Block::MINECRAFT_DOORS) {
             // Open doors retain a thin collision shape along one edge.
             if block.get_property(state_id, PropertyKey::Open) == Some(Property::Open(true)) {
                 return PathType::DoorOpen;
@@ -160,7 +161,7 @@ impl PathfindingContext {
             return PathType::Fence;
         }
 
-        if block.has_tag(&tag::Block::MINECRAFT_FENCE_GATES) {
+        if block.has_built_in_tag(&tag::Block::MINECRAFT_FENCE_GATES) {
             return if state.collision_shapes.is_empty() {
                 if fluid.is_some_and(|f| f.has_tag(&tag::Fluid::MINECRAFT_WATER)) {
                     PathType::Water

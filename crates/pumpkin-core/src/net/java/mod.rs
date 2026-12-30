@@ -2,11 +2,12 @@ use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPl
 use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use std::{io::Write, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam::atomic::AtomicCell;
+use futures::{StreamExt, stream};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::translation;
 use pumpkin_protocol::java::server::play::{
@@ -23,7 +24,7 @@ use pumpkin_protocol::java::server::play::{
     SSeenAdvancement, SSelectTrade, SSetBeacon, SSetCommandBlock, SSetCommandMinecart,
     SSetCreativeSlot, SSetGameRule, SSetHeldItem, SSetJigsawBlock, SSetPlayerGround,
     SSetStructureBlock, SSetTestBlock, SSpectateEntity, SSwingArm, STeleportToEntity,
-    STestInstanceBlockAction, SUpdateSign, SUseItem, SUseItemOn,
+    STestInstanceBlockAction, SUpdateSign, SUseItem, SUseItemOn, Status,
 };
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
 use pumpkin_protocol::{
@@ -69,8 +70,8 @@ pub mod versions;
 
 pub use chunk_data::{CChunkData, ChunkLightExt};
 use outgoing::{
-    ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, PacketGroup, Transform,
-    Transformed, reserve_bytes, run_outgoing_packet_writer, wait_for_write,
+    ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, OutgoingPacket, PacketGroup,
+    TickPackets, Transform, Transformed, reserve_bytes, run_outgoing_packet_writer, wait_for_write,
 };
 pub use versions::JavaVersions;
 
@@ -83,6 +84,8 @@ pub enum Enqueued {
     /// Queued; a packet event or a dropped batch start can still cancel it.
     Tracked(oneshot::Receiver<bool>),
 }
+
+type PendingChunkWrites = Vec<(Vector2<i32>, oneshot::Receiver<bool>)>;
 
 use arc_swap::ArcSwap;
 use pending::PendingConnection;
@@ -144,19 +147,64 @@ fn finish_outgoing_event(
     event: PacketSentEvent,
     current_version: bool,
 ) -> Transformed {
-    let extras = event
-        .extra_packets
+    let mut extras = event.extra_packets;
+    let split = (event.prefix_count as usize).min(extras.len());
+    let suffix = extras.split_off(split);
+    let prefix = extras
         .into_iter()
         .filter_map(|(id, payload)| frame_packet(id, &payload))
         .collect();
+    let extras = suffix
+        .into_iter()
+        .filter_map(|(id, payload)| frame_packet(id, &payload))
+        .collect();
+    let mut reader = data.as_ref();
+    let original_id = reader.get_var_int().ok().map(|id| id.0);
     let packet = if event.cancelled {
         None
-    } else if current_version {
+    } else if current_version
+        && original_id == Some(event.packet_id)
+        && reader == event.payload.as_ref()
+    {
         Some(data)
     } else {
         frame_packet(event.packet_id, &event.payload)
     };
-    Transformed { packet, extras }
+    Transformed {
+        prefix,
+        packet,
+        extras,
+    }
+}
+
+/// Regions can still be broadcasting after the server has flushed the tick.
+pub(crate) struct PacketBatch(Vec<Arc<ClientPlatform>>);
+
+impl PacketBatch {
+    pub(crate) fn new<'a>(players: impl Iterator<Item = &'a Player>) -> Self {
+        let mut batch = Self(Vec::with_capacity(players.size_hint().0));
+        for player in players {
+            if let Some(java) = player.client.java() {
+                java.tick_packets.lock().holds += 1;
+                batch.0.push(player.client.clone());
+            }
+        }
+        batch
+    }
+}
+
+impl Drop for PacketBatch {
+    fn drop(&mut self) {
+        for client in &self.0 {
+            if let Some(java) = client.java() {
+                let mut buffer = java.tick_packets.lock();
+                buffer.holds -= 1;
+                if buffer.holds == 0 && java.tick_packets.flush_holds.load(Ordering::Acquire) == 0 {
+                    buffer.submit(java);
+                }
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -180,6 +228,9 @@ pub struct JavaClient {
     pub brand: ArcSwap<Option<String>>,
     /// Associated player reference. Lock-free `ArcSwap`.
     pub player: ArcSwap<Option<Arc<Player>>>,
+    pub(crate) spawn_pending: AtomicBool,
+    pub(crate) join_event: AtomicCell<JoinEventState>,
+    pub(crate) world_transfers: TaskTracker,
     /// A collection of tasks associated with this client. The tasks await completion when removing the client.
     tasks: TaskTracker,
     rt_handle: tokio::runtime::Handle,
@@ -232,10 +283,17 @@ pub struct JavaClient {
     pub client_vehicle_is_floating: AtomicBool,
     /// Consecutive ticks the player has been floating a non-flying vehicle.
     pub above_ground_vehicle_tick_count: AtomicI32,
-    /// Vanilla `suspendFlushingOnServerThread`.
-    suspend_flushing: Arc<AtomicBool>,
+    /// The source and destination can both suspend a player's writer during a transfer.
+    tick_packets: Arc<TickPackets>,
     /// Set by the outgoing writer while it runs a `PacketSentEvent` transform.
     writer_in_transform: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinEventState {
+    Pending,
+    Finished,
+    Announced,
 }
 
 impl JavaClient {
@@ -255,6 +313,9 @@ impl JavaClient {
             address: pending.address,
             connection_state: pending.connection_state,
             close_token: pending.close_token,
+            spawn_pending: AtomicBool::new(false),
+            join_event: AtomicCell::new(JoinEventState::Pending),
+            world_transfers: TaskTracker::new(),
             tasks: TaskTracker::new(),
             rt_handle: tokio::runtime::Handle::current(),
             outgoing_packet_queue_send: send,
@@ -281,14 +342,16 @@ impl JavaClient {
             above_ground_tick_count: AtomicI32::new(0),
             client_vehicle_is_floating: AtomicBool::new(false),
             above_ground_vehicle_tick_count: AtomicI32::new(0),
-            suspend_flushing: Arc::new(AtomicBool::new(false)),
+            tick_packets: Arc::default(),
             writer_in_transform: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Vanilla `ServerCommonPacketListenerImpl.suspendFlushing`.
     pub fn suspend_flushing(&self) {
-        self.suspend_flushing.store(true, Ordering::Release);
+        self.tick_packets
+            .flush_holds
+            .fetch_add(1, Ordering::Release);
     }
 
     pub fn reset_flying_ticks(&self) {
@@ -300,20 +363,21 @@ impl JavaClient {
             .store(0, Ordering::Relaxed);
     }
 
-    /// Vanilla `resumeFlushing`: queue `flushChannel` then lift the hold.
+    /// Flushes when the last tick using this connection finishes.
     pub fn resume_flushing(&self) {
-        self.flush_channel();
-        self.suspend_flushing.store(false, Ordering::Release);
+        let previous = self.tick_packets.flush_holds.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |holds| holds.checked_sub(1),
+        );
+        if previous == Ok(1) {
+            self.flush_channel();
+        }
     }
 
     /// Flushes Channel even while suspended.
     pub fn flush_channel(&self) {
-        if self
-            .outgoing_packet_queue_send
-            .send(OutgoingPacket::Flush)
-            .is_err()
-            && !self.close_token.is_cancelled()
-        {
+        if !self.send_ordered(OutgoingPacket::Flush, false) && !self.close_token.is_cancelled() {
             warn!(
                 "Failed to queue flush for client {}: channel closed",
                 self.id
@@ -331,7 +395,53 @@ impl JavaClient {
         self.player.store(Arc::new(Some(player)));
     }
 
+    async fn read_player_packet(
+        &self,
+        network_reader: &mut TCPNetworkDecoder<BufReader<JavaReadHalf>>,
+        server: &Server,
+    ) -> Result<Option<RawPacket>, TextComponent> {
+        let packet = match network_reader.get_raw_packet().await {
+            Ok(packet) => packet,
+            Err(PacketDecodeError::ConnectionClosed) => return Ok(None),
+            Err(err) => {
+                debug!("Failed to decode packet from client {}: {}", self.id, err);
+                let text = format!("Error while reading incoming packet {err}");
+                return Err(TextComponent::text(text));
+            }
+        };
+        self.last_packet_time.store(Instant::now());
+
+        if !self.packet_limiter.check_packet() {
+            warn!(
+                "Client {} ({}) exceeded packet rate limit (rate: {}/s)",
+                self.id,
+                self.gameprofile.name,
+                self.packet_limiter.max_rate()
+            );
+            return Err(TextComponent::text(
+                server
+                    .advanced_config
+                    .networking
+                    .java
+                    .packet_limiter
+                    .kick_message
+                    .clone(),
+            ));
+        }
+        Ok(Some(packet))
+    }
+
     pub async fn progress_player_packets(&self, player: &Arc<Player>, server: &Arc<Server>) {
+        self.progress_with_spawn(player, server, std::future::ready(true))
+            .await;
+    }
+
+    pub(crate) async fn progress_with_spawn(
+        &self,
+        player: &Arc<Player>,
+        server: &Arc<Server>,
+        spawn: impl Future<Output = bool>,
+    ) {
         let Some(mut network_reader) = self
             .network_reader
             .lock()
@@ -341,92 +451,85 @@ impl JavaClient {
             return;
         };
 
-        let keep_alive_time = server.advanced_config.networking.java.keep_alive_time;
-        let mut keep_alive_interval =
-            tokio::time::interval(std::time::Duration::from_secs(keep_alive_time.max(1)));
-        let timeout_duration =
-            std::time::Duration::from_secs(keep_alive_time.saturating_mul(2).max(1));
+        // Keep a partial frame alive across spawn completion.
+        let packets = stream::unfold(&mut network_reader, |reader| async move {
+            self.read_player_packet(reader, server)
+                .await
+                .transpose()
+                .map(|packet| (packet, reader))
+        });
+        let keep_alives =
+            self.send_keep_alives(server.advanced_config.networking.java.keep_alive_time);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let spawn_timeout = tokio::time::sleep_until(deadline);
+        tokio::pin!(packets, spawn, spawn_timeout, keep_alives);
+        let mut joining = true;
+        let mut buffered = Vec::new();
+        let mut buffered_bytes = 0;
 
-        // Skip the immediate first tick so we don't send a keep-alive the exact millisecond they join
-        keep_alive_interval.tick().await;
-
-        loop {
+        let timeout_reason = || {
+            pumpkin_macros::translate_cross!(
+                translation::java::DISCONNECT_TIMEOUT,
+                translation::bedrock::DISCONNECT_TIMEOUT
+            )
+        };
+        let kick_reason = loop {
             tokio::select! {
-                // KEEP-ALIVE TIMER
-                _ = keep_alive_interval.tick() => {
-                    // Check if the client has timed out on keep-alive responses or no packet activity
-                    let has_timed_out = {
-                        let pending = self
-                            .pending_keep_alives
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        pending.iter().any(|(_, send_time)| send_time.elapsed() > timeout_duration)
-                    } || (self.wait_for_keep_alive.load(Ordering::Relaxed) && self.last_keep_alive_time.load().elapsed() > timeout_duration)
-                      || (self.last_packet_time.load().elapsed() > timeout_duration);
-
-                    if has_timed_out {
-                        self.kick(pumpkin_macros::translate_cross!(translation::java::DISCONNECT_TIMEOUT, translation::bedrock::DISCONNECT_TIMEOUT)).await;
-                        break;
-                    }
-
-                    let keep_alive_id = i64::from(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as i32,
-                    );
-
-                    self.keep_alive_id.store(keep_alive_id);
-                    self.wait_for_keep_alive.store(true, Ordering::Relaxed);
-                    self.last_keep_alive_time.store(Instant::now());
-                    {
-                        let mut pending = self
-                            .pending_keep_alives
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        pending.push((keep_alive_id, Instant::now()));
-                        if pending.len() > 16 {
-                            pending.remove(0);
-                        }
-                    }
-                    let packet = pumpkin_protocol::java::client::play::CKeepAlive::new(keep_alive_id);
-                    self.enqueue_client_packet(&packet).await;
+                biased;
+                () = server.stop_token.cancelled(), if joining => break None,
+                () = &mut spawn_timeout, if joining => {
+                    break Some(timeout_reason());
                 }
-
-                () = self.close_token.cancelled() => {
-                    break;
+                spawned = &mut spawn, if joining => {
+                    if !spawned || self.is_closed() || server.stop_token.is_cancelled() {
+                        return;
+                    }
+                    joining = false;
+                    if self.spawn_pending.swap(false, Ordering::AcqRel) {
+                        self.last_packet_time.store(Instant::now());
+                    }
+                    for packet in std::mem::take(&mut buffered) {
+                        player.inbound_packets.push(packet);
+                    }
                 }
-
-                // INCOMING PACKETS
-                packet_opt = self.get_packet_with_reader(&mut network_reader) => {
-                    let Some(packet) = packet_opt else {
-                        break;
+                () = self.close_token.cancelled() => break None,
+                () = &mut keep_alives, if !joining => {
+                    break Some(timeout_reason());
+                }
+                result = packets.next() => {
+                    let packet = match result {
+                        Some(Ok(packet)) => packet,
+                        Some(Err(reason)) => break Some(reason),
+                        None => break None,
                     };
-                    self.last_packet_time.store(Instant::now());
-
-                    if !self.packet_limiter.check_packet() {
-                        warn!(
-                            "Client {} ({}) exceeded packet rate limit (rate: {}/s)",
-                            self.id,
-                            self.gameprofile.name,
-                            self.packet_limiter.max_rate()
-                        );
-                        self.kick(TextComponent::text(
-                            server
-                                .advanced_config
-                                .networking
-                                .java
-                                .packet_limiter
-                                .kick_message
-                                .clone(),
-                        ))
-                        .await;
-                        break;
+                    if joining {
+                        buffered_bytes += size_of::<RawPacket>() + packet.payload.len();
+                        if buffered_bytes > pumpkin_protocol::MAX_PACKET_DATA_SIZE {
+                            warn!("Client {} exceeded the join packet buffer", self.id);
+                            break None;
+                        }
+                        buffered.push(packet);
+                    } else {
+                        player.inbound_packets.push(packet);
                     }
-
-                    player.inbound_packets.push(packet);
                 }
             }
+        };
+
+        // Stop admitting packets before waiting for the disconnect to flush.
+        if let Some(reason) = kick_reason {
+            if joining {
+                self.try_kick(&reason);
+            } else {
+                self.kick(reason).await;
+            }
+        }
+        if joining {
+            drop(buffered);
+            self.close();
+            // Let a running join handler finish within the original spawn deadline.
+            let grace = deadline.min(tokio::time::Instant::now() + DISCONNECT_FLUSH_TIMEOUT);
+            let _ = tokio::time::timeout_at(grace, spawn).await;
         }
     }
 
@@ -483,7 +586,7 @@ impl JavaClient {
         let has_skylight = world.dimension.has_skylight;
         let level = world.level.clone();
         let (tx, rx) = oneshot::channel();
-        server.compute_pool.spawn(move || {
+        server.compute_executor.spawn(move || {
             let mut serialized = Vec::with_capacity(valid_chunks.len());
             for chunk in valid_chunks {
                 let pos = Vector2::new(chunk.x, chunk.z);
@@ -519,64 +622,76 @@ impl JavaClient {
         }
 
         let uses_chunk_batches = self.version.load() >= JavaMinecraftVersion::V_1_20_2;
-        if let Err(failure) = self.begin_chunk_send(uses_chunk_batches).await {
-            outcome
-                .failed
-                .extend(serialized.into_iter().map(|(pos, data)| {
-                    (
-                        pos,
-                        if data.is_some() {
-                            failure
-                        } else {
-                            DeliveryFailure::Unencodable
-                        },
-                    )
-                }));
-            return outcome;
-        }
-
-        // One FIFO per connection: batch start/data/end stay in enqueue order.
-        for (pos, chunk_data) in serialized {
-            let Some(chunk_data) = chunk_data else {
-                outcome.failed.push((pos, DeliveryFailure::Unencodable));
-                continue;
-            };
-            match self.send_tracked_chunk_packet(chunk_data).await {
-                Ok(()) => outcome.sent.push(pos),
-                Err(failure) => outcome.failed.push((pos, failure)),
+        // The regular sender builds its batches while holding this same lock.
+        // Queue the entire centre batch before awaiting the writer, so a world
+        // transfer cannot interleave its start/end with a regular batch.
+        let (pending, end) = {
+            let _sender = player
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.enqueue_chunk_batch(serialized, uses_chunk_batches, &mut outcome)
+        };
+        for (pos, written) in pending {
+            if wait_for_write(false, written).await.unwrap_or(false) {
+                outcome.sent.push(pos);
+            } else {
+                outcome.failed.push((pos, DeliveryFailure::Cancelled));
             }
         }
-
-        // Every counted chunk has reached the writer's completion.
-        if uses_chunk_batches {
-            self.send_packet(&CChunkBatchEnd::new(outcome.sent.len() as u16))
-                .await;
+        if let Some(Enqueued::Tracked(written)) = end {
+            let _ = wait_for_write(false, written).await;
         }
+
         outcome
     }
 
-    async fn begin_chunk_send(&self, uses_chunk_batches: bool) -> Result<(), DeliveryFailure> {
-        if !uses_chunk_batches {
-            return Ok(());
-        }
-        let start = self
-            .serialize_packet(&CChunkBatchStart)
-            .map_err(|_| DeliveryFailure::Deferred)?;
-        self.send_tracked_chunk_packet(start).await
-    }
-
-    async fn send_tracked_chunk_packet(&self, data: Bytes) -> Result<(), DeliveryFailure> {
-        // The center chunk needs writer confirmation even without packet handlers.
-        if self
-            .send_and_wait(data, OutgoingPacket::high_priority, false)
-            .await
-        {
-            Ok(())
-        } else if self.is_closed() {
-            Err(DeliveryFailure::Deferred)
+    fn enqueue_chunk_batch(
+        &self,
+        serialized: Vec<(Vector2<i32>, Option<Bytes>)>,
+        uses_chunk_batches: bool,
+        outcome: &mut ChunkSendOutcome,
+    ) -> (PendingChunkWrites, Option<Enqueued>) {
+        let batch = if uses_chunk_batches {
+            let Some(batch) = self.try_enqueue_chunk_batch_start() else {
+                outcome.failed.extend(
+                    serialized
+                        .into_iter()
+                        .map(|(pos, _)| (pos, DeliveryFailure::Deferred)),
+                );
+                return (Vec::new(), None);
+            };
+            Some(batch)
         } else {
-            Err(DeliveryFailure::Cancelled)
+            None
+        };
+        let mut pending = Vec::new();
+        for (pos, data) in serialized {
+            let Some(data) = data else {
+                outcome.failed.push((pos, DeliveryFailure::Unencodable));
+                continue;
+            };
+            let tracking = batch
+                .as_ref()
+                .map(|batch| ChunkBatchPacket::Chunk(batch.clone()));
+            match self.try_enqueue_tracked_inner(data, tracking, true) {
+                Enqueued::Tracked(written) => pending.push((pos, written)),
+                Enqueued::Dropped | Enqueued::Queued => {
+                    outcome.failed.push((pos, DeliveryFailure::Deferred));
+                }
+            }
         }
+        let end = batch.as_ref().map(|batch| {
+            let data = self.serialize_packet(&CChunkBatchEnd::new(pending.len() as u16));
+            data.map_or(Enqueued::Dropped, |data| {
+                self.try_enqueue_tracked_inner(
+                    data,
+                    Some(ChunkBatchPacket::End(batch.clone(), pending.len() as u16)),
+                    true,
+                )
+            })
+        });
+        (pending, end)
     }
 
     pub async fn enqueue_packet(&self, packet_data: Bytes) {
@@ -644,6 +759,7 @@ impl JavaClient {
             Box::pin(async move {
                 let Some(event) = packet_sent_event(outgoing.player, &data) else {
                     return Transformed {
+                        prefix: Vec::new(),
                         packet: Some(data),
                         extras: Vec::new(),
                     };
@@ -705,6 +821,7 @@ impl JavaClient {
                     let result = match transform {
                         Some(transform) => transform(data).await,
                         None => Transformed {
+                            prefix: Vec::new(),
                             packet: Some(data),
                             extras: Vec::new(),
                         },
@@ -714,13 +831,16 @@ impl JavaClient {
                     bundle &= result.packet.is_some()
                         && (!packets.is_empty()
                             || can_bundle_motion_extras(version, &result.extras));
+                    packets.extend(result.prefix.iter().cloned());
                     packets.extend(result.packet);
                     bundle_end = packets.len();
                     packets.extend(result.extras.iter().cloned());
+                    extras.extend(result.prefix);
                     extras.extend(result.extras);
                 }
                 if !current() {
                     return Transformed {
+                        prefix: Vec::new(),
                         packet: None,
                         extras: super::stale_tracking_extras(
                             version == CURRENT_MC_VERSION,
@@ -736,6 +856,7 @@ impl JavaClient {
                 }
                 let mut packets = packets.into_iter();
                 Transformed {
+                    prefix: Vec::new(),
                     packet: packets.next(),
                     extras: packets.collect(),
                 }
@@ -818,21 +939,36 @@ impl JavaClient {
         )
     }
 
+    pub(crate) fn try_enqueue_position_sync(&self, data: Bytes) -> Enqueued {
+        self.try_enqueue_tracked(data, None)
+    }
+
     fn try_enqueue_tracked(&self, data: Bytes, batch: Option<ChunkBatchPacket>) -> Enqueued {
+        self.try_enqueue_tracked_inner(data, batch, false)
+    }
+
+    fn try_enqueue_tracked_inner(
+        &self,
+        data: Bytes,
+        batch: Option<ChunkBatchPacket>,
+        confirm: bool,
+    ) -> Enqueued {
         let Some((packet_data, packet_len, transform)) = self.reserve_pending_bytes(data, true)
         else {
             return Enqueued::Dropped;
         };
-        let (mut packet, outcome) =
-            if transform.is_none() && batch.as_ref().is_none_or(ChunkBatchPacket::has_started) {
-                (OutgoingPacket::normal(packet_data), Enqueued::Queued)
-            } else {
-                let (tx, rx) = oneshot::channel();
-                (
-                    OutgoingPacket::high_priority(packet_data, tx).with_transform(transform),
-                    Enqueued::Tracked(rx),
-                )
-            };
+        let (mut packet, outcome) = if !confirm
+            && transform.is_none()
+            && batch.as_ref().is_none_or(ChunkBatchPacket::has_started)
+        {
+            (OutgoingPacket::normal(packet_data), Enqueued::Queued)
+        } else {
+            let (tx, rx) = oneshot::channel();
+            (
+                OutgoingPacket::high_priority(packet_data, tx).with_transform(transform),
+                Enqueued::Tracked(rx),
+            )
+        };
         if let Some(batch) = batch {
             packet = packet.with_chunk_batch(batch);
         }
@@ -899,7 +1035,7 @@ impl JavaClient {
 
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
-        if self.outgoing_packet_queue_send.send(packet).is_ok() {
+        if self.send_ordered(packet, true) {
             return true;
         }
         decrement_pending_bytes(&self.pending_bytes, packet_len);
@@ -917,31 +1053,6 @@ impl JavaClient {
 
     pub async fn await_close_interrupt(&self) {
         self.close_token.cancelled().await;
-    }
-
-    pub async fn get_packet_with_reader(
-        &self,
-        network_reader: &mut TCPNetworkDecoder<BufReader<JavaReadHalf>>,
-    ) -> Option<RawPacket> {
-        tokio::select! {
-            () = self.await_close_interrupt() => {
-                debug!("Canceling player packet processing");
-                None
-            },
-            packet_result = network_reader.get_raw_packet() => {
-                match packet_result {
-                    Ok(packet) => Some(packet),
-                    Err(err) => {
-                        if !matches!(err, PacketDecodeError::ConnectionClosed) {
-                            debug!("Failed to decode packet from client {}: {}", self.id, err);
-                            let text = format!("Error while reading incoming packet {err}");
-                            self.kick(TextComponent::text(text)).await;
-                        }
-                        None
-                    }
-                }
-            }
-        }
     }
 
     /// Disconnect packet for the current state. `None` in handshake/status.
@@ -973,11 +1084,10 @@ impl JavaClient {
             let packet_len = data.len();
             let _ = self.pending_bytes.fetch_add(packet_len, Ordering::AcqRel);
             // The writer drains and flushes it after `close()`
-            if self
-                .outgoing_packet_queue_send
-                .send(OutgoingPacket::normal(data).with_transform(transform))
-                .is_err()
-            {
+            if !self.send_ordered(
+                OutgoingPacket::normal(data).with_transform(transform),
+                false,
+            ) {
                 decrement_pending_bytes(&self.pending_bytes, packet_len);
                 // Expected: the writer task is already gone.
                 debug!(
@@ -1136,14 +1246,14 @@ impl JavaClient {
             return;
         };
         let id = self.id;
-        let suspend_flushing = self.suspend_flushing.clone();
+        let tick_packets = self.tick_packets.clone();
         let in_transform = self.writer_in_transform.clone();
         self.spawn_task(async move {
             run_outgoing_packet_writer(
                 packet_receiver,
                 writer,
                 close_token,
-                suspend_flushing,
+                tick_packets,
                 pending_bytes,
                 id,
                 in_transform,
@@ -1171,41 +1281,22 @@ impl JavaClient {
     }
 
     #[expect(clippy::too_many_lines)]
-    pub fn handle_play_packet(
+    pub(crate) fn handle_play_packet(
         &self,
         player: &Arc<Player>,
         server: &Arc<Server>,
         packet: &RawPacket,
+        regions: &mut crate::world::PacketRegions<'_>,
     ) -> Result<(), Box<dyn PumpkinError>> {
-        // The multiversion plugin has converted older clients' packets to 26.3 by now.
+        // The multiversion plugin has already translated the packet to the server version.
         let version = CURRENT_MC_VERSION;
-
-        let event_payload;
-        let (packet_id, mut payload) = if server
-            .plugin_manager
-            .has_handlers::<crate::plugin::server::packet::PacketReceivedEvent>(
-        ) {
-            let mut event = crate::plugin::server::packet::PacketReceivedEvent::new(
-                player.clone(),
-                packet.id,
-                packet.payload.clone(),
-            );
-            event = server.plugin_manager.fire_blocking(server, event);
-            if event.cancelled {
-                return Ok(());
-            }
-            event_payload = event.payload;
-            (event.packet_id, &event_payload[..])
-        } else {
-            (packet.id, &packet.payload[..])
-        };
-
+        let (packet_id, mut payload) = (packet.id, &packet.payload[..]);
         match packet_id {
             id if id == SConfirmTeleport::to_id(version) => {
-                self.handle_confirm_teleport(
-                    player,
-                    &SConfirmTeleport::read(&mut payload, &version)?,
-                );
+                let packet = SConfirmTeleport::read(&mut payload, &version)?;
+                if regions.teleport(player, packet.teleport_id) {
+                    self.handle_confirm_teleport(player, &packet);
+                }
             }
             id if id == SChangeGameMode::to_id(version) => {
                 self.handle_change_game_mode(
@@ -1303,17 +1394,19 @@ impl JavaClient {
                 );
             }
             id if id == SMoveVehicle::to_id(version) => {
-                self.handle_move_vehicle(
-                    player,
-                    &SMoveVehicle::read(&mut payload, &version)?,
-                    server,
-                );
+                let packet = SMoveVehicle::read(&mut payload, &version)?;
+                self.handle_move_vehicle(player, &packet, server, regions);
             }
             id if id == SPaddleBoat::to_id(version) => {
                 self.handle_paddle_boat(player, &SPaddleBoat::read(&mut payload, &version)?);
             }
             id if id == SInteract::to_id(version) => {
-                self.handle_interact(player, &SInteract::read(&mut payload, &version)?, server);
+                let packet = SInteract::read(&mut payload, &version)?;
+                if let Some((target, action)) = regions.pending_interaction.take() {
+                    Self::finish_interaction(player, &packet, target, action, server, regions);
+                } else if regions.entity(packet.entity_id.0) {
+                    self.handle_interact(player, &packet, server, regions);
+                }
             }
             id if id == SBundleItemSelected::to_id(version) => {
                 self.handle_bundle_item_selected(
@@ -1322,14 +1415,18 @@ impl JavaClient {
                 );
             }
             id if id == SAttack::to_id(version) => {
-                self.handle_attack(player, &SAttack::read(&mut payload, &version)?, server);
+                let packet = SAttack::read(&mut payload, &version)?;
+                if let Some((target, _)) = regions.pending_interaction.take() {
+                    Self::finish_attack(player, packet.entity_id.0, target, server, regions);
+                } else if regions.entity(packet.entity_id.0) {
+                    self.handle_attack(player, &packet, server, regions);
+                }
             }
             id if id == STeleportToEntity::to_id(version) => {
-                self.handle_teleport_to_entity(
-                    player,
-                    &STeleportToEntity::read(&mut payload, &version)?,
-                    server,
-                );
+                let packet = STeleportToEntity::read(&mut payload, &version)?;
+                if regions.spectator_target(server, packet.target) {
+                    self.handle_teleport_to_entity(player, &packet, server);
+                }
             }
             id if id == pumpkin_protocol::java::server::play::SKeepAlive::to_id(version) => {
                 self.handle_keep_alive(
@@ -1344,13 +1441,16 @@ impl JavaClient {
                 self.handle_client_tick_end(player);
             }
             id if id == STestInstanceBlockAction::to_id(version) => {
-                self.handle_test_instance_block_action(
-                    player,
-                    &STestInstanceBlockAction::read(&mut payload, &version)?,
-                );
+                let packet = STestInstanceBlockAction::read(&mut payload, &version)?;
+                if regions.block(packet.pos) {
+                    self.handle_test_instance_block_action(player, &packet);
+                }
             }
             id if id == SSetTestBlock::to_id(version) => {
-                self.handle_set_test_block(player, &SSetTestBlock::read(&mut payload, &version)?);
+                let packet = SSetTestBlock::read(&mut payload, &version)?;
+                if regions.block(packet.position) {
+                    self.handle_set_test_block(player, &packet);
+                }
             }
             id if id == SDebugSubscriptionRequest::to_id(version) => {
                 self.handle_debug_subscription_request(
@@ -1365,18 +1465,16 @@ impl JavaClient {
                 );
             }
             id if id == SPlayerPosition::to_id(version) => {
-                self.handle_position(
-                    player,
-                    server,
-                    &SPlayerPosition::read(&mut payload, &version)?,
-                );
+                let packet = SPlayerPosition::read(&mut payload, &version)?;
+                if regions.movement(packet.position) {
+                    self.handle_position(player, server, &packet);
+                }
             }
             id if id == SPlayerPositionRotation::to_id(version) => {
-                self.handle_position_rotation(
-                    player,
-                    server,
-                    &SPlayerPositionRotation::read(&mut payload, &version)?,
-                );
+                let packet = SPlayerPositionRotation::read(&mut payload, &version)?;
+                if regions.movement(packet.position) {
+                    self.handle_position_rotation(player, server, &packet);
+                }
             }
             id if id == SPlayerRotation::to_id(version) => {
                 self.handle_rotation(
@@ -1393,21 +1491,21 @@ impl JavaClient {
                 );
             }
             id if id == SPickItemFromBlock::to_id(version) => {
-                self.handle_pick_item_from_block(
-                    player,
-                    &SPickItemFromBlock::read(&mut payload, &version)?,
-                );
+                let packet = SPickItemFromBlock::read(&mut payload, &version)?;
+                if regions.block(packet.pos) {
+                    self.handle_pick_item_from_block(player, &packet);
+                }
             }
             id if id
                 == pumpkin_protocol::java::server::play::SPickItemFromEntity::to_id(version) =>
             {
-                self.handle_pick_item_from_entity(
-                    player,
-                    &pumpkin_protocol::java::server::play::SPickItemFromEntity::read(
-                        &mut payload,
-                        &version,
-                    )?,
-                );
+                let packet = pumpkin_protocol::java::server::play::SPickItemFromEntity::read(
+                    &mut payload,
+                    &version,
+                )?;
+                if regions.entity(packet.id.0) {
+                    self.handle_pick_item_from_entity(player, &packet);
+                }
             }
             id if id == SPlayerAbilities::to_id(version) => {
                 self.handle_player_abilities(
@@ -1417,29 +1515,32 @@ impl JavaClient {
                 );
             }
             id if id == SPlayerAction::to_id(version) => {
-                self.handle_player_action(
-                    player,
-                    &SPlayerAction::read(&mut payload, &version)?,
-                    server,
+                let packet = SPlayerAction::read(&mut payload, &version)?;
+                let digging = matches!(
+                    Status::try_from(packet.status.0),
+                    Ok(Status::StartedDigging | Status::CancelledDigging | Status::FinishedDigging)
                 );
+                if !digging || regions.block(packet.position) {
+                    self.handle_player_action(player, &packet, server);
+                }
             }
             id if id == SSetCommandBlock::to_id(version) => {
-                self.handle_set_command_block(
-                    player,
-                    &SSetCommandBlock::read(&mut payload, &version)?,
-                );
+                let packet = SSetCommandBlock::read(&mut payload, &version)?;
+                if regions.block(packet.pos) {
+                    self.handle_set_command_block(player, &packet);
+                }
             }
             id if id == SSetJigsawBlock::to_id(version) => {
-                self.handle_set_jigsaw_block(
-                    player,
-                    &SSetJigsawBlock::read(&mut payload, &version)?,
-                );
+                let packet = SSetJigsawBlock::read(&mut payload, &version)?;
+                if regions.block(packet.pos) {
+                    self.handle_set_jigsaw_block(player, &packet);
+                }
             }
             id if id == SJigsawGenerate::to_id(version) => {
-                self.handle_jigsaw_generate(
-                    player,
-                    &SJigsawGenerate::read(&mut payload, &version)?,
-                );
+                let packet = SJigsawGenerate::read(&mut payload, &version)?;
+                if regions.block(packet.pos) {
+                    self.handle_jigsaw_generate(player, &packet);
+                }
             }
             id if id == SPlayerCommand::to_id(version) => {
                 self.handle_player_command(
@@ -1480,17 +1581,19 @@ impl JavaClient {
                 self.handle_swing_arm(server, player, &SSwingArm::read(&mut payload, &version)?);
             }
             id if id == SUpdateSign::to_id(version) => {
-                self.handle_sign_update(player, &SUpdateSign::read(&mut payload, &version)?);
+                let packet = SUpdateSign::read(&mut payload, &version)?;
+                if regions.block(packet.location) {
+                    self.handle_sign_update(player, &packet);
+                }
             }
             id if id == SEditBook::to_id(version) => {
                 self.handle_edit_book(player, &SEditBook::read(&mut payload, &version)?);
             }
             id if id == SUseItemOn::to_id(version) => {
-                self.handle_use_item_on(
-                    player,
-                    &SUseItemOn::read(&mut payload, &version)?,
-                    server,
-                )?;
+                let packet = SUseItemOn::read(&mut payload, &version)?;
+                if regions.block(packet.position) {
+                    self.handle_use_item_on(player, &packet, server)?;
+                }
             }
             id if id == SUseItem::to_id(version) => {
                 self.handle_use_item(player, &SUseItem::read(&mut payload, &version)?, server);
@@ -1506,7 +1609,10 @@ impl JavaClient {
                 self.handle_cookie_response(&SPCookieResponse::read(&mut payload, &version)?);
             }
             id if id == SCloseContainer::to_id(version) => {
-                self.handle_close_container(player, &SCloseContainer::read(&mut payload, &version)?);
+                self.handle_close_container(
+                    player,
+                    &SCloseContainer::read(&mut payload, &version)?,
+                );
             }
             id if id == SChunkBatch::to_id(version) => {
                 self.handle_chunk_batch(player, &SChunkBatch::read(&mut payload, &version)?);
@@ -1650,37 +1756,40 @@ impl JavaClient {
                 );
             }
             id if id == SSpectateEntity::to_id(version) => {
-                self.handle_spectate_entity(
-                    player,
-                    &SSpectateEntity::read(&mut payload, &version)?,
-                );
+                let packet = SSpectateEntity::read(&mut payload, &version)?;
+                if packet
+                    .target_entity_id()
+                    .is_none_or(|id| regions.entity(id))
+                {
+                    self.handle_spectate_entity(player, &packet);
+                }
             }
             id if id == SSetCommandMinecart::to_id(version) => {
-                self.handle_set_command_minecart(
-                    player,
-                    &SSetCommandMinecart::read(&mut payload, &version)?,
-                );
+                let packet = SSetCommandMinecart::read(&mut payload, &version)?;
+                if regions.entity(packet.entity_id.0) {
+                    self.handle_set_command_minecart(player, &packet);
+                }
             }
             id if id == SSetStructureBlock::to_id(version) => {
-                self.handle_set_structure_block(
-                    player,
-                    &SSetStructureBlock::read(&mut payload, &version)?,
-                );
+                let packet = SSetStructureBlock::read(&mut payload, &version)?;
+                if regions.block(packet.location) {
+                    self.handle_set_structure_block(player, &packet);
+                }
             }
             id if id == SSetGameRule::to_id(version) => {
                 self.handle_set_game_rule(player, &SSetGameRule::read(&mut payload, &version)?);
             }
             id if id == SBlockEntityTagQuery::to_id(version) => {
-                self.handle_block_entity_tag_query(
-                    player,
-                    &SBlockEntityTagQuery::read(&mut payload, &version)?,
-                );
+                let packet = SBlockEntityTagQuery::read(&mut payload, &version)?;
+                if regions.block(packet.location) {
+                    self.handle_block_entity_tag_query(player, &packet);
+                }
             }
             id if id == SEntityTagQuery::to_id(version) => {
-                self.handle_entity_tag_query(
-                    player,
-                    &SEntityTagQuery::read(&mut payload, &version)?,
-                );
+                let packet = SEntityTagQuery::read(&mut payload, &version)?;
+                if regions.entity(packet.entity_id.0) {
+                    self.handle_entity_tag_query(player, &packet);
+                }
             }
             id if id == SConfigurationAcknowledged::to_id(version) => {
                 self.handle_configuration_acknowledged(player);
@@ -1708,6 +1817,53 @@ mod tests {
     use tokio::{sync::Notify, time::timeout};
 
     const BLOCKING_KEEP_ALIVE_ID: i64 = 1;
+
+    #[tokio::test]
+    async fn flushing_stays_suspended_until_both_world_ticks_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = java_sound_recipient(&server, &world, "FlushTest")?;
+        let client = player.client.java().ok_or("Expected Java client")?;
+        client.suspend_flushing();
+        client.suspend_flushing();
+        client.resume_flushing();
+        assert_eq!(client.tick_packets.flush_holds.load(Ordering::Acquire), 1);
+        client.resume_flushing();
+        assert_eq!(client.tick_packets.flush_holds.load(Ordering::Acquire), 0);
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_region_packets_flush_when_the_last_region_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, mut peer) = java_sound_recipient(&server, &world, "RegionBatch")?;
+        let client = player.client.java().ok_or("Expected Java client")?;
+        wait_for_java_packets(&player, &mut peer).await?;
+        client.suspend_flushing();
+        let first = PacketBatch::new(std::iter::once(player.as_ref()));
+        let second = PacketBatch::new(std::iter::once(player.as_ref()));
+        assert!(client.try_enqueue_raw_packet_direct(5, &[1]));
+        client.resume_flushing();
+        assert!(client.try_enqueue_raw_packet_direct(5, &[2]));
+        drop(first);
+        let mut reader = TCPNetworkDecoder::new(peer);
+        let deadline = Duration::from_secs(3);
+        let before = timeout(deadline, reader.get_raw_packet()).await??;
+        assert_eq!(before.payload.as_ref(), &[1]);
+        assert_eq!(client.pending_bytes.load(Ordering::Acquire), 2);
+        drop(second);
+        let after = timeout(deadline, reader.get_raw_packet()).await??;
+        assert_eq!(after.payload.as_ref(), &[2]);
+        assert_eq!(client.pending_bytes.load(Ordering::Acquire), 0);
+        server.shutdown().await;
+        Ok(())
+    }
 
     struct CenterChunkHandler {
         entered: Notify,

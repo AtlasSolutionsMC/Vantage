@@ -13,13 +13,13 @@ pub mod flowing {
 
 use crate::entity::EntityBase;
 use crate::world::World;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::{
     Block, BlockStateId,
     game_event::GameEvent,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
 };
-use pumpkin_data::fluid::Fluid;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub(crate) fn waterlog_block(world: &Arc<World>, pos: &BlockPos, state: BlockSta
     let Some(mut waterlogged) = block.set_waterlogged(state, true) else {
         return false;
     };
-    let extinguish = if block.has_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
+    let extinguish = if block.has_built_in_tag(&tag::Block::MINECRAFT_CAMPFIRES) {
         let mut props =
             pumpkin_data::block_properties::CampfireLikeProperties::from_state_id(state);
         let lit = props.lit;
@@ -41,7 +41,7 @@ pub(crate) fn waterlog_block(world: &Arc<World>, pos: &BlockPos, state: BlockSta
         props.waterlogged = true;
         waterlogged = props.to_state_id(block);
         lit.then_some(Sound::EntityGenericExtinguishFire)
-    } else if block.has_tag(&tag::Block::MINECRAFT_CANDLES) {
+    } else if block.has_built_in_tag(&tag::Block::MINECRAFT_CANDLES) {
         let mut props = pumpkin_data::block_properties::CandleLikeProperties::from_state_id(state);
         let lit = props.lit;
         props.lit = false;
