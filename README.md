@@ -6,6 +6,8 @@
 
 **A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) - a Minecraft server built entirely in Rust.**
 
+[Website](https://vantage.atlaslauncher.dev/) · [Discord](https://dsc.gg/atlaslauncher) · [Docs](https://vantage.atlaslauncher.dev/docs)
+
 </div>
 
 Vantage is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) focused on improving vanilla Java Edition parity, inventory integrity, and reliability while keeping Pumpkin's fast, multi-threaded Rust architecture.
