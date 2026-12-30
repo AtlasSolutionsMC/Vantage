@@ -505,8 +505,22 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         ready.push_back(packet);
     } else {
         // The reservation was transferred to the emitted packets above and below.
-        if let Some(ChunkBatchPacket::Chunk(batch)) = packet.chunk_batch {
-            batch.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+        match packet.chunk_batch {
+            Some(ChunkBatchPacket::Chunk(batch)) => {
+                batch.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ChunkBatchPacket::End(..)) => {
+                // The start is already on the wire. A missing end cannot be retried
+                // without violating cancellation or nesting the next batch.
+                warn!(
+                    "Client {} lost its chunk batch end during forwarding",
+                    ctx.id
+                );
+                complete_dropped(packet.completion);
+                ctx.close_token.cancel();
+                return None;
+            }
+            _ => {}
         }
         complete_dropped(packet.completion);
     }

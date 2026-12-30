@@ -1543,7 +1543,11 @@ impl Player {
     }
 
     // ASYNC: Pair chunks in order without holding up later receipts or the batch end.
-    async fn settle_java_batch(world: &Arc<World>, player_id: i32, commit: crate::net::JavaCommit) {
+    async fn settle_java_batch(
+        world: &Arc<World>,
+        owner: &Arc<Self>,
+        commit: crate::net::JavaCommit,
+    ) {
         // At most one message per chunk in this batch.
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let receipts = async move {
@@ -1563,10 +1567,10 @@ impl Player {
                 }
                 // Settle ready chunks together before waiting on another handler.
                 if pending.peek().is_none_or(|next| next.written.is_empty()) {
-                    if let Some(player) = world.get_player_by_id(player_id) {
-                        let ready = player.settle_chunk_delivery(&deliveries, &dropped);
+                    if Arc::ptr_eq(world, &owner.world()) {
+                        let ready = owner.settle_chunk_delivery(&deliveries, &dropped);
                         if !ready.is_empty() {
-                            let _ = send.send((player, ready));
+                            let _ = send.send((owner.clone(), ready));
                         }
                     }
                     deliveries.clear();
@@ -1575,9 +1579,8 @@ impl Player {
             }
             if let Some(end) = commit.batch_end
                 && let Some(sender_state) = end.wait_for_unsent().await
-                && let Some(player) = world.get_player_by_id(player_id)
             {
-                player
+                owner
                     .chunk_sender
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1929,6 +1932,11 @@ impl Player {
         crate::world::chunker::update_position(self);
     }
 
+    pub(crate) fn chunk_source_matches(&self, world: &World, epoch: u32) -> bool {
+        self.chunk_send_epoch.load(Ordering::Acquire) == epoch
+            && std::ptr::eq(world, self.world().as_ref())
+    }
+
     pub fn change_world_chunks(
         &self,
         old_level: &Arc<pumpkin_world::level::Level>,
@@ -1939,11 +1947,11 @@ impl Player {
         if let Ok(mut listener) = self.chunk_listener.lock() {
             *listener = new_world.level.chunk_listener.add_global_chunk_listener();
         }
-        self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
         let mut sender = self
             .chunk_sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.chunk_send_epoch.fetch_add(1, Ordering::Release);
         sender.reset();
         // A Bedrock spawn of the old world may have marked the player loaded meanwhile
         self.set_client_loaded(false);
@@ -3954,16 +3962,16 @@ impl Player {
             && let Ok(mut sender) = self.chunk_sender.try_lock()
         {
             let watched = self.watched_section.load();
-            while let Ok((pos, _)) = listener.try_recv() {
+            while let Ok((pos, published)) = listener.try_recv() {
                 if watched.is_within_distance(pos.x, pos.y) {
-                    sender.enqueue_chunk(pos);
+                    sender.enqueue_publication(pos, &published);
                 }
             }
         }
 
+        let epoch = self.chunk_send_epoch.load(Ordering::Acquire);
         let world = self.world();
         let player_chunk = self.get_entity().chunk_pos.load();
-        let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
         let version = match self.client.as_ref() {
             ClientPlatform::Java(java_client) => java_client.version.load(),
             ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
@@ -3975,13 +3983,18 @@ impl Player {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {
+                if !self.chunk_source_matches(&world, epoch) {
+                    return None;
+                }
                 sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
             })
         };
 
-        if let Some(batch) = prepared_batch {
+        if let Some(batch) = prepared_batch
+            && self.chunk_source_matches(&world, epoch)
+        {
             match self.client.as_ref() {
-                ClientPlatform::Java(_) => {
+                ClientPlatform::Java(client) => {
                     let mut batch = batch;
                     world.encoded_chunk_cache.limit_batch(&mut batch);
                     let cancelled = match world.server.upgrade() {
@@ -3994,29 +4007,39 @@ impl Player {
                         &batch,
                         &world.encoded_chunk_cache.chunks,
                     );
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let commit = self.chunk_sender.try_lock().map_or_else(
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
+                            if !self.chunk_source_matches(&world, epoch) {
+                                return crate::net::JavaCommit::default();
+                            }
+                            let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
                             sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);
-                    if !commit.awaiting.is_empty() || commit.batch_end.is_some() {
-                        // A `PacketSentEvent` handler can still cancel these on the writer.
+                    if (!commit.awaiting.is_empty() || commit.batch_end.is_some())
+                        && let Some(owner) = client.player.load().as_ref().clone()
+                    {
                         let world = world.clone();
-                        let player_id = self.entity_id();
                         self.spawn_task(async move {
-                            Self::settle_java_batch(&world, player_id, commit).await;
+                            Self::settle_java_batch(&world, &owner, commit).await;
                         });
                     }
                 }
                 ClientPlatform::Bedrock(bedrock) => {
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let chunks = self.chunk_sender.try_lock().map_or_else(
                         |_| Vec::new(),
-                        |mut sender| sender.commit_bedrock_batch(&batch, current_epoch),
+                        |mut sender| {
+                            if !self.chunk_source_matches(&world, epoch) {
+                                return Vec::new();
+                            }
+                            sender.commit_bedrock_batch(
+                                &batch,
+                                self.chunk_send_epoch.load(Ordering::Relaxed),
+                            )
+                        },
                     );
                     if !chunks.is_empty() {
                         let bedrock = bedrock.clone();
@@ -4027,7 +4050,7 @@ impl Player {
                                 .into_iter()
                                 .map(|c| ((c.position, c.delivery_token), c.chunk))
                                 .unzip();
-                            let outcome = bedrock.send_chunks(&chunks, Some(current_epoch)).await;
+                            let outcome = bedrock.send_chunks(&chunks, Some(epoch)).await;
                             let (deliveries, dropped): (Vec<_>, Vec<_>) = deliveries
                                 .into_iter()
                                 .partition(|(pos, _)| outcome.sent.contains(pos));
@@ -11803,11 +11826,7 @@ mod tests {
             .region_at(position)
             .ok_or("missing region")?;
         let held = world.regions().owner(route)?.begin(route).await?;
-        let mut pairing = std::pin::pin!(Player::settle_java_batch(
-            &world,
-            player.entity_id(),
-            commit,
-        ));
+        let mut pairing = std::pin::pin!(Player::settle_java_batch(&world, &player, commit,));
         let ready = |pos| {
             player
                 .chunk_sender

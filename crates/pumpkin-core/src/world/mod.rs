@@ -4938,42 +4938,53 @@ impl World {
         let ClientPlatform::Java(java_client) = player.client.as_ref() else {
             return true;
         };
+        let epoch = player.chunk_send_epoch.load(Ordering::Acquire);
         let center_chunk = player.get_entity().chunk_pos.load();
-        let epoch = player.chunk_send_epoch.load(Ordering::Relaxed);
+        if !std::ptr::eq(self, player.world().as_ref()) {
+            return false;
+        }
         let Some(chunk) = self
             .level
             .try_get_or_fetch_chunk(center_chunk, Arc::clone)
             .await
         else {
+            if !player.chunk_source_matches(self, epoch) {
+                return false;
+            }
             player.kick(
                 crate::net::DisconnectReason::Kicked,
                 &TextComponent::text("Could not load the destination chunk."),
             );
             return false;
         };
-        // A cancelled or deferred center send keeps the chunk pending. The batch path
-        // fires `ChunkSend` again and parks the chunk for a later retry if cancelled there.
         // During a world transfer, a packet callback can need one of the
         // same regions. Let the regular chunk sender handle the center chunk
         // after the transfer releases them.
-        if pumpkin_scheduler::RegionContext::current().is_none()
-            && java_client
-                .send_chunks(&[chunk])
-                .await
-                .sent
-                .contains(&center_chunk)
-        {
+        if pumpkin_scheduler::RegionContext::current().is_some() {
+            return player.chunk_source_matches(self, epoch);
+        }
+        let token = {
             let mut sender = player
                 .chunk_sender
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A world change resets the sender under this lock, after bumping the epoch,
-            // so the chunk of the old world is not recorded in the new world's sender
-            if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
-                sender.mark_sent_out_of_band(center_chunk);
+            if !player.chunk_source_matches(self, epoch) {
+                return false;
             }
-        }
-        true
+            let Some(token) = sender.begin_center(&chunk) else {
+                return true;
+            };
+            token
+        };
+        let outcome = java_client
+            .send_chunks_for_epoch(std::slice::from_ref(&chunk), Some((self, epoch, token)))
+            .await;
+        player
+            .chunk_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .settle_center(center_chunk, token, &outcome);
+        player.chunk_source_matches(self, epoch)
     }
 
     /// Must only be called after the player's own `CLogin` packet has been sent.
