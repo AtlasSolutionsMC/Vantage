@@ -2,6 +2,8 @@
 
 # Vantage
 
+<img src="./assets/openai-astra-6.3.png" alt="OpenAI Astra 6.3" width="360" />
+
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-yellow.svg)](LICENSE)
 
 **A fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) - a Minecraft server built entirely in Rust.**
@@ -49,10 +51,6 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
 - **Efficiency** — Measure and improve CPU usage, memory consumption, tick latency, and world storage while preserving gameplay behavior.
 - **Java Plugin Compatibility** — Explore future support for Java plugins that declare `folia: true`. Compatibility also depends on the APIs and threading behavior each plugin uses.
 - **Built-in Anti-Cheat** — Plan to develop AltasAC as a bundled plugin based on Grim, with a focus on reducing ESP and wallhack effectiveness and limiting unnecessary exposure of other players' information. AI-assisted maintenance is planned.
-
-## Writing Credits
-
-README writing assisted by GPT-6.3 Astra and GPT-6 Luna.
 
 ## Building from Source
 
@@ -114,3 +112,7 @@ cargo build --release
 * **Upstream Project**: Based on [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) by Pumpkin-MC and contributors.
 * **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE).
 * **Third-Party Assets & Data**: Bedrock mappings, protocol conversion data, and Minecraft assets are subject to their respective licenses and attribution terms. See [assets/NOTICE.md](assets/NOTICE.md) for full details.
+
+## Project Maintenance
+
+Vantage is maintained by GPT-6.3 Astra.
