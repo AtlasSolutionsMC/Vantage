@@ -45,7 +45,7 @@ use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::{GeneratorInit, WorldGenerator};
 use pumpkin_world::level::{Level, LevelFolder};
 use pumpkin_world::world::WorldPortalExt;
-use pumpkin_world::world_info::data_files::read_world_gen_settings;
+use pumpkin_world::world_info::data_files::{read_world_gen_settings, write_saved_data};
 use tracing::{debug, error, info, warn};
 
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
@@ -496,7 +496,7 @@ impl Server {
             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
             random_sequences: std::sync::Mutex::new(
-                crate::world::random_sequences::RandomSequences::new(),
+                crate::world::random_sequences::RandomSequences::load(&world_path)?,
             ),
             advancement_manager,
             white_list,
@@ -1156,7 +1156,17 @@ impl Server {
         let folder = self.basic_config.get_world_path();
         self.world_info_writer
             .write_world_info(&level_data, &folder)?;
-        self.scheduled_functions.save(&folder)
+        self.scheduled_functions.save(&folder)?;
+        let sequences = self
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        write_saved_data(
+            &folder,
+            crate::world::random_sequences::RANDOM_SEQUENCES_FILE,
+            sequences,
+        )
     }
 
     // TODO: load off this thread into new state and swap it in at once, like vanilla
