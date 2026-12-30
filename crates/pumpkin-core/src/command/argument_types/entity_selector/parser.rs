@@ -607,7 +607,10 @@ impl EntitySelectorParserSuggestions {
 
         parser.fill_suggestions(suggestions_builder, |mut suggestions| {
             for player in context.server().get_all_players() {
-                suggestions = suggestions.filter_and_suggest_one(player.gameprofile.name.clone());
+                if context.source.can_list_player(&player) {
+                    suggestions =
+                        suggestions.filter_and_suggest_one(player.gameprofile.name.clone());
+                }
             }
             // ONLY FOR EntityArgumentType: This is server-side, so no other entity will show up.
             suggestions

@@ -28,11 +28,12 @@ struct ListCommandExecutor(ListMode);
 
 impl CommandExecutor for ListCommandExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        let viewer = context.source.output.as_player();
         let players: Vec<Arc<Player>> = context
             .server()
             .get_all_players()
             .into_iter()
-            .filter(|player| player.client.visible_in_list())
+            .filter(|player| context.source.can_list_player(player))
             .collect();
         let online_count = players.len();
 
@@ -41,7 +42,7 @@ impl CommandExecutor for ListCommandExecutor {
             ListMode::Uuids => get_player_names_and_ids(&players),
         };
 
-        let max_players = context.source.output.as_player().map_or_else(
+        let max_players = viewer.as_ref().map_or_else(
             || context.server().advanced_config.networking.java.max_players,
             |player| match player.client.as_ref() {
                 crate::net::ClientPlatform::Java(_)

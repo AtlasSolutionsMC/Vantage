@@ -74,7 +74,7 @@ impl ExperienceExecutor {
         &self,
         amount: i32,
         targets: &[Arc<Player>],
-        first_target_name: TextComponent,
+        bedrock: bool,
     ) -> TextComponent {
         let type_str = match self.exp_type {
             ExpType::Points => "points",
@@ -97,14 +97,18 @@ impl ExperienceExecutor {
             }
         };
 
-        let bedrock_amount = if amount >= 0 { amount } else { amount.abs() };
+        let amount = if bedrock {
+            amount.unsigned_abs().to_string()
+        } else {
+            amount.to_string()
+        };
 
         if targets.len() > 1 {
             TextComponent::translate_cross(
                 format!("commands.experience.{mode_str}.{type_str}.success.multiple"),
                 bedrock_key,
                 [
-                    TextComponent::text(bedrock_amount.to_string()),
+                    TextComponent::text(amount),
                     TextComponent::text(targets.len().to_string()),
                 ],
             )
@@ -112,10 +116,7 @@ impl ExperienceExecutor {
             TextComponent::translate_cross(
                 format!("commands.experience.{mode_str}.{type_str}.success.single"),
                 bedrock_key,
-                [
-                    TextComponent::text(bedrock_amount.to_string()),
-                    first_target_name,
-                ],
+                [TextComponent::text(amount), targets[0].get_display_name()],
             )
         }
     }
@@ -137,7 +138,7 @@ impl ExperienceExecutor {
                     if amount >= experience::points_in_level(current_lvl) {
                         return false;
                     }
-                    target.set_experience_points(amount);
+                    return target.set_experience_points(amount);
                 }
             }
         }
@@ -147,28 +148,25 @@ impl ExperienceExecutor {
 
 impl CommandExecutor for ExperienceExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let targets = EntityArgumentType::get_players(context, "target")?;
-
         if self.mode == Mode::Query {
-            let target = targets[0].clone();
+            let target = EntityArgumentType::get_player(context, "target")?;
             return Ok(self.handle_query(context, &target));
         }
 
+        let mut targets = EntityArgumentType::get_players(context, "target")?;
         let amount = IntegerArgumentType::get(context, "amount")?;
-
-        let mut successes = 0;
-        for target in &targets {
-            if self.handle_modify(target, amount) {
-                successes += 1;
-            }
-        }
-
-        if self.mode == Mode::Set && successes == 0 {
+        targets.retain(|target| self.handle_modify(target, amount));
+        if targets.is_empty() {
             return Err(ERROR_SET_POINTS_INVALID.create_without_context());
         }
 
-        let first_name = targets[0].as_ref().get_display_name();
-        let msg = self.get_success_message(amount, &targets, first_name);
+        let bedrock = context.source.output.as_player().is_some_and(|player| {
+            matches!(
+                player.client.as_ref(),
+                crate::net::ClientPlatform::Bedrock(_)
+            )
+        });
+        let msg = self.get_success_message(amount, &targets, bedrock);
         context.source.send_feedback(msg, true);
 
         Ok(targets.len() as i32)

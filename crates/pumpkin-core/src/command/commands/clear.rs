@@ -16,7 +16,7 @@ use crate::command::errors::command_syntax_error::CommandSyntaxError;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
-use crate::entity::player::Player;
+use crate::entity::{EntityBase, player::Player};
 
 const DESCRIPTION: &str = "Clear your inventory or that of target(s).";
 const PERMISSION: &str = "minecraft:command.clear";
@@ -29,11 +29,6 @@ const ERROR_SINGLE: CommandErrorType<1> = CommandErrorType::new(
 const ERROR_MULTIPLE: CommandErrorType<1> = CommandErrorType::new(
     translation::java::CLEAR_FAILED_MULTIPLE,
     translation::java::CLEAR_FAILED_MULTIPLE,
-);
-
-const ERROR_NOT_PLAYER: CommandErrorType<0> = CommandErrorType::new(
-    translation::java::PERMISSIONS_REQUIRES_PLAYER,
-    translation::java::PERMISSIONS_REQUIRES_PLAYER,
 );
 
 const MAX_NO_UPPER_LIMIT: i32 = -1;
@@ -109,76 +104,46 @@ fn clear_inventory(
     max_count: i32,
 ) -> Result<i32, CommandSyntaxError> {
     let mut total_count = 0;
-
+    let mut affected = 0;
+    let mut last_match = None;
     for player in players {
-        total_count += clear_player(player, predicate, max_count);
-    }
-
-    if total_count == 0 {
-        if players.len() == 1 {
-            let player_name = players[0].gameprofile.name.clone();
-            Err(ERROR_SINGLE.create_without_context(TextComponent::text(player_name)))
-        } else {
-            Err(ERROR_MULTIPLE
-                .create_without_context(TextComponent::text(players.len().to_string())))
-        }
-    } else {
-        if max_count == 0 {
-            if players.len() == 1 {
-                let player_name = players[0].gameprofile.name.clone();
-                source.send_feedback(
-                    TextComponent::translate_cross(
-                        translation::java::COMMANDS_CLEAR_TEST_SINGLE,
-                        translation::java::COMMANDS_CLEAR_TEST_SINGLE,
-                        [
-                            TextComponent::text(total_count.to_string()),
-                            TextComponent::text(player_name),
-                        ],
-                    ),
-                    true,
-                );
-            } else {
-                source.send_feedback(
-                    TextComponent::translate_cross(
-                        translation::java::COMMANDS_CLEAR_TEST_MULTIPLE,
-                        translation::java::COMMANDS_CLEAR_TEST_MULTIPLE,
-                        [
-                            TextComponent::text(total_count.to_string()),
-                            TextComponent::text(players.len().to_string()),
-                        ],
-                    ),
-                    true,
-                );
+        let count = clear_player(player, predicate, max_count);
+        if count > 0 {
+            if max_count != MAX_NO_CLEAR_BUT_SIMULATE {
+                player.sync_inventory_to_client();
             }
-        } else if players.len() == 1 {
-            let player_name = players[0].gameprofile.name.clone();
-            source.send_feedback(
-                TextComponent::translate_cross(
-                    translation::java::COMMANDS_CLEAR_SUCCESS_SINGLE,
-                    translation::java::COMMANDS_CLEAR_SUCCESS_SINGLE,
-                    [
-                        TextComponent::text(total_count.to_string()),
-                        TextComponent::text(player_name),
-                    ],
-                ),
-                true,
-            );
-        } else {
-            source.send_feedback(
-                TextComponent::translate_cross(
-                    translation::java::COMMANDS_CLEAR_SUCCESS_MULTIPLE,
-                    translation::java::COMMANDS_CLEAR_SUCCESS_MULTIPLE,
-                    [
-                        TextComponent::text(total_count.to_string()),
-                        TextComponent::text(players.len().to_string()),
-                    ],
-                ),
-                true,
-            );
+            total_count += count;
+            affected += 1;
+            last_match = Some(player);
         }
-
-        Ok(total_count)
     }
+    let Some(player) = last_match else {
+        return Err(match players {
+            [only] => ERROR_SINGLE.create_without_context(only.get_display_name()),
+            _ => ERROR_MULTIPLE
+                .create_without_context(TextComponent::text(players.len().to_string())),
+        });
+    };
+    let key = match (max_count == MAX_NO_CLEAR_BUT_SIMULATE, affected == 1) {
+        (true, true) => translation::java::COMMANDS_CLEAR_TEST_SINGLE,
+        (true, false) => translation::java::COMMANDS_CLEAR_TEST_MULTIPLE,
+        (false, true) => translation::java::COMMANDS_CLEAR_SUCCESS_SINGLE,
+        (false, false) => translation::java::COMMANDS_CLEAR_SUCCESS_MULTIPLE,
+    };
+    let target = if affected == 1 {
+        player.get_display_name()
+    } else {
+        TextComponent::text(affected.to_string())
+    };
+    source.send_feedback(
+        TextComponent::translate_cross(
+            key,
+            key,
+            [TextComponent::text(total_count.to_string()), target],
+        ),
+        true,
+    );
+    Ok(total_count)
 }
 
 #[derive(Clone, Copy)]
@@ -197,11 +162,7 @@ impl CommandExecutor for ClearExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         match self.step {
             ClearStep::CallerOnly => {
-                let player = context
-                    .source
-                    .output
-                    .as_player()
-                    .ok_or_else(|| ERROR_NOT_PLAYER.create_without_context())?;
+                let player = context.source.executing_player()?;
                 clear_inventory(
                     &context.source,
                     std::slice::from_ref(&player),

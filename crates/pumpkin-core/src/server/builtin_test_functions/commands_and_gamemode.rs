@@ -84,6 +84,25 @@ pub(super) async fn test_commands_gamemode_give_setblock(
         test.block_state_id(&marker).await == Block::EMERALD_BLOCK.default_state.id,
         "Player /setblock did not place the emerald block",
     )?;
+    let other = test
+        .spawn_simulated_player(
+            "CommandTarget",
+            Vector3::new(1.5, 1.0, 1.5),
+            GameMode::Survival,
+        )
+        .await?;
+    player.run_command(&format!("give {} minecraft:diamond", other.name()))?;
+    for command in ["gamemode adventure", "clear"] {
+        player.run_command(&format!("execute as {} run {command}", other.name()))?;
+    }
+    test.assert_true(
+        other.gamemode() == GameMode::Adventure && player.gamemode() == GameMode::Creative,
+        "execute as changed the sender's game mode instead of the target's",
+    )?;
+    test.assert_true(
+        other.inventory_count(&Item::DIAMOND) == 0 && player.inventory_count(&Item::DIAMOND) == 5,
+        "execute as cleared the wrong inventory",
+    )?;
     test.succeed();
     Ok(())
 }
@@ -515,6 +534,36 @@ pub(super) async fn test_list_counts_visible_simulated_players(
         visible_count? == hidden_count + 1,
         "/list did not count a simulated player marked visible",
     )?;
+    let viewer = test
+        .spawn_simulated_player(
+            "ListViewer",
+            Vector3::new(2.5, 1.0, 1.5),
+            GameMode::Survival,
+        )
+        .await?;
+    let world = server_world(&test)?;
+    let viewer = world
+        .get_player_by_id(viewer.entity_id())
+        .ok_or_else(|| GameTestError::World("List viewer is missing".to_owned()))?;
+    let target = world
+        .get_player_by_id(player.entity_id())
+        .ok_or_else(|| GameTestError::World("List target is missing".to_owned()))?;
+    let viewer_source = viewer.get_command_source(&server).with_silent();
+    player.set_visible_in_list(true);
+    let total = list_count()?;
+    viewer.hide_player(target.gameprofile.id);
+    for command in ["list", "list uuids"] {
+        let seen = dispatcher
+            .execute_input(command, &viewer_source)
+            .map_err(|error| GameTestError::World(error.message.get_text()))?;
+        test.assert_true(seen == total - 1, "/list included a hidden player")?;
+    }
+    test.assert_true(
+        list_count()? == total,
+        "A player's hide affected another source",
+    )?;
+    viewer.show_player(target.gameprofile.id);
+    player.set_visible_in_list(false);
     test.succeed();
     Ok(())
 }

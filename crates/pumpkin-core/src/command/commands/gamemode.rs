@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
@@ -9,18 +7,12 @@ use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::entity::EntityArgumentType;
 use crate::command::argument_types::gamemode::GameModeArgumentType;
 use crate::command::context::command_context::CommandContext;
-use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::entity::EntityBase;
 
 const DESCRIPTION: &str = "Change a player's gamemode.";
 const PERMISSION: &str = "minecraft:command.gamemode";
-
-const ERROR_NOT_PLAYER: CommandErrorType<0> = CommandErrorType::new(
-    translation::java::PERMISSIONS_REQUIRES_PLAYER,
-    translation::java::PERMISSIONS_REQUIRES_PLAYER,
-);
 
 struct GamemodeExecutor {
     is_self: bool,
@@ -31,12 +23,7 @@ impl CommandExecutor for GamemodeExecutor {
         let gamemode = GameModeArgumentType::get(context, "gamemode")?;
 
         let targets = if self.is_self {
-            let player = context
-                .source
-                .output
-                .as_player()
-                .ok_or_else(|| ERROR_NOT_PLAYER.create_without_context())?;
-            vec![player]
+            vec![context.source.executing_player()?]
         } else {
             EntityArgumentType::get_players(context, "target")?
         };
@@ -45,24 +32,25 @@ impl CommandExecutor for GamemodeExecutor {
         let server = context.source.server();
 
         for target in &targets {
-            if target.gamemode.load() != gamemode {
-                target.set_gamemode(gamemode);
+            if target.set_gamemode(gamemode) {
                 succeeded += 1;
-                let gamemode_string = format!("{gamemode:?}").to_lowercase();
+                let gamemode_string = format!("{:?}", target.gamemode.load()).to_lowercase();
                 let gamemode_string = format!("gameMode.{gamemode_string}");
                 let gamemode_comp =
                     TextComponent::translate_cross(gamemode_string.clone(), gamemode_string, []);
                 let is_self = context
                     .source
-                    .output
-                    .as_player()
-                    .is_some_and(|p| Arc::ptr_eq(&p, target));
+                    .player_or_none()
+                    .is_some_and(|player| std::ptr::eq(player, target.as_ref()));
                 if is_self {
-                    target.send_system_message(&TextComponent::translate_cross(
-                        translation::java::COMMANDS_GAMEMODE_SUCCESS_SELF,
-                        translation::bedrock::COMMANDS_GAMEMODE_SUCCESS_SELF,
-                        [gamemode_comp],
-                    ));
+                    context.source.send_feedback(
+                        TextComponent::translate_cross(
+                            translation::java::COMMANDS_GAMEMODE_SUCCESS_SELF,
+                            translation::bedrock::COMMANDS_GAMEMODE_SUCCESS_SELF,
+                            [gamemode_comp],
+                        ),
+                        true,
+                    );
                 } else {
                     if server.level_info.load().game_rules.send_command_feedback {
                         target.send_system_message(&TextComponent::translate_cross(

@@ -349,6 +349,14 @@ impl CommandSource {
         self.output.as_player()
     }
 
+    pub(crate) fn can_list_player(&self, target: &Player) -> bool {
+        target.client.visible_in_list()
+            && match &self.output {
+                CommandSender::Player(viewer) => viewer.can_see(&target.gameprofile.id),
+                _ => true,
+            }
+    }
+
     /// Gets the player as a result:
     ///
     /// - If this source actually contains a player, it returns that wrapped in an [`Ok`].
@@ -356,6 +364,17 @@ impl CommandSource {
     pub fn player_or_err(&self) -> Result<&Player, CommandSyntaxError> {
         self.player_or_none()
             .ok_or(REQUIRES_PLAYER.create_without_context())
+    }
+
+    /// The executing player can differ from the feedback recipient after `/execute as`.
+    pub(crate) fn executing_player(&self) -> Result<Arc<Player>, CommandSyntaxError> {
+        let entity: Arc<dyn std::any::Any + Send + Sync> = self
+            .entity
+            .clone()
+            .ok_or_else(|| REQUIRES_PLAYER.create_without_context())?;
+        entity
+            .downcast::<Player>()
+            .map_err(|_| REQUIRES_PLAYER.create_without_context())
     }
 
     /// Returns if the command was executed by a player.
