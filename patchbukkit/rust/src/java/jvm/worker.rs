@@ -325,6 +325,7 @@ pub fn dispatch_server_tick_direct(tick: i32) {
         };
         let _ = jvm.attach_current_thread(|env| -> anyhow::Result<FireEventResponse> {
             THREAD_ATTACHED.with(|flag| flag.set(true));
+            crate::java::native_callbacks::region::tick(env);
             EventManager::fire_event_static(env, payload, String::new())
         });
     } else {

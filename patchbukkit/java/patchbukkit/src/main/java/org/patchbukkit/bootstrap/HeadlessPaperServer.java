@@ -236,6 +236,7 @@ public final class HeadlessPaperServer {
                 } catch (Throwable t) {
                     LOGGER.log(Level.FINE, "[PatchBukkit] Could not mark Paper as stopping", t);
                 }
+                RegionTaskBridge.disable(null);
                 SERVER.server.disablePlugins();
             }
             SchedulerBridge.stopFallbackTicker();
@@ -274,6 +275,7 @@ public final class HeadlessPaperServer {
         InventoryBridge.patch();
         ServerBridge.patch();
         EventBridge.patch();
+        RegionTaskBridge.patch();
         CommandBridge.patch();
         BridgePatcher.applyAll();
         sanitizeRuntimeEnvironment();

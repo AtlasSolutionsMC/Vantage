@@ -203,6 +203,7 @@ pub fn on_unload_wit(_context: WitContext) -> Result<(), String> {
         rx.blocking_recv()
             .map_err(|e| format!("Unable to receive response from disable all plugins: {e}"))?
             .map_err(|e| format!("Failed to disable all plugins: {e}"))?;
+        java::native_callbacks::region::shutdown();
     }
 
     {

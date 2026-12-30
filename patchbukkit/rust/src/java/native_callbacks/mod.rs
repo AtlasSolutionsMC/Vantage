@@ -27,6 +27,7 @@ pub use message::*;
 
 pub mod registry;
 pub use registry::*;
+pub(crate) mod region;
 
 pub mod sound;
 pub use sound::*;
@@ -91,5 +92,6 @@ pub fn init_callback_context(
 pub fn initialize_callbacks(env: &mut jni::Env) -> Result<()> {
     initialize_ffi_callbacks(env)?;
     initialize_fast_path_callbacks(env)?;
+    region::init(env)?;
     Ok(())
 }

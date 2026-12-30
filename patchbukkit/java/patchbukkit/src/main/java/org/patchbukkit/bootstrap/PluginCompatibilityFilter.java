@@ -37,21 +37,37 @@ final class PluginCompatibilityFilter {
                 return true;
             }
             if (!config.getRequireFoliaSupport()) return false;
-
-            // Paper chooses one provider. An extra descriptor cannot opt it into Folia.
-            String primary = type == PluginFileType.PAPER ? PAPER : BUKKIT;
-            String secondary = type == PluginFileType.PAPER ? BUKKIT : PAPER;
-            if (Boolean.TRUE.equals(descriptor(jar, primary).get(FOLIA))) {
-                if (jar.getJarEntry(secondary) == null) return false;
-                var other = descriptor(jar, secondary);
-                if (!other.containsKey(FOLIA) || Boolean.TRUE.equals(other.get(FOLIA))) return false;
-            }
+            if (declaresFoliaSupport(jar, type == PluginFileType.PAPER)) return false;
             LOGGER.info("[PatchBukkit] Skipping plugin '" + name + "': missing or conflicting folia-supported: true");
             return true;
         } catch (Exception | LinkageError error) {
             LOGGER.warning("[PatchBukkit] Skipping " + path.getFileName() + ": " + error.getMessage());
             return true;
         }
+    }
+
+    static boolean declaresFoliaSupport(org.bukkit.plugin.Plugin plugin) {
+        try {
+            var source = plugin.getClass().getProtectionDomain().getCodeSource();
+            if (source == null || !source.getLocation().getProtocol().equals("file")) return false;
+            try (var jar = new JarFile(Path.of(source.getLocation().toURI()).toFile())) {
+                var type = PluginFileType.guessType(jar);
+                return type != null && plugin.getName().equalsIgnoreCase(type.getConfig(jar).getName())
+                    && declaresFoliaSupport(jar, type == PluginFileType.PAPER);
+            }
+        } catch (Exception | LinkageError error) {
+            LOGGER.warning("Could not verify Folia support for " + plugin.getName() + ": " + error.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean declaresFoliaSupport(JarFile jar, boolean paper) throws IOException {
+        String primary = paper ? PAPER : BUKKIT;
+        String secondary = paper ? BUKKIT : PAPER;
+        if (!Boolean.TRUE.equals(descriptor(jar, primary).get(FOLIA))) return false;
+        if (jar.getJarEntry(secondary) == null) return true;
+        var other = descriptor(jar, secondary);
+        return !other.containsKey(FOLIA) || Boolean.TRUE.equals(other.get(FOLIA));
     }
 
     private static Map<?, ?> descriptor(JarFile jar, String name) throws IOException {
