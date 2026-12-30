@@ -12,6 +12,12 @@
 
 Vantage is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) focused on improving vanilla Java Edition parity, inventory integrity, and reliability while keeping Pumpkin's fast, multi-threaded Rust architecture.
 
+> [!NOTE]
+> **Phase 4.7: Pre-review**
+>
+> Human review is the only remaining review step for this snapshot. You can skip it and continue development.
+> Release validation is still open, including cross-version connections, native scheduling, and performance benchmarks.
+
 <div align="center">
 
 ![Pumpkin Chunk Loading](./assets/pumpkin-chunk-loading.webp)
