@@ -254,125 +254,87 @@ pub(super) async fn test_redstone_analog_comparator_memory_loop(
     Ok(())
 }
 
-/// Vanilla dropper-hopper T-flip-flop:
-/// pulsing the top dropper directly and the bottom dropper through a 1-tick repeater
-/// deterministically toggles a single item between them, flipping the lamp ON -> OFF -> ON.
-#[expect(
-    clippy::too_many_lines,
-    reason = "3-pulse toggle sequence for dropper-hopper T-flip-flop"
-)]
+/// A single item circulates through two droppers and two hoppers over three pulses.
 pub(super) async fn test_redstone_t_flip_flop_dropper_hopper(
     test: GameTestContext,
 ) -> GameTestResult<()> {
-    test.set_dimensions(7, 5, 5).await?;
-    test.build_floor(7, 5, &Block::STONE).await?;
+    use pumpkin_data::block_properties::FacingHopper;
 
-    let d_bot = BlockPos::new(2, 1, 2);
-    let d_top = BlockPos::new(2, 2, 2);
-    let hopper_top = BlockPos::new(3, 2, 2);
-    let hopper_bot = BlockPos::new(3, 1, 2);
-    let comp_pos = BlockPos::new(2, 2, 3);
-    let lamp_pos = BlockPos::new(2, 2, 4);
-    let in_top_src = BlockPos::new(2, 2, 0);
-    let in_top_dust = BlockPos::new(2, 2, 1);
-    let bot_rep = BlockPos::new(1, 1, 2);
-    let in_bot_src = BlockPos::new(0, 1, 2);
-
-    test.set_block(&d_bot, rotated(&test, dropper_state(Facing::Up)).await?)
-        .await?;
-    test.set_block(&d_top, rotated(&test, dropper_state(Facing::East)).await?)
-        .await?;
-    test.set_block(
-        &hopper_top,
-        rotated(
-            &test,
-            hopper_state(pumpkin_data::block_properties::FacingHopper::Down),
-        )
-        .await?,
-    )
-    .await?;
-    test.set_block(
-        &hopper_bot,
-        rotated(
-            &test,
-            hopper_state(pumpkin_data::block_properties::FacingHopper::West),
-        )
-        .await?,
-    )
-    .await?;
-
-    for support in [
-        BlockPos::new(2, 1, 1),
-        BlockPos::new(2, 1, 3),
-        BlockPos::new(2, 1, 4),
+    test.set_dimensions(6, 3, 5).await?;
+    test.build_floor(6, 5, &Block::STONE).await?;
+    let input = BlockPos::new(2, 1, 2);
+    let output = BlockPos::new(3, 1, 2);
+    let lamp = BlockPos::new(3, 1, 0);
+    let input_source = BlockPos::new(1, 1, 2);
+    let output_source = BlockPos::new(4, 1, 2);
+    for (position, state) in [
+        (input, dropper_state(Facing::East)),
+        (output, dropper_state(Facing::South)),
+        (BlockPos::new(3, 1, 3), hopper_state(FacingHopper::West)),
+        (BlockPos::new(2, 1, 3), hopper_state(FacingHopper::North)),
+        (
+            BlockPos::new(3, 1, 1),
+            comparator_state(HorizontalFacing::South, ModeComparator::Compare, false),
+        ),
     ] {
-        test.set_block_default(&support, &Block::STONE).await?;
+        test.set_block(&position, rotated(&test, state).await?)
+            .await?;
     }
-    test.set_block(
-        &comp_pos,
-        rotated(
-            &test,
-            comparator_state(HorizontalFacing::North, ModeComparator::Compare, false),
-        )
-        .await?,
-    )
-    .await?;
-    test.set_block(&lamp_pos, lamp_state(false)).await?;
-    test.set_block_default(&in_top_dust, &Block::REDSTONE_WIRE)
-        .await?;
-    test.set_block(
-        &bot_rep,
-        rotated(&test, repeater_state(HorizontalFacing::West, 1, false)).await?,
-    )
-    .await?;
-    test.set_container_item(&d_bot, 0, "minecraft:diamond", 1)
+    test.set_block(&lamp, lamp_state(false)).await?;
+    test.set_container_item(&input, 0, "minecraft:diamond", 1)
         .await?;
 
+    // A stacked pair can both trigger from the upper wire through quasi-connectivity.
+    // Independent inputs schedule the output first, before the new item can arrive.
     test.start_sequence()
         .then_idle(2)
         .then_execute(move |test| async move {
-            test.assert_block_state(&lamp_pos, lamp_state(false))
+            test.assert_block_state(&lamp, lamp_state(false)).await?;
+            test.set_block_default(&output_source, &Block::REDSTONE_BLOCK)
                 .await?;
-            test.set_block_default(&in_top_src, &Block::REDSTONE_BLOCK)
-                .await?;
-            test.set_block_default(&in_bot_src, &Block::REDSTONE_BLOCK)
+            test.set_block_default(&input_source, &Block::REDSTONE_BLOCK)
                 .await
         })
         .then_idle(4)
         .then_execute(move |test| async move {
-            test.set_air(&in_top_src).await?;
-            test.set_air(&in_bot_src).await
+            test.set_air(&output_source).await?;
+            test.set_air(&input_source).await
         })
         .then_idle(10)
         .then_execute(move |test| async move {
-            test.assert_block_state(&lamp_pos, lamp_state(true)).await?;
-            test.set_block_default(&in_top_src, &Block::REDSTONE_BLOCK)
+            test.assert_block_state(&lamp, lamp_state(true)).await?;
+            test.assert_container_contains_count(&output, "minecraft:diamond", 1)
                 .await?;
-            test.set_block_default(&in_bot_src, &Block::REDSTONE_BLOCK)
+            test.set_block_default(&output_source, &Block::REDSTONE_BLOCK)
+                .await?;
+            test.set_block_default(&input_source, &Block::REDSTONE_BLOCK)
                 .await
         })
         .then_idle(4)
         .then_execute(move |test| async move {
-            test.set_air(&in_top_src).await?;
-            test.set_air(&in_bot_src).await
+            test.set_air(&output_source).await?;
+            test.set_air(&input_source).await
         })
         .then_idle(20)
         .then_execute(move |test| async move {
-            test.assert_block_state(&lamp_pos, lamp_state(false))
+            test.assert_block_state(&lamp, lamp_state(false)).await?;
+            test.assert_container_contains_count(&input, "minecraft:diamond", 1)
                 .await?;
-            test.set_block_default(&in_top_src, &Block::REDSTONE_BLOCK)
+            test.set_block_default(&output_source, &Block::REDSTONE_BLOCK)
                 .await?;
-            test.set_block_default(&in_bot_src, &Block::REDSTONE_BLOCK)
+            test.set_block_default(&input_source, &Block::REDSTONE_BLOCK)
                 .await
         })
         .then_idle(4)
         .then_execute(move |test| async move {
-            test.set_air(&in_top_src).await?;
-            test.set_air(&in_bot_src).await
+            test.set_air(&output_source).await?;
+            test.set_air(&input_source).await
         })
         .then_idle(10)
         .then_execute(move |test| async move {
-            test.assert_block_state(&lamp_pos, lamp_state(true)).await
+            test.assert_container_contains_count(&output, "minecraft:diamond", 1)
+                .await?;
+            test.assert_block_state(&lamp, lamp_state(true)).await
         })
         .then_succeed();
     Ok(())

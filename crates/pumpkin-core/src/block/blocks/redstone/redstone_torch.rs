@@ -329,7 +329,8 @@ impl BlockBehaviour for RedstoneTorchBlock {
         }
     }
 
-    fn placed(&self, args: PlacedArgs<'_>) {
+    // Toggling LIT also changes the direct signal through the block above the torch.
+    fn on_state_placed(&self, args: PlacedArgs<'_>) {
         update_neighbors(args.world, args.position, args.block);
     }
 
