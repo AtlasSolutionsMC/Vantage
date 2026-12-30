@@ -228,10 +228,12 @@ where
     let local = world.run_simulation(move |world| {
         let apply = |(index, item): &mut (usize, T)| {
             let turn = &marks[*index];
+            let started = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 RegionContext::with_optional(None, || run(&world, item, turn.routes[0]))
             }))
             .unwrap_or_else(|_| Err(SchedulerError::Backend("Region tick panicked".into())));
+            world.region_timings.record(&turn.routes, started.elapsed());
             let job = match result {
                 Ok(true) => return turn.complete(),
                 Ok(false) | Err(SchedulerError::StaleRegion { .. } | SchedulerError::Stopped) => {
@@ -262,7 +264,11 @@ where
             let retry = &retry;
             async move {
                 let (index, item) = job?;
+                let started = Instant::now();
                 retry(index, item).await?;
+                world
+                    .region_timings
+                    .record(&turns[index].routes, started.elapsed());
                 turns[index].complete();
                 Ok::<_, RegionAccessError>(())
             }
@@ -628,11 +634,13 @@ impl RegionalTicks {
                         let world = &worker;
                         let server = &server;
                         async move {
+                            let started = Instant::now();
                             if matches!(phase, NextPhase::Chunks) {
                                 world.process_packet_batch(server, players).await?;
                             } else {
                                 world.tick_players(server, &players).await?;
                             }
+                            world.region_timings.record(&turn.routes, started.elapsed());
                             turn.complete();
                             Ok::<_, RegionAccessError>(())
                         }
@@ -715,6 +723,7 @@ impl RegionalTicks {
                             if original.done.load(Ordering::Acquire)
                                 && let TurnRoutes::Late(_, selection) = &turn.routes
                             {
+                                let started = Instant::now();
                                 world
                                     .finish_late_tick(
                                         server,
@@ -724,6 +733,7 @@ impl RegionalTicks {
                                         strikes,
                                     )
                                     .await?;
+                                world.region_timings.record(&turn.routes, started.elapsed());
                             }
                             turn.complete();
                             Ok::<_, RegionAccessError>(())
@@ -1448,8 +1458,12 @@ impl TickPlan {
         jobs: Vec<(usize, EntityTickBatch)>,
     ) -> TickResult {
         let results = futures::future::join_all(jobs.into_iter().map(|(index, work)| async move {
+            let started = Instant::now();
             work.finish(world.clone(), self.clone(), &turns[index].routes)
                 .await?;
+            world
+                .region_timings
+                .record(&turns[index].routes, started.elapsed());
             turns[index].complete();
             Ok::<_, RegionAccessError>(())
         }))
@@ -1575,9 +1589,11 @@ impl World {
                     let work =
                         world.collect_chunk_work(&DeferredRegions::default(), false, snapshot)?;
                     if let ChunkWork::Callbacks(data, speed) = &work {
+                        let started = Instant::now();
                         let result = world.try_tick_chunk_callbacks(route, data, || {
                             let _ = send.send(*speed);
                         });
+                        world.region_timings.record(&[route], started.elapsed());
                         match result {
                             Ok(true) => return Ok(ChunkWork::Running(*speed)),
                             Ok(false)

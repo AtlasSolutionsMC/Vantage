@@ -525,6 +525,21 @@ impl World {
         self.tick_at(server, None).await
     }
 
+    async fn begin_region_tick(
+        &self,
+        ticks: &RegionalTicks,
+        time: RegionTickTime,
+    ) -> Result<DeferredRegions, super::region::RegionAccessError> {
+        self.try_maintain_regions()?;
+        let deferred = self
+            .regions()
+            .begin_tick_except(time, &ticks.running(self))
+            .await;
+        self.region_timings
+            .begin(self.regions(), &deferred, time.now);
+        Ok(deferred)
+    }
+
     // ASYNC: Wait for eligible regions to finish or reach the server tick deadline.
     pub(crate) async fn tick_at(
         self: &Arc<Self>,
@@ -546,11 +561,9 @@ impl World {
         });
         ticks.reap(independent.is_none()).await?;
         let mut deferred = if let Some(time) = independent {
-            self.try_maintain_regions()?;
-            self.regions()
-                .begin_tick_except(time, &ticks.running(self))
-                .await
+            self.begin_region_tick(&ticks, time).await?
         } else {
+            self.region_timings.clear();
             self.maintain_regions().await?;
             DeferredRegions::default()
         };

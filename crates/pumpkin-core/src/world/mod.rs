@@ -108,7 +108,7 @@ use crate::{
             player_leave::PlayerLeaveEvent, player_respawn::PlayerRespawnEvent,
         },
     },
-    server::Server,
+    server::{Server, tick_history::RegionTimings},
 };
 use arc_swap::ArcSwap;
 use border::Worldborder;
@@ -628,6 +628,7 @@ pub struct World {
     pub entity_tracker: entity_tracker::EntityTracker,
     entity_regions: std::sync::Mutex<Option<Arc<tick::EntityRegions>>>,
     regional_ticks: tokio::sync::Mutex<tick::RegionalTicks>,
+    pub(crate) region_timings: RegionTimings,
     chunk_tick_batches: DashMap<Option<pumpkin_scheduler::RegionRoute>, tick::ChunkTickBatch>,
 }
 
@@ -855,6 +856,7 @@ impl World {
             entity_regions: std::sync::Mutex::default(),
             chunk_tick_batches: DashMap::new(),
             regional_ticks: tokio::sync::Mutex::default(),
+            region_timings: RegionTimings::default(),
         }
     }
 

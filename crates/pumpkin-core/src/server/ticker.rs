@@ -177,6 +177,11 @@ impl Ticker {
                 );
             }
 
+            server
+                .tick_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(tick_start_nanos, tick_duration_nanos);
             server.update_tick_times(tick_duration_nanos);
 
             if server.stop_token.is_cancelled() {
