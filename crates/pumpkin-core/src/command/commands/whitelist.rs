@@ -176,8 +176,10 @@ impl SuggestionProvider for AddSuggestionProvider {
     ) -> SuggestionProviderResult {
         let whitelist = context.server().data.whitelist_config.read().unwrap();
         for player in context.server().get_all_players() {
-            if !whitelist.is_whitelisted(&player.gameprofile) {
-                builder = builder.suggest(player.gameprofile.name.clone());
+            if context.source.can_list_player(&player)
+                && !whitelist.is_whitelisted(&player.gameprofile)
+            {
+                builder = builder.filter_and_suggest_one(player.gameprofile.name.clone());
             }
         }
         builder.build()
@@ -243,7 +245,7 @@ impl SuggestionProvider for RemoveSuggestionProvider {
     ) -> SuggestionProviderResult {
         let whitelist = context.server().data.whitelist_config.read().unwrap();
         for entry in &whitelist.whitelist {
-            builder = builder.suggest(entry.name.clone());
+            builder = builder.filter_and_suggest_one(entry.name.clone());
         }
         builder.build()
     }

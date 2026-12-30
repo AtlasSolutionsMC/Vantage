@@ -9,9 +9,13 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::command::suggestion::{
+    provider::{SuggestionProvider, SuggestionProviderResult},
+    suggestions::SuggestionsBuilder,
+};
 use crate::data::SaveJSONConfiguration;
 
-const DESCRIPTION: &str = "unbans a player";
+const DESCRIPTION: &str = "Removes a player from the ban list.";
 const PERMISSION: &str = "minecraft:command.pardon";
 
 const ERROR_PARDON_FAILED: CommandErrorType<1> = CommandErrorType::new(
@@ -20,6 +24,24 @@ const ERROR_PARDON_FAILED: CommandErrorType<1> = CommandErrorType::new(
 );
 
 struct PardonExecutor;
+
+impl SuggestionProvider for PardonExecutor {
+    fn suggest(
+        &self,
+        context: &CommandContext,
+        builder: SuggestionsBuilder,
+    ) -> SuggestionProviderResult {
+        let bans = context
+            .server()
+            .data
+            .banned_player_list
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        builder
+            .filter_and_suggest_iter(bans.banned_players.iter().map(|entry| entry.name.clone()))
+            .build()
+    }
+}
 
 impl CommandExecutor for PardonExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
@@ -68,8 +90,10 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     ));
 
     dispatcher.register(
-        command("pardon", DESCRIPTION)
-            .requires(PERMISSION)
-            .then(argument("targets", GameProfileArgumentType).executes(PardonExecutor)),
+        command("pardon", DESCRIPTION).requires(PERMISSION).then(
+            argument("targets", GameProfileArgumentType)
+                .suggests(PardonExecutor)
+                .executes(PardonExecutor),
+        ),
     );
 }
