@@ -4,6 +4,7 @@ use tracing::info;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
+use crate::command::argument_types::entity_selector::resolve_message;
 use crate::command::context::command_context::CommandContext;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
@@ -21,7 +22,7 @@ struct Executor;
 impl CommandExecutor for Executor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let msg = context.get_argument::<String>(ARG_MESSAGE)?;
-        let message = TextComponent::text(msg.clone());
+        let message = resolve_message(msg, &context.source)?;
 
         // Vanilla's `PlayerList#broadcastSystemMessage` also writes the announcement to the server
         // log. Log the message plugins accepted: not at all when `ServerBroadcastEvent` cancels

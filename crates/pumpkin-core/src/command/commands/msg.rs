@@ -7,6 +7,7 @@ use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
+use crate::command::argument_types::entity_selector::resolve_message;
 use crate::command::context::command_context::CommandContext;
 use crate::command::node::Redirection;
 use crate::command::node::dispatcher::CommandDispatcher;
@@ -26,7 +27,7 @@ impl CommandExecutor for MsgExecutor {
         let msg = StringArgumentType::get(context, "message")?;
 
         let sender_name = &context.source.display_name;
-        let msg_text = TextComponent::text(msg.to_string());
+        let msg_text = resolve_message(msg, &context.source)?;
 
         if let Some(player) = context.source.player_or_none() {
             for target in &targets {

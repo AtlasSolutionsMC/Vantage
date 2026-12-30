@@ -2,12 +2,12 @@ use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
-use pumpkin_util::text::color::NamedColor;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
+use crate::command::argument_types::entity_selector::resolve_message;
 use crate::command::context::command_context::CommandContext;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
@@ -27,7 +27,7 @@ impl CommandExecutor for KickExecutor {
 
         let reason = if self.has_reason {
             let custom_reason = StringArgumentType::get(context, "reason")?;
-            TextComponent::text(custom_reason.to_string())
+            resolve_message(custom_reason, &context.source)?
         } else {
             TextComponent::translate_cross(
                 translation::java::MULTIPLAYER_DISCONNECT_KICKED,
@@ -53,9 +53,7 @@ impl CommandExecutor for KickExecutor {
                 )
             };
 
-            context
-                .source
-                .send_feedback(feedback.color_named(NamedColor::Blue), true);
+            context.source.send_feedback(feedback, true);
         }
 
         Ok(targets.len() as i32)

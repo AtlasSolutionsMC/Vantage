@@ -7,6 +7,7 @@ use tracing::info;
 use crate::command::argument_builder::{ArgumentBuilder, argument, command};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
+use crate::command::argument_types::entity_selector::resolve_message;
 use crate::command::context::command_context::CommandContext;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
@@ -26,7 +27,7 @@ impl CommandExecutor for MeExecutor {
         // through `MinecraftServer#logChatMessage`. Log the message plugins accepted: not at all
         // when `ServerBroadcastEvent` cancels the broadcast, and with their edits otherwise.
         if let Some((message, sender)) = server.broadcast_message(
-            &TextComponent::text(msg.to_string()),
+            &resolve_message(msg, sender)?,
             &context.source.display_name,
             EMOTE_COMMAND,
             None,
