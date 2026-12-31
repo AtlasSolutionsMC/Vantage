@@ -151,6 +151,8 @@ impl Drop for PacketFlushGuard {
 /// caller advance the server without imposing a regional deadline.
 #[repr(C)]
 pub struct Server {
+    pub vantage_settings: pumpkin_config::VantageSettings,
+    pub world_defaults: pumpkin_config::world::LevelConfig,
     pub basic_config: BasicConfiguration,
     pub advanced_config: AdvancedConfiguration,
     pub telemetry_config: TelemetryConfig,
@@ -307,13 +309,35 @@ impl Drop for PendingWorldUnload<'_> {
 }
 
 impl Server {
-    #[expect(clippy::too_many_lines)]
     pub async fn new(
         basic_config: BasicConfiguration,
         advanced_config: AdvancedConfiguration,
         telemetry_config: TelemetryConfig,
         vanilla_data: VanillaData,
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+    ) -> Result<Arc<Self>, WorldInfoError> {
+        let world_defaults = advanced_config.world.clone();
+        Self::new_with_vantage(
+            basic_config,
+            advanced_config,
+            telemetry_config,
+            vanilla_data,
+            plugin_loaders,
+            pumpkin_config::VantageSettings::default(),
+            world_defaults,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub async fn new_with_vantage(
+        basic_config: BasicConfiguration,
+        advanced_config: AdvancedConfiguration,
+        telemetry_config: TelemetryConfig,
+        vanilla_data: VanillaData,
+        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+        vantage_settings: pumpkin_config::VantageSettings,
+        world_defaults: pumpkin_config::world::LevelConfig,
     ) -> Result<Arc<Self>, WorldInfoError> {
         let permission_manager = Arc::new(PermissionManager::new());
         // First register the default commands. After that, plugins can put in their own.
@@ -460,6 +484,8 @@ impl Server {
         let tracked_criteria = scoreboard.track_criteria();
 
         let server = Self {
+            vantage_settings,
+            world_defaults,
             basic_config,
             advanced_config,
             telemetry_config,
@@ -611,7 +637,12 @@ impl Server {
                     .color_named(NamedColor::DarkGreen)
                     .to_pretty_console()
             );
-            let config = Arc::new(server.advanced_config.world.clone());
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &world_path,
+                dim.minecraft_name,
+                &server.world_defaults,
+            )
+            .map_err(WorldInfoError::DeserializationError)?;
             let dim = server
                 .datapack_manager
                 .with_dimension_type_attributes(dim.clone());
@@ -636,12 +667,13 @@ impl Server {
                 }
                 other => WorldInfoError::DeserializationError(other.to_string()),
             })?;
-            let world = World::load(
+            let world = World::load_with_config(
                 level,
                 server.level_info.clone(),
                 dim,
                 block_registry.clone(),
                 Arc::downgrade(&server),
+                config,
             );
             worlds_vec.push(Self::prepare_world(world));
         }
@@ -797,10 +829,14 @@ impl Server {
             let dimension = self
                 .datapack_manager
                 .with_dimension_type_attributes(dimension);
-            let level =
-                Level::from_root_folder(&self.advanced_config.world, path, seed, dimension.clone())
-                    .map_err(|err| format!("failed to open world storage: {err}"))?;
-            self.publish_world(level, dimension, info)
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &path,
+                dimension.minecraft_name,
+                &self.world_defaults,
+            )?;
+            let level = Level::from_root_folder(&config, path, seed, dimension.clone())
+                .map_err(|err| format!("failed to open world storage: {err}"))?;
+            self.publish_world(level, dimension, info, config)
         };
         self.fire_world_init(&world);
         Ok(world)
@@ -861,7 +897,12 @@ impl Server {
             let initialize = existing.is_none()
                 && (!path.exists()
                     || std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()));
-            let folder = LevelFolder::open(path, &dimension, &self.advanced_config.world.chunk)
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &path,
+                dimension.minecraft_name,
+                &self.world_defaults,
+            )?;
+            let folder = LevelFolder::open(path, &dimension, &config.chunk)
                 .map_err(|err| format!("failed to open world storage: {err}"))?;
             let info = if let Some(info) = existing {
                 if changing_seed {
@@ -889,12 +930,8 @@ impl Server {
                 }
                 Arc::new(ArcSwap::from_pointee(info))
             };
-            let level = Level::from_folder_with_world_generator(
-                &self.advanced_config.world,
-                folder,
-                world_gen,
-            );
-            self.publish_world(level, dimension, info)
+            let level = Level::from_folder_with_world_generator(&config, folder, world_gen);
+            self.publish_world(level, dimension, info, config)
         };
         self.fire_world_init(&world);
         Ok(world)
@@ -968,10 +1005,11 @@ impl Server {
         level: Arc<Level>,
         dimension: Dimension,
         l_info: Arc<ArcSwap<LevelData>>,
+        config: pumpkin_config::world::LevelConfig,
     ) -> Arc<World> {
         let registry = self.block_registry.clone();
         let weak = Arc::downgrade(self);
-        let mut world = World::load(level, l_info, dimension, registry, weak);
+        let mut world = World::load_with_config(level, l_info, dimension, registry, weak, config);
         if let Some(sibling) = self
             .worlds
             .load()
@@ -1903,7 +1941,7 @@ impl Server {
         self.level_info.load().difficulty
     }
 
-    pub(crate) fn set_world_difficulty(&self, target: &World, requested: Difficulty) -> Difficulty {
+    pub(crate) fn set_world_difficulty(target: &World, requested: Difficulty) -> Difficulty {
         let difficulty = if target.level_info.load().hardcore {
             Difficulty::Hard
         } else {
@@ -1914,7 +1952,7 @@ impl Server {
         difficulty
     }
 
-    pub(crate) fn set_world_difficulty_locked(&self, target: &World, locked: bool) {
+    pub(crate) fn set_world_difficulty_locked(target: &World, locked: bool) {
         target.level_info.rcu(|current| {
             let mut info = (**current).clone();
             info.difficulty_locked = locked;
@@ -1951,7 +1989,7 @@ impl Server {
     pub fn set_difficulty(&self, difficulty: Difficulty, force_update: bool) {
         for world in self.worlds.load_full().iter() {
             if force_update || !world.level_info.load().difficulty_locked {
-                self.set_world_difficulty(world, difficulty);
+                Self::set_world_difficulty(world, difficulty);
             }
         }
     }
@@ -1959,7 +1997,7 @@ impl Server {
     /// Sets the difficulty lock status of the server and broadcasts the update to all players.
     pub fn set_difficulty_locked(&self, locked: bool) {
         for world in self.worlds.load_full().iter() {
-            self.set_world_difficulty_locked(world, locked);
+            Self::set_world_difficulty_locked(world, locked);
         }
     }
 

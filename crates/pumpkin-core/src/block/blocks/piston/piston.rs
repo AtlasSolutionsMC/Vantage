@@ -121,7 +121,12 @@ impl PistonBlock {
 
         // A queued event belongs to the orientation that scheduled it. Paper also
         // rejects stale events when a piston was replaced with a different facing.
-        if BlockDirection::by_index((data & 7) as usize) != Some(dir) {
+        if world
+            .unsupported_settings()
+            .allow_permanent_block_break_exploits
+            != Some(true)
+            && BlockDirection::by_index((data & 7) as usize) != Some(dir)
+        {
             return false;
         }
 
@@ -323,7 +328,7 @@ impl PistonBlock {
                         || block == &Block::STICKY_PISTON)
                 {
                     move_piston(world, dir, pos, false, sticky);
-                } else if head_is_matching {
+                } else if head_is_matching || may_remove_replaced_head(world, &extended_pos) {
                     world.set_block_state(
                         &extended_pos,
                         Block::AIR.default_state.id,
@@ -334,7 +339,9 @@ impl PistonBlock {
         } else {
             // A replaced head must not erase an unrelated block when a queued
             // retraction runs. This matches Paper's headless-piston guard.
-            if is_matching_head(world, &extended_pos, dir, false) {
+            if is_matching_head(world, &extended_pos, dir, false)
+                || may_remove_replaced_head(world, &extended_pos)
+            {
                 world.set_block_state(
                     &extended_pos,
                     Block::AIR.default_state.id,
@@ -357,6 +364,18 @@ impl PistonBlock {
         );
         true
     }
+}
+
+// Headless retractions may remove a replacement only when explicitly enabled.
+// Permanent blocks remain protected unless their separate setting is enabled.
+#[expect(clippy::float_cmp)]
+fn may_remove_replaced_head(world: &World, pos: &BlockPos) -> bool {
+    world
+        .unsupported_settings()
+        .allow_permanent_block_break_exploits
+        == Some(true)
+        || (world.unsupported_settings().allow_headless_pistons == Some(true)
+            && world.get_block(pos).hardness != -1.0)
 }
 
 fn is_matching_head(world: &World, pos: &BlockPos, dir: BlockDirection, sticky: bool) -> bool {
@@ -485,6 +504,7 @@ fn move_piston(
         affected_block_states.push(block_state);
     }
 
+    let fix_piston_desync = world.unsupported_settings().allow_piston_duplication == Some(false);
     for (index, &moved_block_pos) in moved_blocks.iter().rev().enumerate() {
         let block_state = world.get_block_state(&moved_block_pos);
         let target_pos = moved_block_pos.offset(move_direction.to_offset());
@@ -500,7 +520,16 @@ fn move_piston(
             BlockFlags::FORCE_STATE | BlockFlags::MOVED,
         );
 
-        if let Some(moved_state) = moved_block_states.get(moved_blocks.len() - 1 - index) {
+        // Read the source after placing the moving block to avoid retaining a stale
+        // state when neighbor updates have changed it during the move.
+        let moved_state = if fix_piston_desync {
+            Some(world.get_block_state(&moved_block_pos))
+        } else {
+            moved_block_states
+                .get(moved_blocks.len() - 1 - index)
+                .copied()
+        };
+        if let Some(moved_state) = moved_state {
             world.add_block_entity(Arc::new(PistonBlockEntity::new(
                 target_pos,
                 moved_state,
@@ -508,6 +537,13 @@ fn move_piston(
                 extend,
                 false,
             )));
+        }
+        if fix_piston_desync {
+            world.set_block_state(
+                &moved_block_pos,
+                Block::AIR.default_state.id,
+                BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE | BlockFlags::MOVED,
+            );
         }
         affected_block_states.push(block_state);
     }

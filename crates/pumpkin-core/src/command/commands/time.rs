@@ -160,7 +160,7 @@ impl SuggestionProvider for TimeSuggestions {
                         tag.extract_compound()?
                             .get_bool("show_in_commands")?
                             .then(|| name.to_string())
-                    }))
+                    }));
                 }
             }
         }

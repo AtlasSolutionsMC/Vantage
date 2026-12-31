@@ -217,10 +217,7 @@ impl World {
 
         let source = entity.get_entity().world.load_full();
         let target = BlockPos::floored_v(position);
-        let regional = source
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
+        let regional = source.level_config.region_tick_scheduler;
         if regional {
             let context = RegionContext::current().ok_or(SchedulerError::InactiveRegionContext)?;
             let member = entity.get_entity().region_member();
@@ -293,11 +290,7 @@ impl World {
         &self,
         position: pumpkin_util::math::vector3::Vector3<f64>,
     ) -> bool {
-        if !self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler)
-        {
+        if !self.level_config.region_tick_scheduler {
             return true;
         }
         let chunk = BlockPos::floored_v(position).chunk_position();
@@ -721,10 +714,7 @@ impl World {
         if self.regions().is_closed() {
             return Err(SchedulerError::Stopped.into());
         }
-        let regional = self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
+        let regional = self.level_config.region_tick_scheduler;
         if !regional {
             return self.run_simulation(work).await.map_err(Into::into);
         }
@@ -836,10 +826,11 @@ impl World {
         if items.is_empty() {
             return Ok(items);
         }
-        if self.server.upgrade().is_none_or(|server| {
-            !server.advanced_config.world.region_tick_scheduler
-                || super::entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
-        }) {
+        if !self.level_config.region_tick_scheduler
+            || self.server.upgrade().is_none_or(|server| {
+                super::entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
+            })
+        {
             self.run_shared_gameplay(move |world| apply(&world, items))
                 .await?;
             return Ok(Vec::new());
@@ -906,10 +897,11 @@ impl World {
         if items.is_empty() {
             return Ok(0);
         }
-        if self.server.upgrade().is_none_or(|server| {
-            !server.advanced_config.world.region_tick_scheduler
-                || super::entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
-        }) {
+        if !self.level_config.region_tick_scheduler
+            || self.server.upgrade().is_none_or(|server| {
+                super::entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
+            })
+        {
             return self
                 .run_shared_gameplay(move |world| apply(&world, items))
                 .await;

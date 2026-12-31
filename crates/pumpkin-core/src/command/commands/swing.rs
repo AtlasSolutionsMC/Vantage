@@ -116,11 +116,11 @@ struct AnimationArgument;
 impl ArgumentType<CommandSource> for AnimationArgument {
     type Item = SwingAnimationType;
     fn parse(&self, reader: &mut StringReader) -> Result<Self::Item, CommandSyntaxError> {
-        let name = reader.read_unquoted_string();
         const INVALID: CommandErrorType<1> = CommandErrorType::new(
             translation::java::ARGUMENT_SWING_ANIMATION_INVALID,
             translation::java::ARGUMENT_SWING_ANIMATION_INVALID,
         );
+        let name = reader.read_unquoted_string();
         SwingAnimationType::from_name(&name)
             .ok_or_else(|| INVALID.create(reader, TextComponent::text(name)))
     }

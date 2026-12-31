@@ -411,6 +411,44 @@ impl Drop for ActiveTransform<'_> {
     }
 }
 
+fn queue_transformed_bundle(
+    packet: FramePacket,
+    transformed: Transformed,
+    ready: &mut VecDeque<FramePacket>,
+    ctx: &WriterCtx,
+) {
+    debug_assert!(packet.completion.is_none() && packet.chunk_batch.is_none());
+    // Reserve the entire transformed group before emitting its opening delimiter.
+    let len = transformed
+        .prefix
+        .iter()
+        .chain(transformed.packet.iter())
+        .chain(&transformed.extras)
+        .map(Bytes::len)
+        .sum::<usize>();
+    let growth = len.saturating_sub(packet.reserved);
+    if growth > 0 && reserve(growth, ctx).is_none() {
+        packet.discard(ctx);
+        return;
+    }
+    decrement_pending_bytes(&ctx.pending_bytes, packet.reserved.saturating_sub(len));
+    ready.extend(
+        transformed
+            .prefix
+            .into_iter()
+            .chain(transformed.packet)
+            .chain(transformed.extras)
+            .map(|data| FramePacket {
+                reserved: data.len(),
+                data,
+                group: PacketGroup::Single,
+                transform: None,
+                completion: None,
+                chunk_batch: None,
+            }),
+    );
+}
+
 async fn transform_packet<W: AsyncWrite + Unpin>(
     mut packet: FramePacket,
     transform: Transform,
@@ -425,11 +463,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         .then(|| ActiveTransform::new(&ctx.in_transform));
     let transformed = transform(std::mem::take(&mut packet.data));
     tokio::pin!(transformed);
-    let Transformed {
-        prefix,
-        packet: data,
-        extras,
-    } = tokio::select! {
+    let transformed_packet = tokio::select! {
         biased;
         () = ctx.close_token.cancelled() => {
             // The close deadline still bounds the handler, but the completed prefix can flush now.
@@ -440,36 +474,14 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
     };
     drop(active);
     if matches!(packet.group, PacketGroup::Bundle { .. }) {
-        debug_assert!(packet.completion.is_none() && packet.chunk_batch.is_none());
-        // Reserve the entire transformed group before emitting its opening delimiter.
-        let len = prefix
-            .iter()
-            .chain(data.iter())
-            .chain(&extras)
-            .map(Bytes::len)
-            .sum::<usize>();
-        let growth = len.saturating_sub(packet.reserved);
-        if growth > 0 && reserve(growth, ctx).is_none() {
-            packet.discard(ctx);
-            return Some(());
-        }
-        decrement_pending_bytes(&ctx.pending_bytes, packet.reserved.saturating_sub(len));
-        ready.extend(
-            prefix
-                .into_iter()
-                .chain(data)
-                .chain(extras)
-                .map(|data| FramePacket {
-                    reserved: data.len(),
-                    data,
-                    group: PacketGroup::Single,
-                    transform: None,
-                    completion: None,
-                    chunk_batch: None,
-                }),
-        );
+        queue_transformed_bundle(packet, transformed_packet, ready, ctx);
         return Some(());
     }
+    let Transformed {
+        prefix,
+        packet: data,
+        extras,
+    } = transformed_packet;
     // Reserve the prefix and main packet together to preserve their order.
     // Suffix packets retain the usual per-packet buffer limit.
     let len = prefix

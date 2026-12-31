@@ -6,7 +6,7 @@ use pumpkin_util::{
 
 use super::plugins;
 use crate::{
-    GIT_HASH,
+    BUILD_INFO,
     command::{
         argument_builder::{ArgumentBuilder, argument, command},
         argument_types::core::string::StringArgumentType,
@@ -155,8 +155,7 @@ impl CommandExecutor for Version {
             )
         } else {
             copyable(format!(
-                "This server is running Vantage version {} ({GIT_HASH}) (MC: {CURRENT_MC_VERSION})",
-                env!("CARGO_PKG_VERSION")
+                "This server is running Vantage {BUILD_INFO} (MC: {CURRENT_MC_VERSION})"
             ))
         };
         context.source.send_message(message);

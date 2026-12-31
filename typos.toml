@@ -14,6 +14,7 @@ replaceables = "replaceables"
 convertable = "convertable"
 
 [default.extend-identifiers]
+AltasAC = "AltasAC"
 # Vanilla method names
 areMergable = "areMergable"
 isMergable = "isMergable"

@@ -260,7 +260,7 @@ impl EntityTicks {
                 let local: Vec<_> = indices.iter().map(|&i| self.tickable[i]).collect();
                 world.plan_entity_islands(
                     &server.plugin_manager,
-                    &server.advanced_config.world.entity_islands,
+                    &world.level_config.entity_islands,
                     &world.players.load(),
                     &self.entities,
                     &local,
@@ -675,7 +675,7 @@ impl World {
         &self,
         plan: &EntityTicks,
         entity: &dyn EntityBase,
-        server: &Server,
+        _server: &Server,
         routes: &mut Vec<RegionRoute>,
         local: Option<RegionRoute>,
     ) -> Option<()> {
@@ -686,7 +686,7 @@ impl World {
             return None;
         }
         let directory = self.regions();
-        let config = &server.advanced_config.world.entity_islands;
+        let config = &self.level_config.entity_islands;
         let reach = entity_islands::EntityReach::of(entity, config).regional(config)?;
         let mut area = reach
             .body

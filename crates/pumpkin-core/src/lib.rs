@@ -70,6 +70,8 @@ mod test_support;
 pub mod update_checker;
 pub mod world;
 
+pub const BUILD_LABEL: &str = env!("VANTAGE_LABEL");
+pub const BUILD_INFO: &str = env!("VANTAGE_INFO");
 pub const GIT_HASH: &str = env!("GIT_HASH");
 pub const GIT_HASH_FULL: &str = env!("GIT_HASH_FULL");
 
@@ -326,12 +328,38 @@ impl PumpkinServer {
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
         standalone: bool,
     ) -> Result<Self, ServerSetupError> {
-        let server = Server::new(
-            basic_config,
-            advanced_config,
-            telemetry_config,
+        let world_defaults = advanced_config.world.clone();
+        Self::new_with_vantage(
+            pumpkin_config::PumpkinConfig {
+                basic: basic_config,
+                advanced: advanced_config,
+                telemetry: telemetry_config,
+            },
             vanilla_data,
             plugin_loaders,
+            standalone,
+            pumpkin_config::VantageSettings::default(),
+            world_defaults,
+        )
+        .await
+    }
+
+    pub async fn new_with_vantage(
+        config: pumpkin_config::PumpkinConfig,
+        vanilla_data: VanillaData,
+        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+        standalone: bool,
+        vantage_settings: pumpkin_config::VantageSettings,
+        world_defaults: pumpkin_config::world::LevelConfig,
+    ) -> Result<Self, ServerSetupError> {
+        let server = Server::new_with_vantage(
+            config.basic,
+            config.advanced,
+            config.telemetry,
+            vanilla_data,
+            plugin_loaders,
+            vantage_settings,
+            world_defaults,
         )
         .await?;
 
@@ -430,7 +458,19 @@ impl PumpkinServer {
             error!("Bedrock UDP has to be bound before NetherNet can use it for ICE");
             return None;
         };
-        let identity_key = match load_or_create_identity_key(&config.nethernet.identity_key) {
+        // Preserve the legacy default key when upgrading an existing server.
+        let configured_key = &config.nethernet.identity_key;
+        let legacy_key = std::path::Path::new("nethernet-key.der");
+        let present = |path: &std::path::Path| !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        let key_path = if configured_key == std::path::Path::new(".vantage/nethernet-key.der")
+            && !present(configured_key)
+            && present(legacy_key)
+        {
+            legacy_key
+        } else {
+            configured_key.as_path()
+        };
+        let identity_key = match load_or_create_identity_key(key_path) {
             Ok(key) => key,
             Err(err) => {
                 error!("Failed to load or create the Bedrock NetherNet identity key: {err}");
@@ -764,6 +804,9 @@ fn setup_stdin_console(server: &Arc<Server>) {
             if let Ok(size) = stdin().read_line(&mut line) {
                 // if no bytes were read, we may have hit EOF
                 if size == 0 {
+                    if stdin().is_terminal() {
+                        stop_server();
+                    }
                     break;
                 }
             } else {
@@ -817,8 +860,20 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
     }
 
     std::thread::spawn(move || {
-        const HISTORY: &str = ".console_history";
-        if let Err(err) = rl.load_history(HISTORY)
+        let history = if !std::path::Path::new(".vantage/console_history").exists()
+            && std::path::Path::new(".console_history").exists()
+        {
+            std::path::Path::new(".console_history")
+        } else {
+            std::path::Path::new(".vantage/console_history")
+        };
+        if let Some(parent) = history.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            warn!("Could not create console history directory: {err}");
+        }
+        if let Err(err) = rl.load_history(history)
             && !matches!(&err, ReadlineError::Io(e) if e.kind() == ErrorKind::NotFound)
         {
             warn!("Could not load console history: {err}");
@@ -835,7 +890,7 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
                     // Plugin permission prompts share the editor but never enter this path.
                     if let Err(err) = rl.add_history_entry(line.as_str()).and_then(|added| {
                         if added {
-                            rl.append_history(HISTORY)
+                            rl.append_history(history)
                         } else {
                             Ok(())
                         }

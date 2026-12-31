@@ -1045,7 +1045,11 @@ impl PluginManager {
                 .plugins
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drain_regions = server.advanced_config.world.region_tick_scheduler
+            drain_regions = server
+                .worlds
+                .load()
+                .iter()
+                .any(|world| world.level_config.region_tick_scheduler)
                 && owner == Some(None)
                 && !plugins.iter().any(|plugin| plugin.is_active);
             // Same lock as the owner's children snapshot, which comes after it closes: a child

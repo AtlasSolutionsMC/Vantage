@@ -43,7 +43,7 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
   - Recipe placement and death retention fixes
 - **Java Plugin Compatibility**
   - PatchBukkit bridge (submodule in `patchbukkit/`) runs Bukkit, Spigot, and Paper `.jar` plugins on a headless Paper runtime inside the JVM
-  - Build with `tools/build-patchbukkit.sh` (requires JDK 25+); drop plugin jars into `plugins/data/patchbukkit/patchbukkit-plugins/`
+  - On Linux, build with `tools/build-patchbukkit.sh` (requires JDK 25+ and Rust); its installer copies `libpatchbukkit.so`. Drop plugin jars into `plugins/data/patchbukkit/patchbukkit-plugins/`.
 
 - **Redstone & Block Physics** (in development)
   - Redstone torch burnout history and neighbor notifications
@@ -60,11 +60,34 @@ Compared to upstream [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), Vantage a
 
 ## Building from Source
 
-Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
+Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)). On Windows, use
+the MSVC Rust toolchain and install Visual Studio Build Tools with the
+**Desktop development with C++** workload, including the MSVC compiler/linker
+and a Windows SDK. These are build prerequisites; downloading a server binary
+does not require a Rust toolchain.
 
 ```sh
 cargo build --release
 ```
+
+## Release Artifacts and Docker
+
+Nightly and canary workflows publish builds from `AtlasSolutionsMC/Vantage`.
+The tagged Release workflow signs Windows executables when all SignPath
+settings are available: `SIGNPATH_API_TOKEN`, `SIGNPATH_ORGANIZATION_ID`,
+`SIGNPATH_PROJECT_SLUG`, and `SIGNPATH_RELEASE_SIGNING_POLICY_SLUG` (or
+`SIGNPATH_SIGNING_POLICY_SLUG`). When settings are incomplete, it logs a warning
+and publishes unsigned Windows executables with the same artifact names.
+A signing failure with complete settings fails the release. Nightly and canary
+Windows builds are unsigned.
+
+The Docker image downloads release binaries from `AtlasSolutionsMC/Vantage`
+by default. Set `PUMPKIN_TAG` to `nightly`, `canary`, `latest`, or a release tag,
+and use `PUMPKIN_REPOSITORY` to select another release repository explicitly.
+For canary builds, `USE_X64_V3=auto` selects baseline x64 because canary releases
+do not publish x64-v3 binaries. Other tags retain automatic x64-v3 detection.
+The selected repository must already contain the matching Linux binary; the
+build fails if it is unavailable.
 
 ## Starting Vantage
 

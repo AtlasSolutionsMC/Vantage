@@ -255,6 +255,34 @@ enum BrainCallbackResult {
     Superseded,
 }
 
+/// Resolve a mob's settings using its registry name in the current world.
+fn configured_mob_settings(entity: &Entity) -> Option<pumpkin_config::MobSettings> {
+    let world = entity.world.load();
+    let mobs = &world.gameplay_config().mobs;
+    if mobs.is_empty() {
+        return None;
+    }
+    let name = entity.entity_type.resource_name;
+    let namespaced = format!("minecraft:{name}");
+    mobs.get(&namespaced).or_else(|| mobs.get(name)).cloned()
+}
+
+pub(crate) fn configured_mob_ridable(entity: &Entity) -> Option<bool> {
+    configured_mob_settings(entity).and_then(|settings| settings.ridable)
+}
+
+fn apply_configured_mob_attributes(living: &LivingEntity, settings: &pumpkin_config::MobSettings) {
+    for (attribute, value) in [
+        (&Attributes::MAX_HEALTH, settings.max_health),
+        (&Attributes::ATTACK_DAMAGE, settings.attack_damage),
+        (&Attributes::MOVEMENT_SPEED, settings.movement_speed),
+    ] {
+        if let Some(value) = value {
+            living.set_attribute_base(attribute, value);
+        }
+    }
+}
+
 impl MobEntity {
     /// Vanilla `Mob.getNavigation`/`getMoveControl`: a rider steering a mob drives that mob.
     /// Only the mob's own AI step ticks its own navigator and move control directly.
@@ -369,8 +397,15 @@ impl MobEntity {
 
     #[must_use]
     pub fn new(entity: Entity) -> Self {
+        let living_entity = LivingEntity::new(entity);
+        if let Some(settings) = configured_mob_settings(&living_entity.entity) {
+            apply_configured_mob_attributes(&living_entity, &settings);
+            if settings.max_health.is_some() {
+                living_entity.health.store(living_entity.get_max_health());
+            }
+        }
         Self {
-            living_entity: LivingEntity::new(entity),
+            living_entity,
             goals_selector: GoalSelector::default(),
             target_selector: GoalSelector::default(),
             navigator: std::sync::Mutex::new(Navigator::default()),
@@ -3488,6 +3523,26 @@ pub trait Mob: EntityBase + Send + Sync {
         self.get_mob_entity().set_target(target);
     }
 
+    /// Mount configured mobs with an empty hand, after their native interaction.
+    fn try_configured_mount(&self, player: &Arc<Player>, item_stack: &ItemStack) -> bool {
+        let entity = self.get_entity();
+        if !item_stack.is_empty()
+            || player.get_entity().is_sneaking()
+            || entity.has_passengers()
+            || configured_mob_ridable(entity) != Some(true)
+        {
+            return false;
+        }
+        let world = entity.world.load();
+        let Some(vehicle) = world.get_entity_by_id(entity.entity_id) else {
+            return false;
+        };
+        let Some(passenger) = world.get_player_by_id(player.entity_id()) else {
+            return false;
+        };
+        entity.add_passenger(vehicle, passenger as Arc<dyn EntityBase>)
+    }
+
     fn mob_interact(&self, _player: &Arc<Player>, _item_stack: &mut ItemStack) -> bool {
         false
     }
@@ -3881,6 +3936,11 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn can_add_passenger(&self, passenger: &dyn EntityBase) -> bool {
+        if passenger.get_player().is_some()
+            && configured_mob_settings(self.get_entity()).and_then(|s| s.ridable) == Some(false)
+        {
+            return false;
+        }
         self.mob_can_add_passenger(passenger)
     }
 
@@ -3889,6 +3949,18 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn on_passenger_removed(&self, passenger: &dyn EntityBase, is_last_passenger: bool) {
+        if passenger.get_player().is_some()
+            && configured_mob_ridable(self.get_entity()) == Some(true)
+        {
+            self.get_mob_entity()
+                .living_entity
+                .jumping
+                .store(false, Ordering::Relaxed);
+            self.get_mob_entity()
+                .living_entity
+                .movement_input
+                .store(Vector3::default());
+        }
         self.mob_on_passenger_removed(passenger, is_last_passenger);
     }
 
@@ -4082,7 +4154,8 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         let interacted = self.mob_interact(player, item_stack)
             || self
                 .as_ageable()
-                .is_some_and(|ageable| ageable.ageable_interact(player, item_stack));
+                .is_some_and(|ageable| ageable.ageable_interact(player, item_stack))
+            || self.try_configured_mount(player, item_stack);
         if interacted {
             emit_entity_interact(self.get_entity(), player);
         }
@@ -4130,7 +4203,8 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         {
             return Some(handled);
         }
-        let interacted = self.mob_interact_with_hand(player, item_stack, hand)?;
+        let native = self.mob_interact_with_hand(player, item_stack, hand)?;
+        let interacted = native || self.try_configured_mount(player, item_stack);
         if interacted {
             emit_entity_interact(entity, player);
         }
@@ -4233,6 +4307,16 @@ impl<T: Mob + Send + 'static> EntityBase for T {
             cube_mob::read_cube_mob_nbt(cube, nbt);
         }
         self.mob_read_nbt(nbt);
+        // Saved attributes may predate the current world's overrides.
+        let living = &self.get_mob_entity().living_entity;
+        if let Some(settings) = configured_mob_settings(&living.entity) {
+            apply_configured_mob_attributes(living, &settings);
+            if settings.max_health.is_some() {
+                living
+                    .health
+                    .store(living.health.load().min(living.get_max_health()));
+            }
+        }
     }
 
     fn remove_custom_nbt(&self, removed: &[Box<str>]) {
@@ -4256,6 +4340,12 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn get_controlling_passenger(&self) -> Option<Arc<dyn EntityBase>> {
+        if let Some(ridable) = configured_mob_ridable(self.get_entity())
+            && let Some(first) = self.get_mob_entity().first_passenger()
+            && first.get_player().is_some()
+        {
+            return ridable.then_some(first);
+        }
         self.mob_controlling_passenger()
     }
 

@@ -5,6 +5,7 @@
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -216,13 +217,13 @@ struct Measurement {
     memory_after: Memory,
 }
 
-fn measure<T>(work: impl FnOnce() -> T) -> (T, Measurement) {
+async fn measure<T>(work: impl Future<Output = T>) -> (T, Measurement) {
     let cpu_start = process::cpu_ms();
     ALLOCATIONS.store(0, Ordering::Relaxed);
     REQUESTED_BYTES.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::SeqCst);
     let start = Instant::now();
-    let result = work();
+    let result = work.await;
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     COUNTING.store(false, Ordering::SeqCst);
     let cpu_ms = cpu_start.zip(process::cpu_ms()).map(|(a, b)| b - a);
@@ -317,17 +318,18 @@ async fn ai_collision_and_navigation_benchmark() {
         cows.push(cow);
     }
     for _ in 0..WARMUP_TICKS {
-        world.tick(&server);
+        world.tick(&server).await.expect("warmup tick");
     }
     let memory_before = process::memory();
     let mut tick_ms = Vec::with_capacity(MEASURED_TICKS);
-    let ((), ticks) = measure(|| {
+    let ((), ticks) = measure(async {
         for _ in 0..MEASURED_TICKS {
             let start = Instant::now();
-            world.tick(&server);
+            world.tick(&server).await.expect("measured tick");
             tick_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-    });
+    })
+    .await;
     for cow in &cows {
         assert_eq!(
             cow.get_entity().tick_count.load(Ordering::Relaxed),
@@ -353,7 +355,7 @@ async fn ai_collision_and_navigation_benchmark() {
     for _ in 0..WARMUP_PATH_PASSES {
         assert!(path_pass().0 > 0, "path warmup did not search");
     }
-    let ((found, reachable), paths) = measure(|| {
+    let ((found, reachable), paths) = measure(async {
         let mut totals = (0, 0);
         for _ in 0..MEASURED_PATH_PASSES {
             let (f, r) = path_pass();
@@ -361,7 +363,8 @@ async fn ai_collision_and_navigation_benchmark() {
             totals.1 += r;
         }
         totals
-    });
+    })
+    .await;
     assert!(reachable > 0, "no reachable paths");
     let mean_tick_ms = tick_ms.iter().sum::<f64>() / MEASURED_TICKS as f64;
     let result = serde_json::json!({

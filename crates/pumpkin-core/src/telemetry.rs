@@ -19,7 +19,7 @@ pub const MAX_TELEMETRY_PLAYERS: usize = 500;
 pub const MAX_COMPLETED_SESSIONS_PER_HEARTBEAT: usize = 1000;
 
 /// Filename used to persist the telemetry identity key across restarts.
-pub const IDENTITY_KEY_PATH: &str = ".pumpkin/identity.key";
+pub const IDENTITY_KEY_PATH: &str = ".vantage/identity.key";
 
 /// Fallback filename used to persist the telemetry identity key across restarts.
 pub const FALLBACK_IDENTITY_KEY_PATH: &str = "telemetry_key.bin";
@@ -385,7 +385,7 @@ pub enum TelemetryVerificationError {
 
 /// Verifies a signed telemetry request against an Ed25519 public key and timestamp.
 ///
-/// Ensures clock drift between `current_time_secs` and `timestamp_str` does not exceed `±300` seconds.
+/// Ensures clock drift between `current_time_secs` and `timestamp_str` does not exceed `ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±300` seconds.
 pub fn verify_telemetry_request(
     pubkey_hex: &str,
     sig_hex: &str,
@@ -478,37 +478,50 @@ impl TelemetryClient {
 
     /// Loads an existing Ed25519 private key/seed from the given path or generates and persists a new one.
     pub fn load_or_generate_key(key_path: &Path) -> Result<SigningKey, std::io::Error> {
-        if key_path.exists() {
-            let bytes = std::fs::read(key_path)?;
-            if bytes.len() == 32 {
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(&bytes);
+        use std::io::{Error, ErrorKind, Write};
+        match std::fs::read(key_path) {
+            Ok(bytes) => {
+                let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid identity key at {}", key_path.display()),
+                    )
+                })?;
                 return Ok(SigningKey::from_bytes(&seed));
             }
-            tracing::warn!(
-                "Failed to read valid 32-byte identity key from {}, generating a new one",
-                key_path.display()
-            );
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-
-        // Generate new key
-        let seed: [u8; 32] = rand::random();
-        let key = SigningKey::from_bytes(&seed);
-
         if let Some(parent) = key_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(key_path, seed)?;
-
+        let seed: [u8; 32] = rand::random();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-
-        Ok(key)
+        match options.open(key_path) {
+            Ok(mut file) => {
+                file.write_all(&seed)?;
+                file.sync_all()?;
+                Ok(SigningKey::from_bytes(&seed))
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let bytes: [u8; 32] = std::fs::read(key_path)?.try_into().map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid identity key at {}", key_path.display()),
+                    )
+                })?;
+                Ok(SigningKey::from_bytes(&bytes))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends a signed heartbeat request to the telemetry backend.
@@ -581,64 +594,27 @@ impl TelemetryClient {
 }
 
 /// Resolves the server identity key by checking default locations or generating a new one.
-#[must_use]
-pub fn resolve_identity_key() -> SigningKey {
+pub fn resolve_identity_key() -> std::io::Result<SigningKey> {
     let primary = Path::new(IDENTITY_KEY_PATH);
-    if primary.exists()
-        && let Ok(key) = TelemetryClient::load_or_generate_key(primary)
-    {
-        return key;
+    for path in [
+        primary.to_path_buf(),
+        Path::new(".pumpkin/identity.key").to_path_buf(),
+        Path::new(FALLBACK_IDENTITY_KEY_PATH).to_path_buf(),
+        Path::new("data/.pumpkin/identity.key").to_path_buf(),
+        Path::new("data").join(FALLBACK_IDENTITY_KEY_PATH),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return get_or_create_identity_key(&path),
+            Err(error) => return Err(error),
+        }
     }
-
-    let fallback = Path::new(FALLBACK_IDENTITY_KEY_PATH);
-    if fallback.exists()
-        && let Ok(key) = TelemetryClient::load_or_generate_key(fallback)
-    {
-        return key;
-    }
-
-    let data_primary = Path::new("data").join(IDENTITY_KEY_PATH);
-    if data_primary.exists()
-        && let Ok(key) = TelemetryClient::load_or_generate_key(&data_primary)
-    {
-        return key;
-    }
-
-    let data_fallback = Path::new("data").join(FALLBACK_IDENTITY_KEY_PATH);
-    if data_fallback.exists()
-        && let Ok(key) = TelemetryClient::load_or_generate_key(&data_fallback)
-    {
-        return key;
-    }
-
-    let data_dir_key = Path::new("data").join(IDENTITY_KEY_PATH);
-    if Path::new("data").is_dir()
-        && let Ok(key) = TelemetryClient::load_or_generate_key(&data_dir_key)
-    {
-        return key;
-    }
-
-    TelemetryClient::load_or_generate_key(primary).unwrap_or_else(|err| {
-        tracing::warn!(
-            "Failed to persist telemetry identity key at {}: {err}, using ephemeral key",
-            primary.display()
-        );
-        let seed: [u8; 32] = rand::random();
-        SigningKey::from_bytes(&seed)
-    })
+    get_or_create_identity_key(primary)
 }
 
-/// Helper function to load or create an identity key at a specified path.
-#[must_use]
-pub fn get_or_create_identity_key(path: &Path) -> SigningKey {
-    TelemetryClient::load_or_generate_key(path).unwrap_or_else(|err| {
-        tracing::warn!(
-            "Failed to save identity key to {}: {err}, using ephemeral key",
-            path.display()
-        );
-        let seed: [u8; 32] = rand::random();
-        SigningKey::from_bytes(&seed)
-    })
+/// Load the selected identity without replacing unreadable or malformed keys.
+pub fn get_or_create_identity_key(path: &Path) -> std::io::Result<SigningKey> {
+    TelemetryClient::load_or_generate_key(path)
 }
 
 /// Derives a domain-separated 32-byte secret salt from the server's private identity key
@@ -662,13 +638,16 @@ pub fn anonymize_player_uuid(player_salt: &[u8; 32], player_uuid: uuid::Uuid) ->
 }
 
 /// Builds the telemetry heartbeat payload from current server and runtime state.
-#[must_use]
 pub fn build_heartbeat_payload(
     server: &Server,
     telemetry_config: &TelemetryConfig,
-) -> HeartbeatPayload {
-    let salt = derive_player_telemetry_salt(&resolve_identity_key());
-    build_heartbeat_payload_with_salt(server, telemetry_config, &salt)
+) -> std::io::Result<HeartbeatPayload> {
+    let salt = derive_player_telemetry_salt(&resolve_identity_key()?);
+    Ok(build_heartbeat_payload_with_salt(
+        server,
+        telemetry_config,
+        &salt,
+    ))
 }
 
 struct StaticHostInfo {
@@ -891,7 +870,13 @@ pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig
         }
     };
 
-    let signing_key = resolve_identity_key();
+    let signing_key = match resolve_identity_key() {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::error!("Telemetry disabled: cannot load identity key: {error}");
+            return;
+        }
+    };
     let player_salt = derive_player_telemetry_salt(&signing_key);
     let telemetry_client = Arc::new(TelemetryClient::new(
         signing_key,
@@ -985,15 +970,10 @@ mod tests {
             key2.verifying_key().to_bytes()
         );
 
-        // Corrupted file test (less than 32 bytes)
+        // A corrupted identity must be reported without replacing it.
         std::fs::write(&key_path, b"corrupted-key-data").unwrap();
-        let key3 = TelemetryClient::load_or_generate_key(&key_path).unwrap();
-        assert_ne!(
-            key1.verifying_key().to_bytes(),
-            key3.verifying_key().to_bytes()
-        );
-        let new_file_bytes = std::fs::read(&key_path).unwrap();
-        assert_eq!(new_file_bytes.len(), 32);
+        assert!(TelemetryClient::load_or_generate_key(&key_path).is_err());
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"corrupted-key-data");
     }
 
     #[test]

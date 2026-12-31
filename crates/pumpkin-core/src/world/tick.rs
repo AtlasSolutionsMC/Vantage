@@ -449,10 +449,7 @@ impl World {
         active: &TickingChunks,
     ) -> Result<(), super::region::RegionAccessError> {
         self.request_tick_entities(&ticks);
-        let regional = self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
+        let regional = self.level_config.region_tick_scheduler;
         if regional {
             let mut ticks = ticks;
             if !ticks.block_ticks.is_empty() && ticks.fluid_ticks.is_empty() {
@@ -556,7 +553,7 @@ impl World {
             return Ok(());
         }
         let independent = time.filter(|_| {
-            server.advanced_config.world.region_tick_scheduler
+            self.level_config.region_tick_scheduler
                 && !server.plugin_manager.has_loaded_plugins()
                 && !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager)
         });
@@ -723,11 +720,7 @@ impl World {
         if changes.is_empty() {
             return Ok(());
         }
-        if self
-            .server
-            .upgrade()
-            .is_none_or(|server| !server.advanced_config.world.region_tick_scheduler)
-        {
+        if !self.level_config.region_tick_scheduler {
             return self
                 .run_shared_gameplay(move |world| {
                     world.take_tick_blocks(&mut changes);
@@ -835,7 +828,7 @@ impl World {
         players: &[Arc<crate::entity::player::Player>],
         deferred: DeferredRegions,
     ) -> Result<(), super::region::RegionAccessError> {
-        let regional = server.advanced_config.world.region_tick_scheduler
+        let regional = self.level_config.region_tick_scheduler
             && !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager);
         let batches = if regional {
             let deferred = deferred.clone();
@@ -1164,7 +1157,7 @@ impl World {
     ) -> Result<(), super::region::RegionAccessError> {
         let ticking_server = server.clone();
         let push_entities = server.tick_rate_manager.runs_normally();
-        if server.advanced_config.world.region_tick_scheduler {
+        if self.level_config.region_tick_scheduler {
             self.run_player_batches(players.to_vec(), move |_, player| {
                 player.tick(&ticking_server);
             })
@@ -1659,7 +1652,7 @@ impl World {
         players: &[Arc<crate::entity::player::Player>],
         deferred: &DeferredRegions,
     ) -> Result<(usize, TickingChunks), super::region::RegionAccessError> {
-        let regional = server.advanced_config.world.region_tick_scheduler;
+        let regional = self.level_config.region_tick_scheduler;
         if !regional {
             self.maintain_regions().await?;
         }
@@ -1841,7 +1834,7 @@ impl World {
                     || base.has_vehicle()
             })
         };
-        let regional = server.advanced_config.world.region_tick_scheduler;
+        let regional = self.level_config.region_tick_scheduler;
         // Include idle protectors: a hit can change blocks near a distant heart.
         let passive_writers: Vec<_> = if regional {
             entities_to_tick
@@ -1872,7 +1865,7 @@ impl World {
         let islands = if !regional && !ordered {
             self.plan_entity_islands(
                 &server.plugin_manager,
-                &server.advanced_config.world.entity_islands,
+                &self.level_config.entity_islands,
                 players,
                 &entities_to_tick,
                 &tickable,
@@ -2141,7 +2134,7 @@ impl World {
         if self.block_entities.is_empty() && self.level.chunk_save_hook.load().is_some() {
             return Ok(0);
         }
-        if server.advanced_config.world.region_tick_scheduler {
+        if self.level_config.region_tick_scheduler {
             let loaded = self.level.loaded_active_chunks(&active_chunks.area);
             let chunks = loaded
                 .iter()

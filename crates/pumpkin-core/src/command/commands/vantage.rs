@@ -18,6 +18,7 @@ const PERMISSION: &str = "vantage:command.vantage";
 const DESCRIPTION: &str = "Inspect Vantage worlds, regions, chunks and entities.";
 
 enum Inspect {
+    About,
     Health,
     Worlds,
     Entities,
@@ -28,6 +29,14 @@ impl CommandExecutor for Inspect {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let source = &context.source;
         match self {
+            Self::About => {
+                source.send_message(TextComponent::text(format!(
+                    "Vantage {} (MC: {})\nVantage — based on Pumpkin\nProject: https://github.com/AtlasSolutionsMC/Vantage\nUpstream credits: /pumpkin contributors",
+                    crate::BUILD_INFO,
+                    pumpkin_data::packet::CURRENT_MC_VERSION
+                )));
+                Ok(1)
+            }
             Self::Health => {
                 tps::server_health(context, 3);
                 Ok(1)
@@ -101,6 +110,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         command("vantage", DESCRIPTION)
             .requires(PERMISSION)
             .executes(Inspect::Worlds)
+            .then(literal("about").executes(Inspect::About))
             .then(literal("worlds").executes(Inspect::Worlds))
             .then(literal("chunkinfo").executes(Inspect::Worlds))
             .then(literal("entity").executes(Inspect::Entities))

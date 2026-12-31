@@ -11,11 +11,12 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release Tag name (optional, defaults to Cargo.toml version)"
+        description: "Release Tag name (optional, defaults to the Vantage build name)"
         required: false
         type: string
 
 env:
+  VANTAGE_BUILD: b${{ github.run_number }}
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUSTFLAGS: "-Dwarnings"
@@ -24,7 +25,7 @@ env:
 
 jobs:
   build_release:
-    name: Build & Sign Release
+    name: Build Release
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -86,7 +87,7 @@ jobs:
           path: dist/pumpkin-*
 
   sign_windows_release:
-    name: Sign Windows release
+    name: Prepare Windows release
     permissions:
       actions: read
     needs: build_release
@@ -101,7 +102,26 @@ jobs:
           - os: windows-11-arm
             arch: ARM64
     steps:
+      - name: Check Windows signing configuration
+        id: signing
+        shell: bash
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_RELEASE_SIGNING_POLICY_SLUG || secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if [ -n "$SIGNPATH_API_TOKEN" ] && [ -n "$SIGNPATH_ORGANIZATION_ID" ] && \
+             [ -n "$SIGNPATH_PROJECT_SLUG" ] && [ -n "$SIGNPATH_SIGNING_POLICY_SLUG" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "SignPath is configured; requesting signed Windows executables."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SignPath settings are incomplete; Windows executables will be unsigned."
+          fi
+
       - name: Find unsigned artifact
+        if: steps.signing.outputs.enabled == 'true'
         id: artifact
         shell: bash
         env:
@@ -112,9 +132,11 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
             --jq '.artifacts | map(select(.name == env.ARTIFACT_NAME and .expired == false)) | first.id')
           test -n "$ARTIFACT_ID"
+          test "$ARTIFACT_ID" != "null"
           echo "id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
 
       - name: Submit SignPath signing request
+        if: steps.signing.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
@@ -125,12 +147,20 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: dist/
 
-      - name: Export signed executable
+      - name: Download unsigned executable
+        if: steps.signing.outputs.enabled != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-${{ matrix.arch }}-${{ runner.os }}
+          path: dist/
+
+      - name: Export Windows executable
         uses: actions/upload-artifact@v7
         with:
           name: pumpkin-${{ matrix.arch }}-${{ runner.os }}
           compression-level: 9
           path: dist/pumpkin-*
+          if-no-files-found: error
 
   build_android_release:
     name: Build project in release for Android (AArch64)
@@ -177,21 +207,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Determine tag name
-        id: tag
-        shell: bash
-        run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          elif [ "${{ github.ref_type }}" == "tag" ]; then
-            TAG="${{ github.ref_name }}"
-          else
-            VERSION=$(awk -F '"' '/^version/ {print $2}' Cargo.toml)
-            TAG="${VERSION}"
-          fi
-          echo "tag_name=${TAG}" >> $GITHUB_OUTPUT
-          echo "Determined release tag: ${TAG}"
-
       - name: Download prebuilt binary artifacts
         uses: actions/download-artifact@v8
         with:
@@ -199,19 +214,45 @@ jobs:
           path: dist/
           merge-multiple: true
 
+      - name: Package Vantage builds
+        id: package
+        run: python3 .github/scripts/vantage_assets.py
+
+      - name: Determine tag name
+        id: tag
+        shell: bash
+        env:
+          BUILD_NAME: ${{ steps.package.outputs.name }}
+          INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_TAG_NAME" ]; then
+            TAG="$INPUT_TAG_NAME"
+          elif [ "$REF_TYPE" == "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$BUILD_NAME"
+          fi
+          git check-ref-format "refs/tags/$TAG"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Determined release tag: ${TAG}"
+
       - name: Generate Checksums
         shell: bash
         run: |
           cd dist
           cp ../start.sh ../start.bat .
-          sha256sum pumpkin-* start.sh start.bat > checksums.sha256
-          b2sum pumpkin-* start.sh start.bat > checksums.b2
+          sha256sum pumpkin-* vantage-* start.sh start.bat > checksums.sha256
+          b2sum pumpkin-* vantage-* start.sh start.bat > checksums.b2
           cat checksums.sha256 checksums.b2
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/pumpkin-*
+          subject-path: |
+            dist/pumpkin-*
+            dist/vantage-*
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v4.1.4
@@ -228,8 +269,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
-          name: Release ${{ steps.tag.outputs.tag_name }}
+          name: "Vantage Build #${{ github.run_number }}"
+          target_commitish: ${{ github.sha }}
           files: |
+            dist/vantage-*
             dist/pumpkin*
             dist/start.sh
             dist/start.bat
@@ -237,3 +280,19 @@ jobs:
             dist/checksums.b2
             dist/checksums.*.sigstore.json
           generate_release_notes: true
+
+      - name: Record published release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-tag"
+          printf '%s\n' "$RELEASE_TAG" > "$RUNNER_TEMP/release-tag/tag.txt"
+
+      - name: Export published release tag
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-tag
+          path: ${{ runner.temp }}/release-tag/tag.txt
+          if-no-files-found: error
+          retention-days: 14

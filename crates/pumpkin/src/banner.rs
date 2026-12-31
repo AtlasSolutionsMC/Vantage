@@ -15,9 +15,7 @@ use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use terminal_size::{Width, terminal_size};
 use tracing::{Level, enabled, info, warn};
 
-use crate::dedicated_server::{
-    CARGO_PKG_VERSION, DEVELOPMENT_NOTICE, DISCORD_URL, DONATE_URL, ISSUES_URL,
-};
+use crate::dedicated_server::{DEVELOPMENT_NOTICE, DISCORD_URL, DONATE_URL, ISSUES_URL};
 
 /// Truecolor V mark. Each block occupies one terminal column.
 const ART: &str = include_str!("banner.ans");
@@ -199,8 +197,8 @@ fn info_lines() -> [Vec<Span>; 10] {
                 color: Some(Color::Rgb(AQUA)),
                 ..Span::plain("Vantage")
             },
-            Span::plain(" v"),
-            Span::colored(CARGO_PKG_VERSION, NamedColor::Green),
+            Span::plain(" "),
+            Span::colored(pumpkin_core::BUILD_LABEL, NamedColor::Green),
             Span::plain(" ("),
             Span {
                 color: Some(Color::Named(NamedColor::Blue)),
@@ -229,8 +227,8 @@ fn info_lines() -> [Vec<Span>; 10] {
         vec![Span::colored(DEVELOPMENT_NOTICE, NamedColor::DarkRed)],
         Vec::new(),
         link("Issues   ", NamedColor::DarkAqua, ISSUES_URL),
-        link("Pumpkin Discord  ", NamedColor::DarkBlue, DISCORD_URL),
-        link("Pumpkin Donate   ", NamedColor::DarkPurple, DONATE_URL),
+        link("Upstream Discord  ", NamedColor::DarkBlue, DISCORD_URL),
+        link("Upstream Donate   ", NamedColor::DarkPurple, DONATE_URL),
     ]
 }
 

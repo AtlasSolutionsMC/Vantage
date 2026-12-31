@@ -215,11 +215,18 @@ impl TripwireHookBlock {
             let future_hook_facing = start_hook_props.facing.opposite();
             let mut future_end_hook_state = future_hook_state;
             future_end_hook_state.facing = future_hook_facing;
-            world.set_block_state(
-                &end_hook_pos,
-                future_end_hook_state.to_state_id(&Block::TRIPWIRE_HOOK),
-                BlockFlags::NOTIFY_ALL,
-            );
+            if world
+                .unsupported_settings()
+                .allow_tripwire_disarming_exploits
+                != Some(false)
+                || world.get_block(&end_hook_pos) == &Block::TRIPWIRE_HOOK
+            {
+                world.set_block_state(
+                    &end_hook_pos,
+                    future_end_hook_state.to_state_id(&Block::TRIPWIRE_HOOK),
+                    BlockFlags::NOTIFY_ALL,
+                );
+            }
             Self::update_neighbors_on_axis(
                 &Block::TRIPWIRE_HOOK,
                 world,
@@ -245,7 +252,13 @@ impl TripwireHookBlock {
             start_hook_props.powered,
         );
 
-        if !skip_state_update && world.get_block(&start_hook_pos) == &Block::TRIPWIRE_HOOK {
+        if !skip_state_update
+            && (world
+                .unsupported_settings()
+                .allow_tripwire_disarming_exploits
+                == Some(true)
+                || world.get_block(&start_hook_pos) == &Block::TRIPWIRE_HOOK)
+        {
             let mut future_start_hook_state = future_hook_state;
             future_start_hook_state.facing = start_hook_props.facing;
             world.set_block_state(
@@ -269,7 +282,13 @@ impl TripwireHookBlock {
                     start_hook_pos.offset_dir(start_hook_props.facing.to_offset(), l);
                 if let Some(mut lv8) = wires_props[l as usize] {
                     let current_block = world.get_block(&current_wire_pos);
-                    if current_block == &Block::TRIPWIRE || current_block == &Block::TRIPWIRE_HOOK {
+                    if current_block == &Block::TRIPWIRE
+                        || (current_block == &Block::TRIPWIRE_HOOK
+                            && world
+                                .unsupported_settings()
+                                .allow_tripwire_disarming_exploits
+                                != Some(false))
+                    {
                         lv8.attached = future_attached;
                         world.set_block_state(
                             &current_wire_pos,

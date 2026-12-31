@@ -367,6 +367,22 @@ impl BlockRegistry {
                     if let Some(reloaded) = block_entity_from_nbt(&nbt) {
                         world.add_block_entity(reloaded);
                     }
+                } else if id_matches
+                    && existing_be.resource_location() == MobSpawnerBlockEntity::ID
+                    && world.gameplay_config().blocks.silk_touch.spawners
+                    && !player.can_use_game_master_blocks()
+                    && let Some(spawner) =
+                        existing_be.as_any().downcast_ref::<MobSpawnerBlockEntity>()
+                    && let Some(ty) = block_entity_data
+                        .nbt
+                        .get_compound("SpawnData")
+                        .and_then(|data| data.get_compound("entity"))
+                        .and_then(|entity| entity.get_string("id"))
+                        .and_then(EntityType::from_name)
+                        .filter(|ty| ty.mob && ty.summonable)
+                {
+                    // Survival placement accepts only the mob type, never arbitrary spawner NBT.
+                    spawner.set_entity_type(ty);
                 }
             }
             if let Some(block_entity) = world.get_block_entity(&final_block_pos) {

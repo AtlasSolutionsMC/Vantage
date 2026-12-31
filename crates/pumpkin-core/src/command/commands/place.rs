@@ -139,6 +139,10 @@ struct PlaceTemplateExecutor(bool);
 
 impl CommandExecutor for PlaceTemplateExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        const FAILED: CommandErrorType<0> = CommandErrorType::new(
+            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
+            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
+        );
         let template_name = context.get_argument::<String>("template")?.clone();
 
         let block_pos = if context.arguments.contains_key("pos") {
@@ -154,10 +158,6 @@ impl CommandExecutor for PlaceTemplateExecutor {
             );
         };
 
-        const FAILED: CommandErrorType<0> = CommandErrorType::new(
-            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
-            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
-        );
         let mut settings = StructurePlacementSettings {
             strict: self.0,
             ..Default::default()

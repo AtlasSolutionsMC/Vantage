@@ -53,7 +53,7 @@ impl BlockBehaviour for PistonHeadBlock {
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
-        if args.moved {
+        if args.moved || args.world.unsupported_settings().allow_headless_pistons == Some(true) {
             return;
         }
         let props = PistonHeadProperties::from_state_id(args.old_state_id);

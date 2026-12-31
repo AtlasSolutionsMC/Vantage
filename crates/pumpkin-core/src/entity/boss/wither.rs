@@ -40,6 +40,7 @@ use crate::{
         ai::pathfinder::Navigator,
         ai::target_match::TargetMatch,
         ai::target_predicate::TargetPredicate,
+        item::ItemEntity,
         living::LivingEntity,
         mob::{Mob, MobEntity, RangedAttackMob},
         player::Player,
@@ -668,7 +669,7 @@ impl Mob for WitherEntity {
             self.get_entity().spawn_at_location_with(
                 ItemStack::new(1, &Item::NETHER_STAR),
                 Vector3::default(),
-                |item| item.set_extended_lifetime(),
+                ItemEntity::set_extended_lifetime,
             );
         }
     }

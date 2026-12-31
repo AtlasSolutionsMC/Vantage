@@ -5,7 +5,7 @@ use pumpkin_protocol::java::server::play::SChangeDifficulty;
 impl JavaClient {
     pub fn handle_change_difficulty(
         &self,
-        server: &Server,
+        _server: &Server,
         player: &Player,
         packet: &SChangeDifficulty,
     ) {
@@ -26,7 +26,7 @@ impl JavaClient {
             return;
         }
 
-        server.set_world_difficulty(&world, packet.difficulty);
+        Server::set_world_difficulty(&world, packet.difficulty);
 
         info!(
             "Player {} changed difficulty to {:?}",

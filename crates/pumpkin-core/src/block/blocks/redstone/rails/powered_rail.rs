@@ -103,9 +103,18 @@ impl PoweredRailBlock {
         pos: &BlockPos,
         state: &RailProperties,
         direction: bool,
-        distance: u8,
+        distance: usize,
     ) -> bool {
-        if distance >= 8 {
+        let max_distance = if rail_block == &Block::POWERED_RAIL {
+            world
+                .gameplay_config()
+                .blocks
+                .redstone
+                .powered_rail_powered_distance
+        } else {
+            8
+        };
+        if distance >= max_distance {
             return false;
         }
 
@@ -201,7 +210,7 @@ impl PoweredRailBlock {
         rail_block: &Block,
         pos: &BlockPos,
         direction: bool,
-        distance: u8,
+        distance: usize,
         expected_shape: pumpkin_data::block_properties::RailShape,
     ) -> bool {
         let block = world.get_block(pos);

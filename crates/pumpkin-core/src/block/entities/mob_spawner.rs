@@ -438,6 +438,19 @@ impl std::ops::Deref for MobSpawnerBlockEntity {
 }
 
 impl MobSpawnerBlockEntity {
+    pub(crate) fn collect_silk_drop(&self, stack: &mut pumpkin_data::item_stack::ItemStack) {
+        // Carry only the selected mob type. Spawner commands can contain arbitrary entity NBT.
+        if let Some(ty) = self.spawner.next(&|| {}).entity_type()
+            && ty.mob
+            && ty.summonable
+        {
+            let mut nbt = NbtCompound::new();
+            nbt.put_compound("SpawnData", SpawnData::from_entity_type(ty).to_nbt());
+            stack
+                .set_data_component(pumpkin_data::data_component_impl::BlockEntityDataImpl { nbt });
+        }
+    }
+
     pub const ID: &'static str = "minecraft:mob_spawner";
     pub const DEFAULT_DELAY: i32 = 20;
     pub const DEFAULT_MAX_SPAWN_DELAY: i32 = 800;
@@ -726,6 +739,22 @@ mod tests {
         }
     }
 
+    fn spawner_tag(id: &str, entity_x: f64, rules: Option<NbtCompound>) -> NbtCompound {
+        let mut entity = NbtCompound::new();
+        entity.put_string("id", id.to_string());
+        entity.put_list("Pos", vec![entity_x.into(), 64.0.into(), 8.5.into()]);
+        let mut data = NbtCompound::new();
+        data.put_compound("entity", entity);
+        if let Some(rules) = rules {
+            data.put_compound("custom_spawn_rules", rules);
+        }
+        let mut tag = NbtCompound::new();
+        tag.put_compound("SpawnData", data);
+        tag.put_short("Delay", 0);
+        tag.put_short("SpawnCount", 1);
+        tag
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn custom_spawner_rules_override_placement_but_respect_light_and_peaceful()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -745,23 +774,9 @@ mod tests {
                 GameMode::Survival,
             )
             .await?;
-        let make_tag = |id: &str, x: f64, rules: Option<NbtCompound>| {
-            let mut entity = NbtCompound::new();
-            entity.put_string("id", id.to_string());
-            entity.put_list("Pos", vec![x.into(), 64.0.into(), 8.5.into()]);
-            let mut data = NbtCompound::new();
-            data.put_compound("entity", entity);
-            if let Some(rules) = rules {
-                data.put_compound("custom_spawn_rules", rules);
-            }
-            let mut tag = NbtCompound::new();
-            tag.put_compound("SpawnData", data);
-            tag.put_short("Delay", 0);
-            tag.put_short("SpawnCount", 1);
-            tag
-        };
         // Frogs cannot normally spawn over the empty air in this chunk.
-        MobSpawnerBlockEntity::from_nbt(&make_tag("minecraft:frog", 10.5, None), pos).tick(&world);
+        MobSpawnerBlockEntity::from_nbt(&spawner_tag("minecraft:frog", 10.5, None), pos)
+            .tick(&world);
         assert!(
             !world
                 .entities
@@ -771,7 +786,7 @@ mod tests {
         );
         let mut denied = NbtCompound::new();
         denied.put_int("block_light_limit", 15);
-        MobSpawnerBlockEntity::from_nbt(&make_tag("minecraft:frog", 10.5, Some(denied)), pos)
+        MobSpawnerBlockEntity::from_nbt(&spawner_tag("minecraft:frog", 10.5, Some(denied)), pos)
             .tick(&world);
         assert!(
             !world
@@ -782,7 +797,7 @@ mod tests {
         );
         let mut allowed = NbtCompound::new();
         allowed.put_int("block_light_limit", 0);
-        MobSpawnerBlockEntity::from_nbt(&make_tag("minecraft:frog", 10.5, Some(allowed)), pos)
+        MobSpawnerBlockEntity::from_nbt(&spawner_tag("minecraft:frog", 10.5, Some(allowed)), pos)
             .tick(&world);
         assert_eq!(
             world
@@ -793,7 +808,7 @@ mod tests {
                 .count(),
             1
         );
-        let mut equipped = make_tag("minecraft:cow", 13.5, Some(NbtCompound::new()));
+        let mut equipped = spawner_tag("minecraft:cow", 13.5, Some(NbtCompound::new()));
         let mut spawn_data = equipped.get_compound("SpawnData").unwrap().clone();
         let mut equipment = NbtCompound::new();
         equipment.put_string(
@@ -823,7 +838,7 @@ mod tests {
         );
         world.set_difficulty(pumpkin_util::Difficulty::Peaceful);
         MobSpawnerBlockEntity::from_nbt(
-            &make_tag("minecraft:zombie", 13.5, Some(NbtCompound::new())),
+            &spawner_tag("minecraft:zombie", 13.5, Some(NbtCompound::new())),
             pos,
         )
         .tick(&world);

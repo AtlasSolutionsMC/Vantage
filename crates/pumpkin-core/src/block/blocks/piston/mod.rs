@@ -13,6 +13,7 @@ pub mod piston;
 pub mod piston_extension;
 pub mod piston_head;
 
+#[cfg(test)]
 const MAX_MOVABLE_BLOCKS: usize = 12;
 
 pub struct PistonHandler<'a> {
@@ -161,7 +162,8 @@ impl<'a> PistonHandler<'a> {
             return true;
         }
         let mut i = 1;
-        if i + self.moved_blocks.len() > MAX_MOVABLE_BLOCKS {
+        if i + self.moved_blocks.len() > self.world.gameplay_config().blocks.piston.block_push_limit
+        {
             return false;
         }
         while self.is_sticky(block) {
@@ -183,7 +185,9 @@ impl<'a> PistonHandler<'a> {
             }
             block = next_block;
             i += 1;
-            if i + self.moved_blocks.len() > MAX_MOVABLE_BLOCKS {
+            if i + self.moved_blocks.len()
+                > self.world.gameplay_config().blocks.piston.block_push_limit
+            {
                 return false;
             }
         }
@@ -224,7 +228,9 @@ impl<'a> PistonHandler<'a> {
                 self.broken_blocks.push(block_pos2);
                 return true;
             }
-            if self.moved_blocks.len() >= MAX_MOVABLE_BLOCKS {
+            if self.moved_blocks.len()
+                >= self.world.gameplay_config().blocks.piston.block_push_limit
+            {
                 return false;
             }
             self.moved_blocks.push(block_pos2);

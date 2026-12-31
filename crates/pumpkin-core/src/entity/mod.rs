@@ -4420,6 +4420,29 @@ impl Entity {
         !carries_player && !thrown_by_player
     }
 
+    fn finish_falling_block_tick(
+        source_world: &Arc<World>,
+        dest_world: &Arc<World>,
+        entity_arc: &Arc<dyn EntityBase>,
+        cause: TeleportCause,
+    ) {
+        // Paper's optional unsafe End behavior lets the old falling-block instance
+        // finish its tick after a successful cross-dimension transfer.
+        if cause == TeleportCause::EndPortal
+            && !Arc::ptr_eq(source_world, dest_world)
+            && source_world
+                .unsupported_settings()
+                .allow_unsafe_end_portal_teleportation
+                == Some(true)
+            && let Some(falling) = entity_arc
+                .cast_any()
+                .downcast_ref::<falling::FallingEntity>()
+            && let Some(server) = source_world.server.upgrade()
+        {
+            falling.tick(entity_arc.as_ref(), &server);
+        }
+    }
+
     /// Runs a resolved portal transition synchronously on `source_world`'s tick, like
     /// vanilla `handlePortal` -> `teleport`. A non-player changing world takes its
     /// passengers along (`teleportCrossDimension`); a player leaves them behind.
@@ -4510,6 +4533,8 @@ impl Entity {
         ) else {
             return;
         };
+
+        Self::finish_falling_block_tick(source_world, &dest_world, entity_arc, cause);
 
         if matches!(
             cause,
@@ -5746,10 +5771,7 @@ impl Entity {
         if !Arc::ptr_eq(&current_world, world) {
             if cause == TeleportCause::Plugin
                 && self.entity_type != &EntityType::PLAYER
-                && current_world
-                    .server
-                    .upgrade()
-                    .is_some_and(|server| server.advanced_config.world.region_tick_scheduler)
+                && current_world.level_config.region_tick_scheduler
             {
                 return None;
             }

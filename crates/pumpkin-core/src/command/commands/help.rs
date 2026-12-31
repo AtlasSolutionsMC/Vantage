@@ -209,6 +209,7 @@ fn plugin_for<'a>(dispatcher: &'a CommandDispatcher, name: &str) -> Option<&'a s
             "help" => "Bukkit",
             "plugins" | "version" | "mspt" | "tps" => "Paper",
             "plugin" | "pumpkin" => "Pumpkin",
+            "vantage" => "Vantage",
             _ => "Minecraft",
         })
     })

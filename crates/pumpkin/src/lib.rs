@@ -21,7 +21,7 @@ pub struct GameTestOptions {
 }
 
 #[derive(Parser)]
-#[command(name = "pumpkin")]
+#[command(name = "vantage", version = pumpkin_core::BUILD_INFO, about = "Vantage Minecraft server")]
 struct GameTestArgs {
     /// The path to the test server world. Only empty or marked `GameTest` folders are replaced.
     #[arg(long, default_value = "gametestserver")]
@@ -49,12 +49,14 @@ struct GameTestArgs {
 
 /// Holds the recognised options for dedicated startup.
 #[derive(Debug, Eq, Parser, PartialEq)]
-#[command(name = "pumpkin")]
+#[command(name = "vantage", version = pumpkin_core::BUILD_INFO, about = "Vantage Minecraft server")]
 pub struct DedicatedServerOptions {
     #[arg(long = "convert-world")]
     pub convert_world: Option<String>,
     #[arg(long = "init-settings", alias = "initSettings")]
     pub init_settings: bool,
+    #[arg(long = "migrate-config")]
+    pub migrate_config: bool,
     #[arg(long = "force-upgrade", alias = "forceUpgrade")]
     pub force_upgrade: bool,
 }
@@ -63,7 +65,7 @@ fn parse_dedicated_args(
     args: Vec<String>,
     mut warn_unknown: impl FnMut(&str),
 ) -> Result<DedicatedServerOptions, clap::Error> {
-    let mut known = vec!["pumpkin".to_string()];
+    let mut known = vec!["vantage".to_string()];
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         let (flag, inline_value) = arg
@@ -76,7 +78,8 @@ fn parse_dedicated_args(
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" | "--force-upgrade" | "--forceUpgrade" => {
+            "--init-settings" | "--initSettings" | "--migrate-config" | "--force-upgrade"
+            | "--forceUpgrade" | "-h" | "--help" | "-V" | "--version" => {
                 known.push(arg);
             }
             _ => warn_unknown(&arg),
@@ -92,13 +95,14 @@ pub fn parse_startup_command(
     warn_unknown: impl FnMut(&str),
 ) -> Result<StartupCommand, clap::Error> {
     let args: Vec<String> = args.into_iter().collect();
-    if !args.iter().any(|arg| {
-        arg == "--tests" || arg.starts_with("--tests=") || matches!(arg.as_str(), "-h" | "--help")
-    }) {
+    if !args
+        .iter()
+        .any(|arg| arg == "--tests" || arg.starts_with("--tests="))
+    {
         return parse_dedicated_args(args, warn_unknown).map(StartupCommand::DedicatedServer);
     }
 
-    let options = GameTestArgs::try_parse_from(std::iter::once("pumpkin".to_string()).chain(args))?;
+    let options = GameTestArgs::try_parse_from(std::iter::once("vantage".to_string()).chain(args))?;
     Ok(StartupCommand::GameTestServer(GameTestOptions {
         universe: options.universe,
         report: options.report,

@@ -1,6 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
-use std::{env, fs};
+use std::fs;
 
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -35,11 +35,8 @@ pub struct UserCache {
 }
 
 impl UserCache {
-    fn path() -> std::path::PathBuf {
-        env::current_dir()
-            .unwrap_or_else(|_| ".".into())
-            .join(super::DATA_FOLDER)
-            .join(USER_CACHE_PATH)
+    fn path() -> std::io::Result<std::path::PathBuf> {
+        super::runtime_path(std::path::Path::new(USER_CACHE_PATH))
     }
 
     #[must_use]
@@ -54,13 +51,13 @@ impl UserCache {
     }
 
     pub fn save(&self) {
-        let path = Self::path();
-        if let Some(parent) = path.parent()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            warn!("Failed to create user cache directory: {error}");
-            return;
-        }
+        let path = match Self::path() {
+            Ok(path) => path,
+            Err(error) => {
+                warn!("Cannot select user cache: {error}");
+                return;
+            }
+        };
 
         let to_save: Vec<UserCacheEntryDisk> = self
             .top_mru_profiles(USER_CACHE_MRU_LIMIT)
@@ -76,7 +73,7 @@ impl UserCache {
             return;
         };
 
-        if let Err(error) = fs::write(path, content) {
+        if let Err(error) = super::write_runtime_file(&path, &content) {
             warn!("Failed to save user cache: {error}");
         }
     }
@@ -159,7 +156,9 @@ impl UserCache {
     }
 
     fn load_entries() -> Vec<UserCacheEntry> {
-        let path = Self::path();
+        let Ok(path) = Self::path() else {
+            return Vec::new();
+        };
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };

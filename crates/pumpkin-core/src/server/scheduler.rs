@@ -57,7 +57,7 @@ impl ScheduledFunctionQueue {
             return Ok(Self::new());
         };
         data.get_list("events")
-            .and_then(|events| Self::from_events(events))
+            .and_then(Self::from_events)
             .ok_or_else(|| {
                 WorldInfoError::DeserializationError("Invalid scheduled_events.dat".into())
             })

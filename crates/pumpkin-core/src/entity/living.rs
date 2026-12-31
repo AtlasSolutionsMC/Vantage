@@ -45,7 +45,7 @@ use pumpkin_data::data_component_impl::Operation;
 use pumpkin_data::data_component_impl::food::{ConsumableImpl, ConsumeAnimation, ConsumeEffect};
 use pumpkin_data::data_component_impl::{
     AttributeModifiersImpl, BlocksAttacksImpl, DeathProtectionImpl, EnchantmentsImpl,
-    EquipmentSlot, EquippableImpl, FoodImpl, UseRemainderImpl,
+    EquipmentSlot, EquippableImpl, FoodImpl, SwingAnimationImpl, UseRemainderImpl,
 };
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::{EntityPose, EntityStatus, EntityType};
@@ -2425,11 +2425,11 @@ impl LivingEntity {
     }
 
     pub fn swing_hand(&self) {
-        self.swing_animation(false, Default::default());
+        self.swing_animation(false, SwingAnimationImpl::default());
     }
 
     pub fn swing_off_hand(&self) {
-        self.swing_animation(true, Default::default());
+        self.swing_animation(true, SwingAnimationImpl::default());
     }
 
     pub(crate) fn swing_animation(
@@ -2453,6 +2453,26 @@ impl LivingEntity {
         world.broadcast_editioned(&je_packet, &be_packet);
     }
 
+    fn steer_configured_mount(&self, player: &crate::entity::player::Player) {
+        use pumpkin_protocol::java::server::play::SPlayerInput;
+        let input = player.last_input.load(Relaxed);
+        let axis = |positive: i8, negative: i8| {
+            f64::from(i8::from(input & positive != 0) - i8::from(input & negative != 0))
+        };
+        let entity = player.get_entity();
+        let yaw = entity.yaw.load();
+        self.entity.set_rotation(yaw, 0.0);
+        self.entity.body_yaw.store(yaw);
+        self.entity.head_yaw.store(yaw);
+        self.movement_input.store(Vector3::new(
+            axis(SPlayerInput::LEFT, SPlayerInput::RIGHT),
+            0.0,
+            axis(SPlayerInput::FORWARD, SPlayerInput::BACKWARD),
+        ));
+        self.jumping.store(input & SPlayerInput::JUMP != 0, Relaxed);
+        self.set_speed(self.get_attribute_value(&Attributes::MOVEMENT_SPEED) as f32);
+    }
+
     fn tick_movement(&self, caller: &dyn EntityBase) {
         if let Some(mob) = caller.get_mob() {
             mob.before_mob_ai_step();
@@ -2465,10 +2485,17 @@ impl LivingEntity {
                 self.no_action_time.fetch_add(2, Relaxed);
             }
         }
-        let client_controlled = caller.get_mob().is_some()
-            && caller
-                .get_controlling_passenger()
-                .is_some_and(|rider| rider.get_player().is_some());
+        let rider = caller
+            .get_mob()
+            .and_then(|_| caller.get_controlling_passenger());
+        let player_rider = rider.as_ref().and_then(|rider| rider.get_player());
+        // Configured mounts use server-side input because clients only steer vanilla mount types.
+        let custom_rider = player_rider.is_some()
+            && crate::entity::mob::configured_mob_ridable(&self.entity) == Some(true);
+        let client_controlled = player_rider.is_some() && !custom_rider;
+        if custom_rider && let Some(player) = player_rider {
+            self.steer_configured_mount(player);
+        }
         if self.jumping_cooldown.load(Relaxed) != 0 {
             self.jumping_cooldown.fetch_sub(1, Relaxed);
         }
@@ -2492,6 +2519,7 @@ impl LivingEntity {
         } else if let Some(mob) = caller.get_mob()
             && !mob.get_mob_entity().is_no_ai()
             && !client_controlled
+            && !custom_rider
         {
             // Prepare old motion before controllers produce this tick's inputs.
             mob.get_mob_entity().server_ai_step(mob, caller);
@@ -2536,6 +2564,8 @@ impl LivingEntity {
 
         if client_controlled {
             self.entity.velocity.store(Vector3::default());
+        } else if custom_rider && !caller.is_immobile() {
+            self.travel(caller);
         } else if effective_ai && !caller.get_mob().is_some_and(|mob| mob.travel(caller)) {
             // A mob with its own travel, e.g. the allay, replaces the default one
             self.travel(caller);

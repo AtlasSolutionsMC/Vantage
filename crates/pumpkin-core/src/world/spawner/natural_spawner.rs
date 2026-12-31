@@ -1600,9 +1600,72 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::{
+        BoxFuture, EventPriority, EventRwHandler,
+        api::events::entity::creature_spawn::CreatureSpawnEvent,
+    };
+    use crate::server::Server;
     use crate::test_support::{ChangedTags, runs_alone};
     use pumpkin_data::block_properties::CampfireLikeProperties;
     use pumpkin_data::tag::{self, RegistryKey};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct SpawnGate {
+        cancel: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl EventRwHandler<CreatureSpawnEvent> for SpawnGate {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut CreatureSpawnEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(event.spawn_reason, "natural");
+                self.calls.fetch_add(1, Relaxed);
+                event.cancelled = self.cancel.load(Relaxed);
+            })
+        }
+    }
+
+    fn assert_spawn_snapshot_counts_live_mobs(
+        world: &Arc<World>,
+        state: &SpawnState,
+        mob: &Arc<dyn EntityBase>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let other = from_type(
+            &EntityType::ZOMBIE,
+            Vector3::new(4.0, 64.0, 0.0),
+            world,
+            Uuid::new_v4(),
+        );
+        assert!(world.add_entity_silent(other));
+        let persistent = from_type(
+            &EntityType::ZOMBIE,
+            Vector3::new(5.0, 64.0, 0.0),
+            world,
+            Uuid::new_v4(),
+        );
+        persistent
+            .get_mob()
+            .ok_or("missing mob")?
+            .get_mob_entity()
+            .set_persistence_required();
+        assert!(world.add_entity_silent(persistent));
+        world.remove_entity(mob.as_ref());
+        // The current cycle keeps its snapshot, including successful natural spawns.
+        assert_eq!(
+            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        let next_cycle = SpawnState::new(289, &world.entities, world);
+        assert_eq!(
+            next_cycle.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_tagged_campfire_that_cannot_be_lit_does_not_burn() {
@@ -1621,35 +1684,26 @@ mod tests {
         ));
     }
 
+    fn assert_spectators_do_not_count_for_spawning(world: &Arc<World>) {
+        let spectator_state = SpawnState::new(289, &world.entities, world);
+        assert_eq!(
+            spectator_state
+                .local_mob_cap_calculator
+                .nearest_player_distance_sq(world, 128.5, 64.0, 0.5),
+            None
+        );
+        assert!(!spectator_state.can_spawn_for_category_local(
+            world,
+            &MobCategory::MONSTER,
+            Vector2::new(7, 0)
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_spawns_respect_cancellation_and_charge_the_source_chunk()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::{java_sound_recipient, server};
-        use crate::plugin::{
-            BoxFuture, EventPriority, EventRwHandler,
-            api::events::entity::creature_spawn::CreatureSpawnEvent,
-        };
-        use crate::server::Server;
         use pumpkin_data::dimension::Dimension;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        struct SpawnGate {
-            cancel: AtomicBool,
-            calls: AtomicUsize,
-        }
-        impl EventRwHandler<CreatureSpawnEvent> for SpawnGate {
-            fn handle<'a>(
-                &'a self,
-                _: &'a Arc<Server>,
-                event: &'a mut CreatureSpawnEvent,
-            ) -> BoxFuture<'a, ()> {
-                Box::pin(async move {
-                    assert_eq!(event.spawn_reason, "natural");
-                    self.calls.fetch_add(1, Relaxed);
-                    event.cancelled = self.cancel.load(Relaxed);
-                })
-            }
-        }
 
         let folder = tempfile::tempdir()?;
         let server = server(&folder).await?;
@@ -1657,18 +1711,7 @@ mod tests {
         let (player, _peer) = java_sound_recipient(&server, &world, "Spawner")?;
         player.get_entity().set_pos(Vector3::new(1.0, 64.0, 0.0));
         player.gamemode.store(GameMode::Spectator);
-        let spectator_state = SpawnState::new(289, &world.entities, &world);
-        assert_eq!(
-            spectator_state
-                .local_mob_cap_calculator
-                .nearest_player_distance_sq(&world, 128.5, 64.0, 0.5),
-            None
-        );
-        assert!(!spectator_state.can_spawn_for_category_local(
-            &world,
-            &MobCategory::MONSTER,
-            Vector2::new(7, 0)
-        ));
+        assert_spectators_do_not_count_for_spawning(&world);
         player.gamemode.store(GameMode::Creative);
         let state = SpawnState::new(289, &world.entities, &world);
         let source = Vector2::new(7, 0);
@@ -1714,36 +1757,7 @@ mod tests {
                 .get_players_near(&world, target)
                 .is_empty()
         );
-        let other = from_type(
-            &EntityType::ZOMBIE,
-            Vector3::new(4.0, 64.0, 0.0),
-            &world,
-            Uuid::new_v4(),
-        );
-        assert!(world.add_entity_silent(other));
-        let persistent = from_type(
-            &EntityType::ZOMBIE,
-            Vector3::new(5.0, 64.0, 0.0),
-            &world,
-            Uuid::new_v4(),
-        );
-        persistent
-            .get_mob()
-            .ok_or("missing mob")?
-            .get_mob_entity()
-            .set_persistence_required();
-        assert!(world.add_entity_silent(persistent));
-        world.remove_entity(mob.as_ref());
-        // The current cycle keeps its snapshot, including successful natural spawns.
-        assert_eq!(
-            state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1
-        );
-        let next_cycle = SpawnState::new(289, &world.entities, &world);
-        assert_eq!(
-            next_cycle.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1
-        );
+        assert_spawn_snapshot_counts_live_mobs(&world, &state, &mob)?;
         // Removing from the original pass must debit the source chunk even if
         // the mob became persistent after being counted.
         mob.get_mob()

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 
+use crate::GIT_HASH_FULL;
 use crate::command::CommandSource;
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::client_parsed::MessageArgumentType;
@@ -21,9 +22,8 @@ use crate::telemetry::{
     HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, TelemetryClient,
     build_heartbeat_payload, resolve_identity_key, sign_telemetry_payload,
 };
-use crate::{GIT_HASH, GIT_HASH_FULL};
 
-const DESCRIPTION: &str = "Display information about Pumpkin.";
+const DESCRIPTION: &str = "Display Vantage information and Pumpkin upstream services.";
 const PERMISSION: &str = "pumpkin:command.pumpkin";
 const ARG_SERVER_NAME: &str = "name";
 const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.pumpkinmc.org";
@@ -73,7 +73,7 @@ fn fetch_all_contributors_cached() -> Vec<Contributor> {
     Vec::new()
 }
 
-async fn fetch_all_contributors() -> Vec<Contributor> {
+async fn fetch_all_contributors(repository: &str) -> Vec<Contributor> {
     let client = pumpkin_auth::client_builder()
         .user_agent("Pumpkin-MC")
         .timeout(HTTP_TIMEOUT)
@@ -81,9 +81,9 @@ async fn fetch_all_contributors() -> Vec<Contributor> {
         .unwrap_or_default();
 
     let mut all_contributors = Vec::new();
-    let mut next_url = Some(
-        "https://api.github.com/repos/Pumpkin-MC/Pumpkin/contributors?per_page=100".to_string(),
-    );
+    let mut next_url = Some(format!(
+        "https://api.github.com/repos/{repository}/contributors?per_page=100"
+    ));
 
     while let Some(url) = next_url {
         let response = client.get(&url).send().await;
@@ -297,8 +297,8 @@ impl CommandExecutor for Executor {
         } else {
             "release"
         };
-        let version_string = format!("{CARGO_PKG_VERSION} (Commit: {GIT_HASH}/{profile})");
-        let mut msg = TextComponent::text("");
+        let version_string = format!("Vantage {} ({profile})", crate::BUILD_INFO);
+        let mut msg = TextComponent::text("Vantage — based on Pumpkin\n");
 
         let version_translation = get_translation_text(
             "pumpkin:commands.pumpkin.version",
@@ -362,7 +362,7 @@ impl CommandExecutor for Executor {
         msg = msg.add_child(
             TextComponent::text(github_translation)
                 .click_event(ClickEvent::OpenUrl {
-                    url: Cow::from("https://github.com/Pumpkin-MC/Pumpkin"),
+                    url: Cow::from("https://github.com/AtlasSolutionsMC/Vantage"),
                 })
                 .hover_event(HoverEvent::show_text(TextComponent::text(
                     github_hover_translation,
@@ -394,7 +394,7 @@ impl CommandExecutor for Executor {
         msg = msg.add_child(TextComponent::text("  "));
 
         msg = msg.add_child(
-            TextComponent::text("[Sponsor]")
+            TextComponent::text("[Upstream sponsor]")
                 .click_event(ClickEvent::OpenUrl {
                     url: Cow::from(SPONSOR_URL),
                 })
@@ -445,7 +445,7 @@ fn format_contributors_message(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut msg = TextComponent::text(format!("Pumpkin Contributors ({count}):\n"))
+    let mut msg = TextComponent::text(format!("Pumpkin upstream contributors ({count}):\n"))
         .color_named(NamedColor::Green)
         .bold();
     msg = msg.add_child(
@@ -487,7 +487,7 @@ impl CommandExecutor for ContributorsExecutor {
             context.source.send_message(msg);
         } else {
             context.source.send_message(
-                TextComponent::text("Fetching Pumpkin contributors and sponsors...")
+                TextComponent::text("Fetching Vantage and upstream credits...")
                     .color_named(NamedColor::Gray),
             );
         }
@@ -503,8 +503,19 @@ impl CommandExecutor for ContributorsExecutor {
             let source = context.source.clone();
             let has_stale = cached_contributors.is_some() && cached_sponsors.is_some();
             handle.spawn(async move {
-                let contributors = fetch_all_contributors().await;
-                let sponsors_msg = fetch_sponsors().await;
+                let contributors = fetch_all_contributors("Pumpkin-MC/Pumpkin").await;
+                let fork_contributors = fetch_all_contributors("AtlasSolutionsMC/Vantage").await;
+                let fork_names = fork_contributors
+                    .iter()
+                    .map(|c| c.login.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let fork_credits = if fork_names.is_empty() {
+                    TextComponent::text("Vantage contributors: unavailable\n\n")
+                } else {
+                    TextComponent::text(format!("Vantage contributors: {fork_names}\n\n"))
+                };
+                let sponsors_msg = fork_credits.add_child(fetch_sponsors().await);
 
                 if !contributors.is_empty()
                     && let Ok(mut guard) = CONTRIBUTORS_CACHE.lock()
@@ -637,7 +648,8 @@ fn format_link_success_message(
 }
 
 async fn request_server_link(server_name: String) -> Result<ServerLinkInitResponse, String> {
-    let signing_key = resolve_identity_key();
+    let signing_key =
+        resolve_identity_key().map_err(|error| format!("Cannot load identity key: {error}"))?;
     let payload = ServerLinkInitRequest {
         server_name,
         server_type: "pumpkin".to_string(),
@@ -737,13 +749,14 @@ fn execute_link(context: &CommandContext, custom_name: Option<&str>) -> i32 {
 
     let source = context.source.clone();
     handle.spawn(async move {
-        if let Some((endpoint, hb_payload)) = immediate_heartbeat
+        if let Some((endpoint, Ok(hb_payload))) = immediate_heartbeat
+            && let Ok(key) = resolve_identity_key()
             && let Ok(http_client) = pumpkin_auth::client_builder()
                 .user_agent(format!("Pumpkin-Server/{CARGO_PKG_VERSION}"))
                 .timeout(HTTP_TIMEOUT)
                 .build()
         {
-            let client = TelemetryClient::new(resolve_identity_key(), http_client, endpoint);
+            let client = TelemetryClient::new(key, http_client, endpoint);
             let _ = client.send_heartbeat(&hb_payload).await;
         }
 

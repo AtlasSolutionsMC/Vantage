@@ -118,11 +118,8 @@ impl World {
             .is_some_and(|dimension| dimension.generator.generator_type == "minecraft:flat")
     }
 
-    pub fn get_lighting_config(&self) -> LightingEngineConfig {
-        self.server
-            .upgrade()
-            .map(|s| s.advanced_config.world.lighting)
-            .unwrap_or_default()
+    pub const fn get_lighting_config(&self) -> LightingEngineConfig {
+        self.level_config.lighting
     }
 
     /// Get the world folder name (e.g., `world`, `world_nether`, `world_the_end`).

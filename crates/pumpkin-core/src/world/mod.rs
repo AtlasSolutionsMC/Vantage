@@ -515,6 +515,9 @@ type PlayerRegistry = Vec<Arc<Player>>;
 /// portal, look up its current world again before acting on it.
 #[repr(C)]
 pub struct World {
+    pub level_config: pumpkin_config::world::LevelConfig,
+    gameplay_config: pumpkin_config::WorldGameplayConfig,
+    unsupported_settings: pumpkin_config::UnsupportedSettings,
     /// Identifies this world across references held by the server and its entities.
     pub uuid: Uuid,
     /// The underlying level, responsible for chunk management and terrain generation.
@@ -684,6 +687,18 @@ pub(crate) enum BlockEntityLookup {
 }
 
 impl World {
+    /// Gameplay rules resolved for this world and dimension at load time.
+    #[must_use]
+    pub const fn gameplay_config(&self) -> &pumpkin_config::WorldGameplayConfig {
+        &self.gameplay_config
+    }
+
+    /// Server-wide rules for unsupported gameplay mechanics.
+    #[must_use]
+    pub const fn unsupported_settings(&self) -> &pumpkin_config::UnsupportedSettings {
+        &self.unsupported_settings
+    }
+
     /// Returns a handle for scheduling work at a block position.
     ///
     /// Keep the handle between calls. Each [`run_at`](region::WorldHandle::run_at)
@@ -752,16 +767,28 @@ impl World {
     }
 
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "world initialization keeps its state fields together"
-    )]
     pub fn load(
         level: Arc<Level>,
         level_info: Arc<ArcSwap<LevelData>>,
         dimension: Dimension,
         block_registry: Arc<BlockRegistry>,
         server: Weak<Server>,
+    ) -> Self {
+        let config = server
+            .upgrade()
+            .map_or_else(Default::default, |s| s.world_defaults.clone());
+        Self::load_with_config(level, level_info, dimension, block_registry, server, config)
+    }
+
+    #[must_use]
+    #[expect(clippy::too_many_lines)]
+    pub fn load_with_config(
+        level: Arc<Level>,
+        level_info: Arc<ArcSwap<LevelData>>,
+        dimension: Dimension,
+        block_registry: Arc<BlockRegistry>,
+        server: Weak<Server>,
+        level_config: pumpkin_config::world::LevelConfig,
     ) -> Self {
         // TODO
         let generation_settings = NoiseSettings::from_dimension(&dimension);
@@ -773,6 +800,30 @@ impl World {
         let poi_chunk_receiver = level.chunk_listener.add_global_chunk_listener();
         let custom_data = read_custom_data(&level);
 
+        let root_name = folder
+            .root_folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("world");
+        let world_key = if dimension == Dimension::OVERWORLD {
+            root_name.to_owned()
+        } else {
+            format!("{root_name}/{}", dimension.minecraft_name)
+        };
+        let (gameplay_config, unsupported_settings) = server.upgrade().map_or_else(
+            || {
+                (
+                    pumpkin_config::WorldGameplayConfig::default(),
+                    pumpkin_config::UnsupportedSettings::default(),
+                )
+            },
+            |server| {
+                (
+                    server.vantage_settings.resolve_world_settings(&world_key),
+                    server.vantage_settings.unsupported_settings.clone(),
+                )
+            },
+        );
         let scoreboard = server.upgrade().map_or_else(Arc::default, |server| {
             let _ = level.rt_handle.set(server.runtime.clone());
             server.scoreboard.clone()
@@ -810,6 +861,9 @@ impl World {
         let has_any_raid = !raids.raid_map.is_empty();
 
         Self {
+            level_config,
+            gameplay_config,
+            unsupported_settings,
             uuid: Uuid::new_v4(),
             entity_index: Arc::new(EntityIndex::new(level.regions().clone())),
             level,
@@ -2942,10 +2996,7 @@ impl World {
         spawn_passives: bool,
         pending_lightning: Option<&mut Vec<ChunkPos>>,
     ) -> WeatherAndSpawning {
-        let regional = self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
+        let regional = self.level_config.region_tick_scheduler;
         let spawn_state = self.spawn_state.load_full();
         let info = self.level_info.load();
         let rules = &info.game_rules;
@@ -5179,11 +5230,8 @@ impl World {
     // A kick can be cancelled, so check the destination before detaching from the old world.
     pub(crate) async fn can_enter_chunk(&self, player: &Player, position: Vector3<f64>) -> bool {
         let chunk = BlockPos::floored_v(position).chunk_position();
-        let needs_region = self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler)
-            && self.regions().region_at(chunk).is_none();
+        let needs_region =
+            self.level_config.region_tick_scheduler && self.regions().region_at(chunk).is_none();
         (!matches!(player.client.as_ref(), ClientPlatform::Java(_)) && !needs_region)
             || self
                 .level
@@ -6825,6 +6873,16 @@ impl World {
             ) {
                 self.drop_stack(position, stack);
             }
+        } else if broken_block == &Block::SPAWNER && outgoing.is_some() {
+            crate::block::drop_rolled_loot_with_entity(
+                self,
+                broken_block,
+                position,
+                true,
+                params,
+                items,
+                outgoing,
+            );
         } else {
             crate::block::drop_rolled_loot(self, broken_block, position, true, params, items);
         }

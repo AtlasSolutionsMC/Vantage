@@ -12,8 +12,8 @@ use std::sync::{Arc, PoisonError, atomic::Ordering};
 const REALLY_FAR_DISTANCE: f64 = 332.0;
 const MIN_ANGLE_CHANGE: f32 = 0.008_726_646;
 
-#[derive(Default, Clone, PartialEq)]
-pub(crate) struct Icon {
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Icon {
     pub style: Option<Arc<str>>,
     pub color: Option<i32>,
 }
@@ -53,7 +53,7 @@ impl Icon {
     }
 }
 
-pub(crate) struct Tracked {
+pub struct Tracked {
     icon: Icon,
     target: WaypointTarget,
 }

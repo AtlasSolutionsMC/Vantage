@@ -2056,7 +2056,7 @@ mod tests {
             let sender = player.chunk_sender.lock().unwrap();
             assert!(sender.is_chunk_ready(&center));
             assert!(!sender.pending_chunks.contains(&center));
-        }
+        };
         let replacement = ChunkData::empty_sync(center.x, center.y);
         world
             .level

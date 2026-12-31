@@ -35,9 +35,10 @@ concurrency:
 jobs:
   docker-build-deploy:
     if: >-
-      github.repository == 'Pumpkin-MC/Pumpkin' &&
+      github.repository == 'AtlasSolutionsMC/Vantage' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     permissions:
+      actions: read
       contents: read
       packages: write
       attestations: write
@@ -67,22 +68,33 @@ jobs:
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
 
+      - name: Download published release tag
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Release'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-tag
+          path: ${{ runner.temp }}/release-tag
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+
       - name: Determine release tag
         id: release_tag
         env:
-          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.pumpkin_tag }}
+          RELEASE_WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          RELEASE_TAG_FILE: ${{ runner.temp }}/release-tag/tag.txt
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.pumpkin_tag }}" ]; then
-            PUMPKIN_TAG="${{ inputs.pumpkin_tag }}"
-          elif [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ github.event.workflow_run.name }}" = "Release" ]; then
-            if [ "${{ github.event.workflow_run.event }}" = "push" ] && [ -n "${{ github.event.workflow_run.head_branch }}" ]; then
-              PUMPKIN_TAG="${{ github.event.workflow_run.head_branch }}"
-            else
-              PUMPKIN_TAG=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
-            fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$DISPATCH_TAG" ]; then
+            PUMPKIN_TAG="$DISPATCH_TAG"
+          elif [ "$EVENT_NAME" = "workflow_run" ] && [ "$RELEASE_WORKFLOW_NAME" = "Release" ]; then
+            IFS= read -r PUMPKIN_TAG < "$RELEASE_TAG_FILE"
+            test -n "$PUMPKIN_TAG"
           else
             PUMPKIN_TAG="nightly"
           fi
+          git check-ref-format "refs/tags/$PUMPKIN_TAG"
           echo "PUMPKIN_TAG=${PUMPKIN_TAG}" >> "$GITHUB_ENV"
           echo "pumpkin_tag=${PUMPKIN_TAG}" >> "$GITHUB_OUTPUT"
 
@@ -115,6 +127,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             PUMPKIN_TAG=${{ env.PUMPKIN_TAG }}
+            PUMPKIN_REPOSITORY=${{ github.repository }}
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ env.REGISTRY }}/${{ env.REGISTRY_IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
@@ -135,7 +148,7 @@ jobs:
 
   merge:
     if: >-
-      github.repository == 'Pumpkin-MC/Pumpkin' &&
+      github.repository == 'AtlasSolutionsMC/Vantage' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     permissions:
       contents: read

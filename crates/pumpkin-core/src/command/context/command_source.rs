@@ -106,7 +106,7 @@ impl CommandSource {
     #[must_use]
     // We use it in tests
     #[allow(dead_code)]
-    pub(crate) fn dummy() -> Self {
+    pub fn dummy() -> Self {
         Self {
             output: CommandSender::Dummy,
             world: None,

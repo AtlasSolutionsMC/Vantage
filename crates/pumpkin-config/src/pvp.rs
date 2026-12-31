@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 /// Configuration for player-versus-player mechanics.
 ///
 /// Controls whether PVP is enabled, combat effects, and player protections.
-#[derive(Deserialize, Serialize, toml_spanner::Toml)]
-#[serde(default)]
+#[derive(Clone, Deserialize, Serialize, toml_spanner::Toml)]
+#[serde(default, deny_unknown_fields)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct PVPConfig {
     /// Whether PVP is enabled on the server.
