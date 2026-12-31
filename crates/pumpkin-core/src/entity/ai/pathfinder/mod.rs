@@ -3783,7 +3783,7 @@ mod tests {
                     .iter()
                     .any(|node| node.pos == BlockPos::new(4, 64, 2))
             }));
-        }
+        };
         world.level_time.lock().unwrap().world_age = 21;
         for y in 64..=66 {
             world.set_block_state(
@@ -3805,7 +3805,7 @@ mod tests {
                     .iter()
                     .any(|node| node.pos.0.x == 4 && node.pos.0.z != 2)
             );
-        }
+        };
         world.level.shutdown().await;
         Ok(())
     }

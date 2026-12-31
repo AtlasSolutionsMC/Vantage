@@ -340,7 +340,7 @@ mod tests {
             border.center_x = 8.0;
             border.center_z = 8.0;
             border.new_diameter = 4.0;
-        }
+        };
         let pos = BlockPos::new(7, 64, 8);
         chunk.set_block_absolute_y(7, 64, 8, Block::PISTON.default_state.id);
         chunk.set_block_absolute_y(8, 64, 8, Block::STONE.default_state.id);

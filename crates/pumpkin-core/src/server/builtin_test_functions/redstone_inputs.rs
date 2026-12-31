@@ -20,7 +20,14 @@ pub(super) async fn test_redstone_observer_pulse(test: GameTestContext) -> GameT
     let mut obs_props = ObserverLikeProperties::default(&Block::OBSERVER);
     obs_props.facing = Facing::North;
     obs_props.powered = false;
-    let unpowered_obs = obs_props.to_state_id(&Block::OBSERVER);
+    let unpowered_obs = test
+        .world()
+        .rotate_block_state(
+            obs_props.to_state_id(&Block::OBSERVER),
+            test.placement().rotation(),
+        )
+        .await?;
+    obs_props = ObserverLikeProperties::from_state_id(unpowered_obs);
     obs_props.powered = true;
     let powered_obs = obs_props.to_state_id(&Block::OBSERVER);
 
