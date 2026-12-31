@@ -161,6 +161,10 @@ impl EntityRegistry {
             if removed.len() <= 32 {
                 index.on_registry_remove_batch(prev_gen, prev_gen + 1, &removed);
             }
+            // The cached snapshot owns strong references. Release unloaded entities
+            // before the chunk can be reloaded, even if nobody reads the registry.
+            drop(live);
+            self.refresh_snapshot();
         }
     }
 
