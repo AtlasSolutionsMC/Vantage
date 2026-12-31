@@ -2544,12 +2544,6 @@ impl World {
             level_time.world_age
         });
         let Ok(world_age) = state else { return false };
-        if self.dimension == Dimension::OVERWORLD
-            && let Some(server) = self.server.upgrade()
-            && Arc::ptr_eq(&self.level_info, &server.level_info)
-        {
-            server.scheduled_functions.tick(&server, world_age);
-        }
         // Auto-save logic
         if world_age % 100 == 0 {
             if self.current_navigation_path_reach() > 64 {
