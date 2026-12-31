@@ -19,7 +19,7 @@ use crate::command::{
     },
     node::{CommandExecutor, CommandExecutorResult, dispatcher::CommandDispatcher},
 };
-use crate::{entity::EntityBase, world::loot};
+use crate::{block::entities::BlockEntity, entity::EntityBase, world::loot};
 use pumpkin_data::{
     data_component_impl::EquipmentSlot, item_stack::ItemStack, slot_ranges::get_slot_range,
     translation::java,
@@ -72,7 +72,7 @@ impl Kind {
                 let inventory = context
                     .world()
                     .get_block_entity(&pos)
-                    .and_then(|block| block.get_inventory())
+                    .and_then(BlockEntity::get_inventory)
                     .ok_or_else(|| {
                         const SOURCE: CommandErrorType<3> = CommandErrorType::new(
                             java::COMMANDS_ITEM_SOURCE_NOT_A_CONTAINER,
@@ -100,7 +100,7 @@ enum Accessor {
     Entity(Arc<dyn EntityBase>),
 }
 
-fn equipment(id: usize) -> Option<EquipmentSlot> {
+const fn equipment(id: usize) -> Option<EquipmentSlot> {
     Some(match id {
         98 => EquipmentSlot::MAIN_HAND,
         99 => EquipmentSlot::OFF_HAND,
@@ -178,7 +178,7 @@ impl Accessor {
 }
 
 impl Slot<'_> {
-    fn appends_nonempty(&self) -> bool {
+    const fn appends_nonempty(&self) -> bool {
         match self {
             Self::Nested(Contents::Bundle(bundle), index) => *index == bundle.items.len(),
             Self::Nested(Contents::Projectiles(items), index) => *index == items.len(),
@@ -452,7 +452,7 @@ fn invalid_slot(slots: &SlotSource, source: bool) -> CommandSyntaxError {
 
 impl Executor {
     fn source_items(
-        &self,
+        self,
         context: &CommandContext,
         modify: &impl Fn(ItemStack) -> ItemStack,
     ) -> Result<(Vec<ItemStack>, Option<TextComponent>), CommandSyntaxError> {
@@ -493,7 +493,7 @@ impl Executor {
     }
 
     fn set_items(
-        &self,
+        self,
         target: &Accessor,
         slots: &SlotSource,
         items: &[ItemStack],
@@ -579,7 +579,7 @@ impl Executor {
     }
 
     fn feedback(
-        &self,
+        self,
         context: &CommandContext,
         last: &Accessor,
         changed: i32,
@@ -670,9 +670,6 @@ impl CommandExecutor for Executor {
             }
         }
         let Some(last) = last else {
-            if !applicable {
-                return Err(invalid_slot(&target_slots, false));
-            }
             const NO_CHANGES: CommandErrorType<0> = CommandErrorType::new(
                 java::COMMANDS_ITEM_TARGET_NO_CHANGES,
                 java::COMMANDS_ITEM_TARGET_NO_CHANGES,
@@ -681,6 +678,9 @@ impl CommandExecutor for Executor {
                 java::COMMANDS_ITEM_TARGET_NO_CHANGED_KNOWN_ITEM,
                 java::COMMANDS_ITEM_TARGET_NO_CHANGED_KNOWN_ITEM,
             );
+            if !applicable {
+                return Err(invalid_slot(&target_slots, false));
+            }
             return Err(known.map_or_else(
                 || NO_CHANGES.create_without_context(),
                 |item| KNOWN.create_without_context(item),

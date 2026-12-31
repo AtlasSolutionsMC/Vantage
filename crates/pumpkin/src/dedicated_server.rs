@@ -277,9 +277,8 @@ pub async fn run(options: DedicatedServerOptions) {
         #[cfg(unix)]
         let error = std::os::unix::process::CommandExt::exec(&mut command);
         #[cfg(not(unix))]
-        let error = match command.spawn() {
-            Ok(_) => exit(0),
-            Err(error) => error,
+        let Err(error) = command.spawn() else {
+            exit(0);
         };
         tracing::error!("Failed to restart Vantage: {error}");
         exit(1);

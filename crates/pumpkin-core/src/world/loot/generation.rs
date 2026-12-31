@@ -211,7 +211,7 @@ struct Stack {
     patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
 }
 
-pub(crate) fn modify_item(
+pub fn modify_item(
     mut item: ItemStack,
     functions: &[DynamicLootFunction],
     params: &LootContextParameters<'_>,

@@ -51,6 +51,10 @@ impl CommandExecutor for TraceFunction {
             java::COMMANDS_DEBUG_FUNCTION_NORETURNRUN,
             java::COMMANDS_DEBUG_FUNCTION_NORETURNRUN,
         );
+        const FAILED: CommandErrorType<0> = CommandErrorType::new(
+            java::COMMANDS_DEBUG_FUNCTION_TRACEFAILED,
+            java::COMMANDS_DEBUG_FUNCTION_TRACEFAILED,
+        );
         if context.returning {
             return Err(RETURN.create_without_context());
         }
@@ -59,10 +63,6 @@ impl CommandExecutor for TraceFunction {
         }
         let name = FunctionArgumentType::get(context, "name")?;
         let bodies = resolve_functions(context, name)?;
-        const FAILED: CommandErrorType<0> = CommandErrorType::new(
-            java::COMMANDS_DEBUG_FUNCTION_TRACEFAILED,
-            java::COMMANDS_DEBUG_FUNCTION_TRACEFAILED,
-        );
         let filename = format!("debug/debug-trace-{}.txt", uuid::Uuid::new_v4());
         // A trace must have a writable destination before any command changes the world.
         let create = || {

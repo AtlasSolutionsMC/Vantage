@@ -1903,7 +1903,7 @@ impl Server {
         self.level_info.load().difficulty
     }
 
-    pub(crate) fn set_world_difficulty(&self, target: &World, requested: Difficulty) -> Difficulty {
+    pub(crate) fn set_world_difficulty(target: &World, requested: Difficulty) -> Difficulty {
         let difficulty = if target.level_info.load().hardcore {
             Difficulty::Hard
         } else {
@@ -1914,7 +1914,7 @@ impl Server {
         difficulty
     }
 
-    pub(crate) fn set_world_difficulty_locked(&self, target: &World, locked: bool) {
+    pub(crate) fn set_world_difficulty_locked(target: &World, locked: bool) {
         target.level_info.rcu(|current| {
             let mut info = (**current).clone();
             info.difficulty_locked = locked;
@@ -1951,7 +1951,7 @@ impl Server {
     pub fn set_difficulty(&self, difficulty: Difficulty, force_update: bool) {
         for world in self.worlds.load_full().iter() {
             if force_update || !world.level_info.load().difficulty_locked {
-                self.set_world_difficulty(world, difficulty);
+                Self::set_world_difficulty(world, difficulty);
             }
         }
     }
@@ -1959,7 +1959,7 @@ impl Server {
     /// Sets the difficulty lock status of the server and broadcasts the update to all players.
     pub fn set_difficulty_locked(&self, locked: bool) {
         for world in self.worlds.load_full().iter() {
-            self.set_world_difficulty_locked(world, locked);
+            Self::set_world_difficulty_locked(world, locked);
         }
     }
 

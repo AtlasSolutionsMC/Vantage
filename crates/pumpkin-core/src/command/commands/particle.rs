@@ -98,19 +98,19 @@ fn particle_options(particle: Particle, options: &NbtCompound) -> Option<Vec<u8>
     let mut data = Vec::new();
     match particle {
         Particle::Dust | Particle::DustColorTransition => {
+            const MIN_SCALE: f32 = 0.01;
+            const MAX_SCALE: f32 = 4.0;
             if particle == Particle::Dust {
                 data.extend(color(options.get("color")?, false)?);
             } else {
                 data.extend(color(options.get("from_color")?, false)?);
                 data.extend(color(options.get("to_color")?, false)?);
             }
-            const MIN_SCALE: f32 = 0.01;
-            const MAX_SCALE: f32 = 4.0;
             let scale = float("scale").filter(|v| (MIN_SCALE..=MAX_SCALE).contains(v))?;
             data.extend(scale.to_be_bytes());
         }
         Particle::EntityEffect | Particle::TintedLeaves | Particle::Flash => {
-            data.extend(color(options.get("color")?, true)?)
+            data.extend(color(options.get("color")?, true)?);
         }
         Particle::Effect | Particle::InstantEffect | Particle::DragonBreath => {
             if particle != Particle::DragonBreath {

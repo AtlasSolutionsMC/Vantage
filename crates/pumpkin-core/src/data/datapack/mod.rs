@@ -3217,7 +3217,7 @@ mod tests {
                     .ok(),
                 Some(1)
             );
-        }
+        };
         server.shutdown().await;
     }
 
@@ -3244,7 +3244,7 @@ mod tests {
                 }
             }
             server.shutdown().await;
-        }
+        };
         let server = test_server(dir.path()).await;
         assert_eq!(server.scheduled_functions.get_event_ids(), ["#test:tag"]);
         assert_eq!(
@@ -3271,8 +3271,8 @@ mod tests {
             functions.insert(
                 "test:second".into(),
                 vec!["data modify storage test:out done set value 1".into()].into(),
-            );
-        }
+            )
+        };
         let source = crate::command::CommandSender::Console
             .into_source(&server)
             .with_silent();

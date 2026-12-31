@@ -150,8 +150,9 @@ impl CommandExecutor for ClearExecutor {
             + remove_legacy(context, &function_name);
 
         if count == 0 {
-            return Err(ERROR_CANT_REMOVE
-                .create_without_context(TextComponent::text(function_name.to_string())));
+            return Err(
+                ERROR_CANT_REMOVE.create_without_context(TextComponent::text(function_name))
+            );
         }
 
         context.source.send_feedback(
@@ -160,7 +161,7 @@ impl CommandExecutor for ClearExecutor {
                 translation::java::COMMANDS_SCHEDULE_CLEARED_SUCCESS,
                 [
                     TextComponent::text(count.to_string()),
-                    TextComponent::text(function_name.to_string()),
+                    TextComponent::text(function_name),
                 ],
             ),
             true,

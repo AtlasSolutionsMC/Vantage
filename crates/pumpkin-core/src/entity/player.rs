@@ -12020,10 +12020,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the regression follows inventory rules and events through death and respawn"
+    )]
     async fn death_inventory_respects_rules_events_and_respawn()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
-            entity::ai::test_support, plugin::api::events::entity::entity_death::PlayerDeathEvent,
+            entity::{ai::test_support, experience_orb::ExperienceOrbEntity},
+            plugin::api::events::entity::entity_death::PlayerDeathEvent,
         };
         use pumpkin_data::{
             damage::DamageType, dimension::Dimension, enchantment::Enchantment, item::Item,
@@ -12188,8 +12193,8 @@ mod tests {
                 .filter_map(|entity| {
                     entity
                         .cast_any()
-                        .downcast_ref::<crate::entity::experience_orb::ExperienceOrbEntity>()
-                        .map(|orb| orb.experience_amount())
+                        .downcast_ref::<ExperienceOrbEntity>()
+                        .map(ExperienceOrbEntity::experience_amount)
                 })
                 .sum::<u32>()
         };

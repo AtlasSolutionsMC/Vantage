@@ -42,7 +42,7 @@ struct RegionHistory {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct TickTotals {
+pub struct TickTotals {
     pub ticks: u64,
     pub busy: Duration,
 }

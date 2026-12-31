@@ -103,7 +103,7 @@ impl Contents {
         }
     }
 
-    fn can_grow(&self) -> bool {
+    const fn can_grow(&self) -> bool {
         const MAX_PROJECTILES: usize = 1024;
         match self {
             Self::Container(items) => items.len() < ContainerImpl::MAX_SIZE,

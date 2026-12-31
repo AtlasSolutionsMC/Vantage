@@ -727,6 +727,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the regression exercises custom spawn rules across light and difficulty changes"
+    )]
     async fn custom_spawner_rules_override_placement_but_respect_light_and_peaceful()
     -> Result<(), Box<dyn std::error::Error>> {
         let folder = tempfile::tempdir()?;

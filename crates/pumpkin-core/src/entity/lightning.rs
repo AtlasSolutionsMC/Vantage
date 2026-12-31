@@ -15,6 +15,7 @@ use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 
 use crate::block::blocks::fire::FireBlockBase;
+use crate::entity::living::LivingEntity;
 use crate::entity::player::Player;
 use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::entity::{Entity, EntityBase};
@@ -45,7 +46,7 @@ impl LightningBoltEntity {
             base.entity_id != self.entity.entity_id
                 && target
                     .get_living_entity()
-                    .map_or_else(|| base.is_alive(), |living| living.is_alive())
+                    .map_or_else(|| base.is_alive(), LivingEntity::is_alive)
         });
         entities
     }
@@ -59,7 +60,7 @@ impl LightningBoltEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             bystanders.retain(|target| !hit.contains(&target.get_entity().entity_id));
-        }
+        };
         for player in self.entity.world.load().players.load().iter() {
             let distance = player.position().squared_distance_to_vec(&pos).sqrt();
             if distance >= 256.0 {
@@ -70,7 +71,7 @@ impl LightningBoltEntity {
                     bystander_type,
                     blocks_set_on_fire: self.get_blocks_set_on_fire(),
                     distance,
-                })
+                });
             };
             if bystanders.is_empty() {
                 trigger(None);

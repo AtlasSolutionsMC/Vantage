@@ -1622,6 +1622,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the regression checks spawn cancellation, retries and source chunk accounting"
+    )]
     async fn natural_spawns_respect_cancellation_and_charge_the_source_chunk()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::ai::test_support::{java_sound_recipient, server};

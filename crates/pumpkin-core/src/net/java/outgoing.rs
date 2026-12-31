@@ -269,6 +269,17 @@ struct FramePacket {
 }
 
 impl FramePacket {
+    fn normal(data: Bytes) -> Self {
+        Self {
+            reserved: data.len(),
+            data,
+            group: PacketGroup::Single,
+            transform: None,
+            completion: None,
+            chunk_batch: None,
+        }
+    }
+
     fn payloads(&self) -> &[Bytes] {
         match &self.group {
             PacketGroup::Batch(batch) => batch,
@@ -459,14 +470,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
                 .into_iter()
                 .chain(data)
                 .chain(extras)
-                .map(|data| FramePacket {
-                    reserved: data.len(),
-                    data,
-                    group: PacketGroup::Single,
-                    transform: None,
-                    completion: None,
-                    chunk_batch: None,
-                }),
+                .map(FramePacket::normal),
         );
         return Some(());
     }
@@ -483,19 +487,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         return Some(());
     }
     decrement_pending_bytes(&ctx.pending_bytes, packet.reserved.saturating_sub(len));
-    let mut append = |data: Bytes| {
-        ready.push_back(FramePacket {
-            reserved: data.len(),
-            data,
-            group: PacketGroup::Single,
-            transform: None,
-            completion: None,
-            chunk_batch: None,
-        });
-    };
-    for data in prefix {
-        append(data);
-    }
+    ready.extend(prefix.into_iter().map(FramePacket::normal));
     if let Some(data) = data {
         packet.reserved = data.len();
         packet.data = data;
@@ -525,17 +517,10 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         complete_dropped(packet.completion);
     }
     for data in extras {
-        let Some(reserved) = reserve(data.len(), ctx) else {
+        if reserve(data.len(), ctx).is_none() {
             break;
-        };
-        ready.push_back(FramePacket {
-            reserved,
-            data,
-            group: PacketGroup::Single,
-            transform: None,
-            completion: None,
-            chunk_batch: None,
-        });
+        }
+        ready.push_back(FramePacket::normal(data));
     }
     Some(())
 }

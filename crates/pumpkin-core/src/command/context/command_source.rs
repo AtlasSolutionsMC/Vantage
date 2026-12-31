@@ -104,9 +104,7 @@ impl CommandSource {
     /// a server or a world. If there is attempt to fetch the server or a world from
     /// the returned source, there will be a panic!
     #[must_use]
-    // We use it in tests
-    #[allow(dead_code)]
-    pub(crate) fn dummy() -> Self {
+    pub fn dummy() -> Self {
         Self {
             output: CommandSender::Dummy,
             world: None,

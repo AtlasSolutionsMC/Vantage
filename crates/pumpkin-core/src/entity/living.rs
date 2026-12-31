@@ -42,6 +42,7 @@ use pumpkin_data::AttributeModifierSlot;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::block_properties::{LadderLikeProperties, OakTrapdoorLikeProperties};
 use pumpkin_data::data_component_impl::Operation;
+use pumpkin_data::data_component_impl::SwingAnimationImpl;
 use pumpkin_data::data_component_impl::food::{ConsumableImpl, ConsumeAnimation, ConsumeEffect};
 use pumpkin_data::data_component_impl::{
     AttributeModifiersImpl, BlocksAttacksImpl, DeathProtectionImpl, EnchantmentsImpl,
@@ -2425,11 +2426,11 @@ impl LivingEntity {
     }
 
     pub fn swing_hand(&self) {
-        self.swing_animation(false, Default::default());
+        self.swing_animation(false, SwingAnimationImpl::default());
     }
 
     pub fn swing_off_hand(&self) {
-        self.swing_animation(true, Default::default());
+        self.swing_animation(true, SwingAnimationImpl::default());
     }
 
     pub(crate) fn swing_animation(
