@@ -135,6 +135,7 @@ pub async fn verify_grimac_heavily(harness: &TestServerHarness) {
                 cursor_name: String::new(),
                 cursor_count: 0,
                 hotbar_button: -1,
+                ..Default::default()
             }),
         )
         .await;
@@ -180,6 +181,7 @@ pub async fn verify_grimac_heavily(harness: &TestServerHarness) {
                 block_z: 0,
                 exp: 0,
                 drop: true,
+                ..Default::default()
             }),
         )
         .await;
@@ -197,6 +199,9 @@ pub async fn verify_grimac_heavily(harness: &TestServerHarness) {
                 block_y: 64,
                 block_z: 0,
                 can_build: true,
+                clicked_x: 4,
+                clicked_y: 63,
+                ..Default::default()
             }),
         )
         .await;

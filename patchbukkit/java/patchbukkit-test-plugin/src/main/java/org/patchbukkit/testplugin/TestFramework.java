@@ -34,11 +34,7 @@ public final class TestFramework {
     public List<TestResult> runAll() {
         List<TestResult> results = new ArrayList<>();
         for (Object suite : suites) {
-            for (TestResult r : runSuite(suite)) {
-                if (r.category() != TestCategory.PLAYER_BRIDGE) {
-                    results.add(r);
-                }
-            }
+            results.addAll(runSuite(suite));
         }
         return results;
     }
@@ -67,7 +63,7 @@ public final class TestFramework {
         List<TestResult> results = new ArrayList<>();
         for (Method method : suite.getClass().getDeclaredMethods()) {
             ConformanceTest ann = method.getAnnotation(ConformanceTest.class);
-            if (ann != null) {
+            if (ann != null && ann.category() != TestCategory.PLAYER_BRIDGE) {
                 results.add(runTest(suite, method, ann));
             }
         }

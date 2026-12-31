@@ -60,6 +60,7 @@ pub async fn verify_auraskills_heavily(harness: &TestServerHarness) {
                     block_z: 0,
                     exp: 2,
                     drop: true,
+                    ..Default::default()
                 }),
             )
             .await;

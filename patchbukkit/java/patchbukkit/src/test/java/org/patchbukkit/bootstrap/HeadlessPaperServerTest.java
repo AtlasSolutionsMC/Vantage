@@ -217,6 +217,27 @@ public class HeadlessPaperServerTest {
     }
 
     @Test
+    void bukkitDependencyCannotSupplyAPaperBootstrapper() throws Exception {
+        Path dependent = root.resolve("needs-bootstrap.jar");
+        writePluginJar(dependent, "paper-plugin.yml", """
+            name: NeedsBootstrap
+            version: '1.0'
+            main: testplugins.NeedsBootstrap
+            api-version: '1.21'
+            folia-supported: true
+            bootstrapper: testplugins.Bootstrap
+            dependencies:
+              bootstrap:
+                ZzCore:
+                  required: true
+            """, "testplugins.NeedsBootstrap");
+        assertNotNull(Bukkit.getPluginManager().getPlugin("ZzCore"));
+        assertFalse(HeadlessPaperServer.shouldSkipPluginJar(dependent));
+        assertThrows(org.bukkit.plugin.InvalidPluginException.class, () -> Bukkit.getPluginManager().loadPlugin(dependent.toFile()));
+        assertFalse(PLUGIN_LIFECYCLE_LOG.contains("init:testplugins.NeedsBootstrap"));
+    }
+
+    @Test
     void bootCreatesRealCraftServer() {
         assertNotNull(server);
         assertInstanceOf(CraftServer.class, server.server);
@@ -930,6 +951,136 @@ public class HeadlessPaperServerTest {
             org.bukkit.event.inventory.InventoryType.CRAFTING,
             player.getOpenInventory().getTopInventory().getType()
         );
+    }
+
+    @Test
+    void clickSnapshotsCannotReturnItemsWhenPaperRemovesThePlayer() throws Exception {
+        var uuid = java.util.UUID.randomUUID();
+        var manager = VirtualChannelManager.getInstance();
+        var handle = manager.getOrCreateServerPlayer(uuid, "MenuTransfer", 4243);
+        var player = handle.getBukkitEntity();
+        var listener = new org.bukkit.event.Listener() {};
+        var observed = new java.util.ArrayList<ItemStack>();
+        var prepares = new java.util.concurrent.atomic.AtomicInteger();
+        Bukkit.getPluginManager().registerEvent(org.bukkit.event.inventory.PrepareItemCraftEvent.class,
+            listener, org.bukkit.event.EventPriority.NORMAL, (ignored, event) -> {
+                if (((org.bukkit.event.inventory.PrepareItemCraftEvent) event).getView().getPlayer() == player) {
+                    prepares.incrementAndGet();
+                }
+            }, Bukkit.getPluginManager().getPlugin("ZzCore"));
+        Bukkit.getPluginManager().registerEvent(org.bukkit.event.inventory.InventoryClickEvent.class,
+            listener, org.bukkit.event.EventPriority.NORMAL, (ignored, event) -> {
+                var click = (org.bukkit.event.inventory.InventoryClickEvent) event;
+                if (click.getWhoClicked() != player) return;
+                observed.add(click.getCursor().clone());
+                observed.add(click.getCurrentItem().clone());
+                click.setCursor(new ItemStack(Material.DIAMOND, 3));
+                click.setCurrentItem(new ItemStack(Material.STONE, 2));
+                click.setCancelled(true);
+                // A listener can re-enter the removal path before the response is serialized.
+                handle.inventoryMenu.removed(handle);
+                observed.add(click.getCursor().clone());
+                observed.add(click.getCurrentItem().clone());
+            }, Bukkit.getPluginManager().getPlugin("ZzCore"));
+        try {
+            var click = patchbukkit.events.InventoryClickEvent.newBuilder()
+                .setPlayerUuid(patchbukkit.common.UUID.newBuilder().setValue(uuid.toString()))
+                .setClickType("Left").setRawSlot(1).setSlot(1)
+                .setCursor(patchbukkit.itemstack.ItemStack.newBuilder().setType("minecraft:oak_planks").setAmount(4))
+                .setClickedItem(patchbukkit.itemstack.ItemStack.newBuilder().setType("minecraft:oak_log").setAmount(1));
+            var response = patchbukkit.events.FireEventResponse.parseFrom(
+                org.patchbukkit.events.PatchBukkitEventFactory.fireEventFromBytes(
+                    patchbukkit.events.Event.newBuilder().setInventoryClick(click).build().toByteArray(), ""));
+            assertEquals(List.of(new ItemStack(Material.OAK_PLANKS, 4), new ItemStack(Material.OAK_LOG),
+                new ItemStack(Material.DIAMOND, 3), new ItemStack(Material.STONE, 2)), observed);
+            assertTrue(response.getCancelled());
+            assertEquals("minecraft:diamond", response.getData().getInventoryClick().getCursor().getType());
+            assertEquals(3, response.getData().getInventoryClick().getCursor().getAmount());
+            assertEquals("minecraft:stone", response.getData().getInventoryClick().getClickedItem().getType());
+            assertEquals(2, response.getData().getInventoryClick().getClickedItem().getAmount());
+            var craft = assertInstanceOf(org.bukkit.event.inventory.CraftItemEvent.class,
+                org.patchbukkit.events.PatchBukkitEventFactory.createEvent(patchbukkit.events.Event.newBuilder()
+                    .setInventoryClick(click.setRawSlot(0).setSlot(0).setRecipeId("minecraft:oak_planks")
+                        .setClickedItem(patchbukkit.itemstack.ItemStack.newBuilder()
+                            .setType("minecraft:oak_planks").setAmount(4)))
+                    .build()));
+            assertEquals(Material.OAK_PLANKS, craft.getCurrentItem().getType());
+            assertSame(player.getOpenInventory().getTopInventory(), craft.getInventory());
+            assertEquals(0, prepares.get(), "Importing a Rust snapshot must not run Paper crafting");
+            // Player.remove(CHANGED_DIMENSION) calls this even when there is no custom GUI.
+            handle.inventoryMenu.removed(handle);
+            assertFalse(player.getInventory().contains(Material.OAK_PLANKS));
+            assertFalse(player.getInventory().contains(Material.OAK_LOG));
+            assertTrue(player.getInventory().isEmpty(), "Paper removal must not return callback-only items");
+        } finally {
+            org.bukkit.event.HandlerList.unregisterAll(listener);
+            manager.removePlayer(uuid);
+        }
+    }
+
+    @Test
+    void nestedClickViewsSurviveCustomMenuCloseAndListenerFailure() throws Exception {
+        var uuid = java.util.UUID.randomUUID();
+        var manager = VirtualChannelManager.getInstance();
+        var handle = manager.getOrCreateServerPlayer(uuid, "NestedMenu", 4244);
+        var player = handle.getBukkitEntity();
+        var gui = Bukkit.createInventory(null, 27, Component.text("Nested Menu"));
+        gui.setItem(13, new ItemStack(Material.DIAMOND, 3));
+        player.openInventory(gui);
+        var menu = handle.containerMenu;
+        var listener = new org.bukkit.event.Listener() {};
+        var observed = new java.util.ArrayList<ItemStack>();
+        var nestedResponse = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        var click = patchbukkit.events.InventoryClickEvent.newBuilder()
+            .setPlayerUuid(patchbukkit.common.UUID.newBuilder().setValue(uuid.toString()))
+            .setClickType("Left").setRawSlot(13).setSlot(13)
+            .setCursor(patchbukkit.itemstack.ItemStack.newBuilder().setType("minecraft:iron_ingot").setAmount(2))
+            .setClickedItem(patchbukkit.itemstack.ItemStack.newBuilder().setType("minecraft:oak_planks").setAmount(4))
+            .build();
+        Bukkit.getPluginManager().registerEvent(org.bukkit.event.inventory.InventoryClickEvent.class,
+            listener, org.bukkit.event.EventPriority.NORMAL, (ignored, event) -> {
+                var current = (org.bukkit.event.inventory.InventoryClickEvent) event;
+                if (current.getWhoClicked() != player) return;
+                current.setCancelled(true);
+                if (current.getCurrentItem().getType() == Material.OAK_LOG) {
+                    current.getView().setItem(13, new ItemStack(Material.DIRT, 6));
+                    current.getView().setCursor(new ItemStack(Material.REDSTONE, 7));
+                    player.closeInventory();
+                    return;
+                }
+                current.setCurrentItem(new ItemStack(Material.STONE, 2));
+                current.setCursor(new ItemStack(Material.GOLD_INGOT, 3));
+                nestedResponse.set(org.patchbukkit.events.PatchBukkitEventFactory.fireEventFromBytes(
+                    patchbukkit.events.Event.newBuilder().setInventoryClick(click.toBuilder()
+                        .setClickedItem(patchbukkit.itemstack.ItemStack.newBuilder()
+                            .setType("minecraft:oak_log").setAmount(1))).build().toByteArray(), ""));
+                observed.add(current.getCurrentItem().clone());
+                observed.add(current.getCursor().clone());
+                throw new IllegalStateException("Expected click listener failure");
+            }, Bukkit.getPluginManager().getPlugin("ZzCore"));
+        try {
+            var response = patchbukkit.events.FireEventResponse.parseFrom(
+                org.patchbukkit.events.PatchBukkitEventFactory.fireEventFromBytes(
+                    patchbukkit.events.Event.newBuilder().setInventoryClick(click).build().toByteArray(), ""));
+            assertEquals(List.of(new ItemStack(Material.STONE, 2), new ItemStack(Material.GOLD_INGOT, 3)), observed);
+            assertTrue(response.getCancelled());
+            assertEquals("minecraft:stone", response.getData().getInventoryClick().getClickedItem().getType());
+            assertEquals("minecraft:gold_ingot", response.getData().getInventoryClick().getCursor().getType());
+            var nested = patchbukkit.events.FireEventResponse.parseFrom(nestedResponse.get());
+            assertTrue(nested.getCancelled());
+            assertEquals("minecraft:dirt", nested.getData().getInventoryClick().getClickedItem().getType());
+            assertEquals(6, nested.getData().getInventoryClick().getClickedItem().getAmount());
+            assertEquals("minecraft:redstone", nested.getData().getInventoryClick().getCursor().getType());
+            assertEquals(7, nested.getData().getInventoryClick().getCursor().getAmount());
+            assertEquals(new ItemStack(Material.DIAMOND, 3), gui.getItem(13));
+            assertTrue(menu.getCarried().isEmpty());
+            assertSame(handle.inventoryMenu, handle.containerMenu);
+            handle.inventoryMenu.removed(handle);
+            assertTrue(player.getInventory().isEmpty());
+        } finally {
+            org.bukkit.event.HandlerList.unregisterAll(listener);
+            manager.removePlayer(uuid);
+        }
     }
 
     @Test

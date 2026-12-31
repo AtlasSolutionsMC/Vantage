@@ -9,10 +9,10 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId, translation};
 use pumpkin_nbt::compound::NbtCompound;
-use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
+use pumpkin_util::{GameMode, Hand};
 use pumpkin_world::world::BlockFlags;
 
 use crate::block::blocks::command::CommandBlock;
@@ -182,7 +182,6 @@ impl BlockRegistry {
         })
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn place_block(
         &self,
         player: &Arc<Player>,
@@ -190,6 +189,26 @@ impl BlockRegistry {
         server: &Arc<Server>,
         place_context: &BlockPlaceContext,
         held_stack: &ItemStack,
+    ) -> Result<Option<(BlockPos, BlockStateId)>, BlockPlacingError> {
+        self.place_block_with_hand(
+            player,
+            placed_block,
+            server,
+            place_context,
+            held_stack,
+            Hand::Right,
+        )
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(crate) fn place_block_with_hand(
+        &self,
+        player: &Arc<Player>,
+        placed_block: &'static Block,
+        server: &Arc<Server>,
+        place_context: &BlockPlaceContext,
+        held_stack: &ItemStack,
+        hand: Hand,
     ) -> Result<Option<(BlockPos, BlockStateId)>, BlockPlacingError> {
         let entity = &player.get_entity();
         let location = place_context.clicked_pos;
@@ -288,6 +307,9 @@ impl BlockRegistry {
             buildable,
             player: player.clone(),
             block: clicked_block,
+            block_pos: final_block_pos,
+            state_id: new_state,
+            hand,
             cancelled: false,
         };
         can_build_event = server.plugin_manager.fire_blocking(server, can_build_event);
@@ -295,18 +317,6 @@ impl BlockRegistry {
             || !can_build_event.buildable
             || !Arc::ptr_eq(&player.world(), &world)
         {
-            return Ok(None);
-        }
-
-        let mut event = BlockPlaceEvent::new(
-            player.clone(),
-            placed_block,
-            clicked_block,
-            final_block_pos,
-            true,
-        );
-        event = server.plugin_manager.fire_blocking(server, event);
-        if event.cancelled || !Arc::ptr_eq(&player.world(), &world) {
             return Ok(None);
         }
 
@@ -321,6 +331,21 @@ impl BlockRegistry {
                         .unwrap_or(new_state);
                 }
             }
+        }
+
+        let event = BlockPlaceEvent::new(
+            player.clone(),
+            placed_block,
+            clicked_block,
+            final_block_pos,
+            clicked_block_pos,
+            new_state,
+            hand,
+            held_stack.clone(),
+        );
+        let event = server.plugin_manager.fire_blocking(server, event);
+        if event.cancelled || !event.can_build || !Arc::ptr_eq(&player.world(), &world) {
+            return Ok(None);
         }
 
         // A placement callback may have replaced the validated target, even with the same block.

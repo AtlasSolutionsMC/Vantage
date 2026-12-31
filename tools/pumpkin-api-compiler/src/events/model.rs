@@ -150,7 +150,8 @@ impl<'a> ResolvedEvent<'a> {
         if !matches!(self.core.writeback, Writeback::Replace | Writeback::Only(_)) {
             return Err(format!("{name}: extensions need writable events"));
         }
-        let field = self.wire_field(name, ty, conversion, sources);
+        let mut field = self.wire_field(name, ty, conversion, sources);
+        field.writable = true;
         match self.extensions.iter_mut().find(|e| e.name == extension) {
             Some(group) => group.fields.push(field),
             None => self.extensions.push(Extension {

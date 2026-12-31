@@ -102,6 +102,7 @@ pub async fn verify_worldguard_heavily(harness: &TestServerHarness) {
                 block_z: 2,
                 exp: 0,
                 drop: true,
+                ..Default::default()
             }),
         )
         .await;
@@ -119,6 +120,10 @@ pub async fn verify_worldguard_heavily(harness: &TestServerHarness) {
                 block_y: 65,
                 block_z: 2,
                 can_build: true,
+                clicked_x: 2,
+                clicked_y: 64,
+                clicked_z: 2,
+                ..Default::default()
             }),
         )
         .await;

@@ -8,3 +8,7 @@ commands:
   pbtest:
     description: Run PatchBukkit conformance tests
     usage: /pbtest [category|all]
+    permission: patchbukkittest.run
+permissions:
+  patchbukkittest.run:
+    default: op

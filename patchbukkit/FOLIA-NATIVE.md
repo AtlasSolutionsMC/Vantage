@@ -1,93 +1,90 @@
-# Folia-Native Plugin Scheduling — Design
+# Folia-native plugin scheduling
 
-Goal: run Folia-scheduler plugin tasks on Vantage's native parallel tick
-(entity islands) instead of the headless Paper main-thread heartbeat,
-so `folia-supported` plugins get region-parallel execution.
+Rust owns world state and task dispatch. The embedded JVM loads admitted
+Java plugins and retains their callbacks; it is not a second authoritative
+Minecraft world. The current Paper development bundle is
+`26.4.1.build.81-alpha`, with Java 25 required.
 
-## Current state (verified on Ubuntu, 2026-12-22)
+## Admission is mandatory
 
-- PatchBukkit is vendored in `patchbukkit/` and runs a headless Paper
-  26.3 server inside an embedded JVM (Java 25+ required).
-- `require-folia-support = true` (default) skips jars that do not
-  declare `folia-supported: true` in `plugin.yml`/`paper-plugin.yml`.
-- All four Folia schedulers already execute correctly in compat mode:
-  `AsyncScheduler`, `GlobalRegionScheduler`, `RegionScheduler`
-  (`run`/`runDelayed`), `EntityScheduler` — conformance tests in
-  `patchbukkit/java/patchbukkit-test-plugin/.../FoliaSchedulerTests.java`
-  pass 5/5. They run serialized on the JVM worker thread.
-- Plugin **event handlers already run natively in parallel**:
-  `fire_event_direct` attaches the calling OS thread to the JVM and
-  fires the Bukkit event in place. During `World::tick` island
-  `par_iter`, entity events reach plugins on rayon worker threads.
+Every Java plugin, including dependencies and test plugins, must declare
+the top-level YAML boolean `folia-supported: true` in the descriptor used
+by Paper. Invalid or conflicting descriptors are rejected before plugin
+initialization. A string such as `"true"` does not satisfy the policy.
 
-## Architecture constraint
+The old `require-folia-support = false` setting is ignored with a warning.
+Neither the compatibility path nor the native path may bypass admission.
+Declaring Folia support is a load prerequisite, not proof that a plugin's
+APIs or threading assumptions are supported.
 
-The embedded JVM is thread-safe for *attached* threads (JNI
-`AttachCurrentThread`), but Paper/CraftBukkit internals were written
-for a single main thread. Folia plugins are written assuming region
-confinement, so confined parallel execution is API-legal; unconfined
-shared-state access remains the plugin's responsibility, exactly as
-on real Folia.
+## Opt-in native dispatch
 
-## Proposed design: region tasks inside island ticks
+Native scheduling is experimental and disabled by default. The JVM system
+property `patchbukkit.folia-native-region-tasks=true` selects the native
+bridge at startup. Removing that property restores compatibility scheduling
+without relaxing Folia-only admission.
 
 ```
-Plugin calls RegionScheduler.run(plugin, location, task)
-        │
-        ▼  (Java, patched FoliaRegionScheduler bridge)
-JNI export: schedule_region_task(world, region_key, delay_ticks, task_id)
-        │
-        ▼  (patchbukkit rust)
-RegionTaskQueue { world -> BTreeMap<region, VecDeque<Task>> }
-        │
-        ▼  (Vantage core hook, see "Open work")
-During World::tick island par_iter:
-  for each island:
-      regions = regions intersecting island AABB
-      drain RegionTaskQueue[regions] on this rayon thread
-      → JNI attach → execute Java task in place
-        │
-        ▼
-Task runs on the island's rayon worker = native parallel execution
+Java Folia scheduler API
+  -> FoliaTasks / FoliaSchedulers
+  -> scheduler.proto and JNI
+  -> pumpkin:plugin@0.2.1 scheduler imports
+  -> Rust task owner and current region route
+  -> JVM callback
+  -> completion, cancellation or terminal retirement
 ```
 
-Region mapping: adopt Folia-style fixed regions (e.g. 8×8 chunk
-regions per world). Each island computes its AABB from member entity
-positions; tasks for regions inside that AABB drain on that island's
-thread. Islands without region tasks cost one hashmap lookup.
+The bridge carries task and plugin-generation identifiers. Java retains
+callback references until their lifecycle ends. Dispatch must not hold a
+callback-table lock while executing plugin code.
 
-EntityScheduler maps the same way keyed by entity → its island.
-GlobalRegionScheduler/AsyncScheduler stay on existing paths
-(global tick / JVM async pool) — they are not region-confined by
-contract.
+## Ownership and execution boundaries
 
-## Open work (phases)
+Ownership checks use Vantage Core's active invocation, world identity and
+current region route. A fixed chunk grid or an entity's old position is not
+authorization to mutate world state. Entity tasks identify a live entity
+with its UUID and runtime ID and must follow ownership changes or retire.
 
-1. **Proto/FFI**: add `RegionTaskRequest`/`RegionTaskResponse` to
-   `patchbukkit/proto` and a JNI export for scheduling/cancelling.
-2. **Java bridge**: patch `FoliaRegionScheduler`/`EntityScheduler`
-   (BridgePatcher already rewrites Paper classes) to enqueue into the
-   new FFI instead of Paper's internal queues.
-3. **Vantage core hook**: expose a plugin-facing "region task drain"
-   point inside the island `par_iter` section of `World::tick`
-   (`crates/pumpkin-core/src/world/mod.rs` ~line 2740). Plugins
-   cannot reach this today — it needs a WIT/native API addition.
-4. **Region partitioning**: fixed region grid per world + island→AABB
-   computation (island member positions are available at partition
-   time in `entity_islands::partition`).
-5. **Confinement checks (optional)**: warn/reject world access from a
-   thread whose region doesn't own the target — mirrors Folia's
-   `IllegalStateException` behavior.
-6. **Tests**: extend `FoliaSchedulerTests` with parallelism proof
-   (two regions' tasks overlap in time) and ordering tests.
+The v0.2 scheduler interface exposes `schedule-owned-task`,
+`cancel-owned-task`, `owns-chunks` and `owns-entity`. The frozen v0.1
+interface is unchanged. Inclusive chunk-rectangle queries must cover every
+chunk, not only their corners.
 
-## Risks
+- Global callbacks follow the Rust global tick. Global ownership does not
+  grant permission to write arbitrary regions.
+- Region callbacks resolve their target through Core. Read-only parallel
+  dispatch is distinct from permission to write in parallel.
+- Entity callbacks must not outlive their target or run again for a reused
+  entity identity.
+- Async callbacks use real time, not tick time, and have no region-write
+  authority merely because they came from a scheduler.
 
-- CraftBukkit shared state (world maps, entity lists, scheduler
-  internals) is not thread-safe; confined access is required. Real
-  Folia solves this with regionized internals — we approximate with
-  island confinement + Paper's own Folia-aware code paths.
-- Task timing: region tasks must fire once per tick in a stable
-  order; drain must be deterministic per island.
-- JNI attach/detach cost per rayon thread is paid once
-  (`ensure_thread_attached` caches attachment).
+The existing plugin tick barriers remain in place while these paths are
+being validated. Do not weaken them to make a concurrency test pass.
+Paper/CraftBukkit internals are not automatically region-safe because a
+plugin declares Folia support.
+
+## Verification and release gate
+
+Record three independent results for each plugin and API:
+
+1. The original plugin JAR passed admission.
+2. The particular method and overload passed a behavioral test.
+3. A Java-to-Rust-to-Java trace proved native dispatch for that test.
+
+Tests must cover task state, callback exceptions, cancel-during-run,
+plugin disable/re-enable, retirement, world unload and shutdown. Compare
+scheduler contracts with a versioned Folia reference; record version gaps
+instead of treating a different protocol version as equivalent.
+
+Before enabling parallel writes or changing defaults, verify independent
+regions can overlap while the same owner cannot write concurrently. Run
+join/rejoin, teleport, chunk delivery and inventory checks with a client.
+Measure matching baseline and native workloads at least three times,
+including tick/callback latency percentiles, JNI traffic, CPU, memory, GC
+and references or tasks retained after unload.
+
+Keep native scheduling opt-in if there is an ownership violation,
+deadlock, duplicate or missing callback, item duplication, missing chunk,
+or admission bypass. A passing build or a plugin reaching `onEnable` is
+not a release decision.

@@ -5,6 +5,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -42,6 +47,7 @@ import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Entity;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.InventoryView;
 import org.patchbukkit.bridge.BridgeUtils;
 import org.patchbukkit.bridge.NativeFastPathFfi;
 import patchbukkit.bridge.NativeBridgeFfi;
@@ -98,33 +104,14 @@ public final class InventoryBridge {
                 ))
             );
 
-            // 3. Hook CraftInventoryPlayer equipment (single-slot) and bulk setters
+            // Armor and bulk setters already delegate to the canonical slot setters.
             BridgePatcher.register(CraftInventoryPlayer.class, "InventoryBridge", builder -> builder
-                .visit(Advice.to(OnSetHelmetAdvice.class).on(
-                    ElementMatchers.named("setHelmet").and(ElementMatchers.takesArguments(org.bukkit.inventory.ItemStack.class))
-                ))
-                .visit(Advice.to(OnSetChestplateAdvice.class).on(
-                    ElementMatchers.named("setChestplate").and(ElementMatchers.takesArguments(org.bukkit.inventory.ItemStack.class))
-                ))
-                .visit(Advice.to(OnSetLeggingsAdvice.class).on(
-                    ElementMatchers.named("setLeggings").and(ElementMatchers.takesArguments(org.bukkit.inventory.ItemStack.class))
-                ))
-                .visit(Advice.to(OnSetBootsAdvice.class).on(
-                    ElementMatchers.named("setBoots").and(ElementMatchers.takesArguments(org.bukkit.inventory.ItemStack.class))
-                ))
                 .visit(Advice.to(OnSetOffHandAdvice.class).on(
                     ElementMatchers.named("setItemInOffHand").and(ElementMatchers.takesArguments(org.bukkit.inventory.ItemStack.class))
                 ))
                 .visit(Advice.to(OnSetEquipmentSlotAdvice.class).on(
-                    ElementMatchers.named("setItem").and(
-                        ElementMatchers.takesArgument(0, org.bukkit.inventory.EquipmentSlot.class)
-                            .and(ElementMatchers.takesArgument(1, org.bukkit.inventory.ItemStack.class))
-                    )
-                ))
-                .visit(Advice.to(OnCraftInventoryPlayerBulkAdvice.class).on(
-                    ElementMatchers.named("setStorageContents")
-                        .or(ElementMatchers.named("setArmorContents"))
-                        .or(ElementMatchers.named("setExtraContents"))
+                    ElementMatchers.named("setItem").and(ElementMatchers.takesArguments(
+                        org.bukkit.inventory.EquipmentSlot.class, org.bukkit.inventory.ItemStack.class))
                 ))
             );
 
@@ -324,6 +311,7 @@ public final class InventoryBridge {
     }
 
     public static void syncFromPumpkin(CraftHumanEntity human) {
+        FoliaTasks.requireMirrorAccess();
         if (human == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         net.minecraft.world.entity.player.Player player = human.getHandle();
         if (player == null) return;
@@ -368,7 +356,65 @@ public final class InventoryBridge {
         }
     }
 
+    public static InventoryView createClickView(InventoryView view, patchbukkit.events.InventoryClickEvent click) {
+        var interfaces = new LinkedHashSet<Class<?>>();
+        interfaces.add(InventoryView.class);
+        for (Class<?> type = view.getClass(); type != null; type = type.getSuperclass()) {
+            interfaces.addAll(List.of(type.getInterfaces()));
+        }
+        return (InventoryView) Proxy.newProxyInstance(view.getClass().getClassLoader(),
+            interfaces.toArray(Class<?>[]::new), new ClickSnapshot(view, click));
+    }
+
+    // Menu removal can re-enter during a listener. Rust-owned items must never enter that menu.
+    private static final class ClickSnapshot implements InvocationHandler {
+        private final InventoryView view;
+        private final int rawSlot;
+        private org.bukkit.inventory.ItemStack currentItem;
+        private org.bukkit.inventory.ItemStack cursor;
+
+        private ClickSnapshot(InventoryView view, patchbukkit.events.InventoryClickEvent click) {
+            this.view = view;
+            rawSlot = click.getRawSlot();
+            currentItem = click.hasClickedItem()
+                ? CraftItemStack.asBukkitCopy(protoToNms(click.getClickedItem()))
+                : rawSlot >= 0 && rawSlot < view.countSlots() ? copy(view.getItem(rawSlot)) : null;
+            cursor = click.hasCursor() ? CraftItemStack.asBukkitCopy(protoToNms(click.getCursor())) : copy(view.getCursor());
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            switch (method.getName()) {
+                case "getCursor": return cursor;
+                case "setCursor":
+                    cursor = copy((org.bukkit.inventory.ItemStack) args[0]);
+                    return null;
+                case "getItem":
+                    if ((int) args[0] == rawSlot && rawSlot >= 0) return currentItem;
+                    break;
+                case "setItem":
+                    if ((int) args[0] == rawSlot && rawSlot >= 0) {
+                        currentItem = copy((org.bukkit.inventory.ItemStack) args[1]);
+                        return null;
+                    }
+                    break;
+                case "equals": return proxy == args[0];
+                case "hashCode": return System.identityHashCode(proxy);
+            }
+            try {
+                return method.invoke(view, args);
+            } catch (InvocationTargetException ex) {
+                throw ex.getCause();
+            }
+        }
+
+        private static org.bukkit.inventory.ItemStack copy(org.bukkit.inventory.ItemStack item) {
+            return CraftItemStack.asBukkitCopy(CraftItemStack.asNMSCopy(item));
+        }
+    }
+
     public static void syncEnderChestFromPumpkin(CraftHumanEntity human) {
+        FoliaTasks.requireMirrorAccess();
         if (human == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         net.minecraft.world.entity.player.Player player = human.getHandle();
         if (player == null) return;
@@ -748,34 +794,6 @@ public final class InventoryBridge {
         }
     }
 
-    public static final class OnSetHelmetAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.This CraftInventoryPlayer inv, @Advice.Argument(0) org.bukkit.inventory.ItemStack item) {
-            InventoryBridge.pushSinglePlayerEquipmentToPumpkin(inv, 5, item);
-        }
-    }
-
-    public static final class OnSetChestplateAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.This CraftInventoryPlayer inv, @Advice.Argument(0) org.bukkit.inventory.ItemStack item) {
-            InventoryBridge.pushSinglePlayerEquipmentToPumpkin(inv, 4, item);
-        }
-    }
-
-    public static final class OnSetLeggingsAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.This CraftInventoryPlayer inv, @Advice.Argument(0) org.bukkit.inventory.ItemStack item) {
-            InventoryBridge.pushSinglePlayerEquipmentToPumpkin(inv, 3, item);
-        }
-    }
-
-    public static final class OnSetBootsAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.This CraftInventoryPlayer inv, @Advice.Argument(0) org.bukkit.inventory.ItemStack item) {
-            InventoryBridge.pushSinglePlayerEquipmentToPumpkin(inv, 2, item);
-        }
-    }
-
     public static final class OnSetOffHandAdvice {
         @Advice.OnMethodExit
         public static void onExit(@Advice.This CraftInventoryPlayer inv, @Advice.Argument(0) org.bukkit.inventory.ItemStack item) {
@@ -790,14 +808,9 @@ public final class InventoryBridge {
             @Advice.Argument(0) org.bukkit.inventory.EquipmentSlot slot,
             @Advice.Argument(1) org.bukkit.inventory.ItemStack item
         ) {
-            InventoryBridge.pushBukkitEquipmentSlotToPumpkin(inv, slot, item);
-        }
-    }
-
-    public static final class OnCraftInventoryPlayerBulkAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.This CraftInventoryPlayer craftInv) {
-            InventoryBridge.pushAllToPumpkin(craftInv.getInventory());
+            if (slot != org.bukkit.inventory.EquipmentSlot.HAND) {
+                InventoryBridge.pushBukkitEquipmentSlotToPumpkin(inv, slot, item);
+            }
         }
     }
 

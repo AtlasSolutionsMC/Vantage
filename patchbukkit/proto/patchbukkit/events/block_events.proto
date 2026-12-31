@@ -2,6 +2,7 @@ syntax = "proto3";
 package patchbukkit.events;
 
 import "patchbukkit/common/types.proto";
+import "patchbukkit/itemstack.proto";
 
 option java_multiple_files = true;
 option java_package = "patchbukkit.events";
@@ -29,6 +30,8 @@ message BlockBreakEvent {
   int32 block_z = 5;
   uint32 exp = 6;
   bool drop = 7;
+  patchbukkit.common.UUID world_uuid = 8;
+  bool cancelled = 9;
 }
 
 message BlockBrushEvent {
@@ -55,6 +58,12 @@ message BlockCanBuildEvent {
   bool buildable = 2;
   patchbukkit.common.UUID player_uuid = 3;
   string block = 4;
+  patchbukkit.common.UUID world_uuid = 5;
+  int32 block_x = 6;
+  int32 block_y = 7;
+  int32 block_z = 8;
+  string block_state = 9;
+  bool off_hand = 10;
 }
 
 message BlockCookEvent {
@@ -223,6 +232,14 @@ message BlockPlaceEvent {
   int32 block_y = 5;
   int32 block_z = 6;
   bool can_build = 7;
+  patchbukkit.common.UUID world_uuid = 8;
+  int32 clicked_x = 9;
+  int32 clicked_y = 10;
+  int32 clicked_z = 11;
+  string block_state = 12;
+  bool off_hand = 13;
+  bool cancelled = 14;
+  patchbukkit.itemstack.ItemStack item_in_hand = 15;
 }
 
 message BlockReceiveGameEvent {

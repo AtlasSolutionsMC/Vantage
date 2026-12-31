@@ -11,6 +11,7 @@ public final class PbTestBukkitCommand extends Command {
 
     public PbTestBukkitCommand(PbTestCommand handler) {
         super("pbtest", "Run PatchBukkit conformance tests", "/pbtest [category|all]", List.of());
+        setPermission("patchbukkittest.run");
         this.handler = handler;
     }
 

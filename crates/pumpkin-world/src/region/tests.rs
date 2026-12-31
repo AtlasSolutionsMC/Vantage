@@ -268,10 +268,13 @@ fn batch_routes_follow_merges_splits_and_unloads() {
     world.directory.resolve_routes(&mut routes);
     assert_eq!(routes[&left], Some(world.route(0, 0)));
     assert_eq!(routes[&left], routes[&right]);
+    let joined = world.route(0, 0);
+    assert!(world.directory.covers_area(joined, left, right));
     world.unload(32, 0);
     world.maintain();
     world.directory.resolve_routes(&mut routes);
     assert_ne!(routes[&left], routes[&right]);
+    assert!(!world.directory.covers_area(joined, left, right));
     world.unload(64, 0);
     world.maintain();
     world.directory.resolve_routes(&mut routes);
@@ -293,6 +296,17 @@ fn adjacent_and_diagonal_cells_merge_across_negative_boundaries() {
     let merged = world.route(0, 0);
     assert_eq!(world.route(-33, -33), merged);
     assert_eq!(world.route(-1, -1), merged);
+    // The opposite corners share a route but the rectangle also contains two empty cells.
+    assert!(
+        !world
+            .directory
+            .covers_area(merged, Vector2::new(-1, -1), Vector2::new(0, 0))
+    );
+    assert!(
+        world
+            .directory
+            .covers_area(merged, Vector2::new(-32, -32), Vector2::new(-1, -1))
+    );
     assert!(!world.directory.is_current(left));
     assert!(!world.directory.is_current(right));
     assert_eq!(

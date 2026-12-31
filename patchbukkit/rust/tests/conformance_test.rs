@@ -27,11 +27,20 @@ async fn test_bukkit_paper_conformance_suite() {
         .plugins_dir
         .join("PatchBukkitTest")
         .join("pbtest-results.txt");
-    assert!(
-        results_path.exists(),
-        "pbtest results file must be generated at {results_path:?}"
-    );
-    let report = fs::read_to_string(&results_path).expect("Failed to read pbtest-results.txt");
+    // The command returns before the scheduler callbacks finish on the server ticker.
+    let report = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        loop {
+            if let Ok(report) = fs::read_to_string(&results_path)
+                && report.ends_with('\n')
+            {
+                break report;
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("Timed out waiting for pbtest-results.txt");
     println!("=== PBTEST REPORT ===\n{report}");
 
     let header = report.lines().next().unwrap_or_default();

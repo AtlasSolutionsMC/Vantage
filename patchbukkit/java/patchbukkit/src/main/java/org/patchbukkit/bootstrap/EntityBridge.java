@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -155,13 +156,14 @@ public final class EntityBridge {
             // 3. Intercept CraftEntity state, metadata, scoreboard tags, rotation, and passengers
             BridgePatcher.register(CraftEntity.class, "EntityBridge", builder -> builder
                 .visit(Advice.to(OnTeleportAdvice.class).on(ElementMatchers.named("teleport0")))
+                .visit(Advice.to(OnAsyncTeleportAdvice.class).on(ElementMatchers.named("teleportAsync")
+                    .and(ElementMatchers.takesArguments(3))))
                 .visit(Advice.to(OnSetVelocityAdvice.class).on(
                     ElementMatchers.named("setVelocity").and(ElementMatchers.takesArguments(Vector.class))
                 ))
-                .visit(Advice.to(OnSyncStateAdvice.class).on(
-                    ElementMatchers.named("getLocation")
-                        .or(ElementMatchers.named("getVelocity").and(ElementMatchers.takesNoArguments()))
-                ))
+                .visit(Advice.to(OnLocationAdvice.class).on(ElementMatchers.named("getLocation")))
+                .visit(Advice.to(OnWorldAdvice.class).on(ElementMatchers.named("getWorld")))
+                .visit(Advice.to(OnSyncStateAdvice.class).on(ElementMatchers.named("getVelocity").and(ElementMatchers.takesNoArguments())))
                 .visit(Advice.to(OnIsOnGroundAdvice.class).on(
                     ElementMatchers.named("isOnGround").and(ElementMatchers.takesNoArguments())
                 ))
@@ -250,6 +252,10 @@ public final class EntityBridge {
                 .visit(Advice.to(OnLeaveVehicleAdvice.class).on(
                     ElementMatchers.named("leaveVehicle").and(ElementMatchers.takesNoArguments())
                 ))
+            );
+
+            BridgePatcher.register(CraftPlayer.class, "EntityBridge", builder -> builder
+                .visit(Advice.to(OnTeleportAdvice.class).on(ElementMatchers.named("teleport0")))
             );
 
             // 4. Intercept CraftLivingEntity (sole owner for BOTH players and non-player living entities)
@@ -429,9 +435,8 @@ public final class EntityBridge {
             for (ServerLevel level : server.getAllLevels()) {
                 Entity existing = level.getEntity(entityUuid);
                 if (existing != null) {
-                    if (entityId != 0 && existing.getId() != entityId) {
-                        existing.setId(entityId);
-                    }
+                    // A retained CraftEntity must never acquire a replacement's scheduler identity.
+                    if (entityId != 0 && existing.getId() != entityId) return null;
                     return existing.getBukkitEntity();
                 }
             }
@@ -674,6 +679,7 @@ public final class EntityBridge {
                 if (loc != null && loc.hasPosition()) {
                     handle.setPosRaw(loc.getPosition().getX(), loc.getPosition().getY(), loc.getPosition().getZ());
                     handle.setYRot(loc.getYaw());
+                    handle.setYHeadRot(loc.getYaw());
                     handle.setXRot(loc.getPitch());
                 }
                 EntityVelocityResponse vel = NativeBridgeFfi.getEntityVelocity(protoUuid);
@@ -730,6 +736,7 @@ public final class EntityBridge {
     // ---- Entity Metadata & Scoreboard Tags ----
 
     public static void syncEntityMetadataFromPumpkin(CraftEntity craftEntity) {
+        FoliaTasks.requireMirrorAccess();
         if (craftEntity == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         Entity handle = craftEntity.getHandle();
         if (handle == null) return;
@@ -995,6 +1002,7 @@ public final class EntityBridge {
     // ---- LivingEntity Health, MaxHealth, Absorption, Damage, Hand Swing ----
 
     public static void syncLivingHealthFromPumpkin(CraftLivingEntity living) {
+        FoliaTasks.requireMirrorAccess();
         if (living == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         LivingEntity handle = living.getHandle();
         if (handle == null) return;
@@ -1122,6 +1130,7 @@ public final class EntityBridge {
     // ---- Potion Effects ----
 
     public static void syncPotionEffectsFromPumpkin(CraftLivingEntity living) {
+        FoliaTasks.requireMirrorAccess();
         if (living == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         LivingEntity handle = living.getHandle();
         if (handle == null) return;
@@ -1239,6 +1248,7 @@ public final class EntityBridge {
     }
 
     public static void syncAttributeFromPumpkin(CraftAttributeInstance inst) {
+        FoliaTasks.requireMirrorAccess();
         if (inst == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         UUID ownerUuid = ATTRIBUTE_OWNERS.get(inst);
         if (ownerUuid == null) return;
@@ -1368,7 +1378,64 @@ public final class EntityBridge {
         }
     }
 
+    public static CompletableFuture<Boolean> teleportPlayer(CraftPlayer player, Location destination) {
+        FoliaTasks.requireWritable();
+        if (destination == null || destination.getWorld() == null) throw new IllegalArgumentException("Target world cannot be null");
+        destination.checkFinite();
+        if (player.getHandle().generation) throw new IllegalStateException("Cannot teleport during world generation");
+        if (player.taskScheduler.isRetired() || Bukkit.isStopping()) return CompletableFuture.completedFuture(false);
+        var request = TeleportEntityRequest.newBuilder().setUuid(BridgeUtils.convertUuid(player.getUniqueId()))
+            .setEntityId(player.getHandle().getId()).setLocation(BridgeUtils.convertLocation(destination)).build();
+        // The WIT call waits for Rust's transition, so it must run outside the command and region turns.
+        return CompletableFuture.supplyAsync(() -> {
+            if (Bukkit.isStopping()) return false;
+            var reply = NativeBridgeFfi.teleportPlayerChecked(request);
+            return reply != null && reply.getValue();
+        }).thenApplyAsync(moved -> {
+            if (moved && !player.taskScheduler.isRetired() && !Bukkit.isStopping()) {
+                var info = NativeBridgeFfi.getEntityInfo(GetEntityInfoRequest.newBuilder()
+                    .setUuid(request.getUuid()).build());
+                if (info == null || !info.getFound() || !info.hasWorldUuid()
+                    || info.getEntityId() != player.getHandle().getId()) return moved;
+                World world = Bukkit.getWorld(BridgeUtils.convertUuid(info.getWorldUuid()));
+                if (!(world instanceof CraftWorld craft)) throw new IllegalStateException("Teleported world is unavailable");
+                org.patchbukkit.network.VirtualChannelManager.getInstance().movePlayerToWorld(player.getHandle(), craft.getHandle());
+                EntityBridge.syncEntityStateFromPumpkin(player);
+            }
+            return moved;
+        }, HeadlessPaperServer.get().processQueue::add);
+    }
+
+    public static final class OnAsyncTeleportAdvice {
+        @Advice.OnMethodEnter(skipOn = Advice.OnNonDefaultValue.class)
+        public static CompletableFuture<Boolean> enter(@Advice.This CraftEntity entity, @Advice.Argument(0) Location location,
+                @Advice.Argument(1) org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause,
+                @Advice.Argument(2) io.papermc.paper.entity.TeleportFlag[] flags) {
+            if (!NativeFastPathFfi.isInitialized()) return null;
+            if (!(entity instanceof CraftPlayer player)) {
+                return CompletableFuture.failedFuture(new UnsupportedOperationException("Async teleport is only bridged for players"));
+            }
+            if (cause != org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN || flags.length != 0) {
+                return CompletableFuture.failedFuture(new UnsupportedOperationException("Unsupported teleport cause or flags"));
+            }
+            return EntityBridge.teleportPlayer(player, location);
+        }
+
+        @Advice.OnMethodExit
+        public static void exit(@Advice.Enter CompletableFuture<Boolean> future,
+                                @Advice.Return(readOnly = false) CompletableFuture<Boolean> result) {
+            if (future != null) result = future;
+        }
+    }
+
     public static final class OnTeleportAdvice {
+        @Advice.OnMethodEnter
+        public static void onEnter() {
+            if (NativeFastPathFfi.isInitialized()) {
+                throw new UnsupportedOperationException("Synchronous teleport is not bridged; use teleportAsync");
+            }
+        }
+
         @Advice.OnMethodExit
         public static void onExit(
             @Advice.This CraftEntity craftEntity,
@@ -1388,10 +1455,63 @@ public final class EntityBridge {
         }
     }
 
+    // Reading a native entity must not move its Paper mirror, especially during a world transfer.
+    public static Location ownedLocation(CraftEntity entity, Location result) {
+        if (!Bukkit.isOwnedByCurrentRegion(entity)) throw new IllegalStateException("Entity is not owned by this callback");
+        var info = NativeBridgeFfi.getEntityInfo(GetEntityInfoRequest.newBuilder()
+            .setUuid(BridgeUtils.convertUuid(entity.getUniqueId())).build());
+        if (info == null || !info.getFound() || !info.hasWorldUuid()
+            || info.getEntityId() != entity.getHandle().getId()) throw new IllegalStateException("Entity is unavailable");
+        World world = Bukkit.getWorld(BridgeUtils.convertUuid(info.getWorldUuid()));
+        if (world == null) throw new IllegalStateException("Entity world is unavailable");
+        result.setWorld(world);
+        result.setX(info.getX());
+        result.setY(info.getY());
+        result.setZ(info.getZ());
+        result.setYaw(info.getYaw());
+        result.setPitch(info.getPitch());
+        return result;
+    }
+
+    public static final class OnLocationAdvice {
+        @Advice.OnMethodEnter(skipOn = Advice.OnNonDefaultValue.class)
+        public static boolean enter(@Advice.This CraftEntity entity) {
+            if (FoliaTasks.current() != null) return true;
+            EntityBridge.syncEntityStateFromPumpkin(entity);
+            return false;
+        }
+        @Advice.OnMethodExit
+        public static void exit(@Advice.Enter boolean nativeRead, @Advice.This CraftEntity entity,
+                                @Advice.AllArguments Object[] args, @Advice.Return(readOnly = false) Location result) {
+            if (!nativeRead) return;
+            Location target = args.length == 0 ? new Location(null, 0, 0, 0) : (Location) args[0];
+            if (target != null) result = EntityBridge.ownedLocation(entity, target);
+        }
+    }
+
+    public static final class OnWorldAdvice {
+        @Advice.OnMethodExit
+        public static void exit(@Advice.This CraftEntity entity, @Advice.Return(readOnly = false) World world) {
+            if (FoliaTasks.current() != null) world = EntityBridge.ownedLocation(entity, new Location(null, 0, 0, 0)).getWorld();
+        }
+    }
+
     public static final class OnSyncStateAdvice {
-        @Advice.OnMethodEnter
-        public static void onEnter(@Advice.This CraftEntity craftEntity) {
-            EntityBridge.syncEntityStateFromPumpkin(craftEntity);
+        @Advice.OnMethodEnter(skipOn = Advice.OnNonDefaultValue.class)
+        public static Vector onEnter(@Advice.This CraftEntity entity) {
+            if (FoliaTasks.current() == null) {
+                EntityBridge.syncEntityStateFromPumpkin(entity);
+                return null;
+            }
+            if (!Bukkit.isOwnedByCurrentRegion(entity)) throw new IllegalStateException("Entity is not owned by this callback");
+            EntityVelocityResponse velocity = NativeBridgeFfi.getEntityVelocity(BridgeUtils.convertUuid(entity.getUniqueId()));
+            if (velocity == null) throw new IllegalStateException("Entity velocity unavailable");
+            return new Vector(velocity.getX(), velocity.getY(), velocity.getZ());
+        }
+
+        @Advice.OnMethodExit
+        public static void onExit(@Advice.Enter Vector snapshot, @Advice.Return(readOnly = false) Vector result) {
+            if (snapshot != null) result = snapshot;
         }
     }
 

@@ -2,6 +2,7 @@ syntax = "proto3";
 package patchbukkit.events;
 
 import "patchbukkit/common/types.proto";
+import "patchbukkit/itemstack.proto";
 
 option java_multiple_files = true;
 option java_package = "patchbukkit.events";
@@ -77,6 +78,12 @@ message InventoryCreativeEvent {
 
 message InventoryDragEvent {
   patchbukkit.common.UUID player_uuid = 1;
+  patchbukkit.itemstack.ItemStack old_cursor = 2;
+  uint32 cursor_count = 3;
+  map<int32, uint32> slot_counts = 4;
+  bool right_click = 5;
+  bool cancelled = 6;
+  patchbukkit.itemstack.ItemStack cursor = 7;
 }
 
 message InventoryInteractEvent {

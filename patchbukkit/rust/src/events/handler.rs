@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{
     java::native_callbacks::{
         fast_path::PACKET_INTERCEPTION_ENABLED,
+        itemstack::{proto_item_to_wit, wit_item_to_proto},
         utils::{EventPlayerGuard, is_in_native_bridge_write},
     },
     proto::patchbukkit::{
@@ -12,8 +13,9 @@ use crate::{
         events::{Event, FireEventResponse, event::Data, *},
     },
     wit::{
-        WitEvent, WitEventType, WitItemStack, WitPlayer, WitServer, WitTextComponent, WitWorld,
-        from_wit_uuid, perm_level_to_i32, wit_event,
+        WitEvent, WitEventType, WitHand, WitItemStack, WitPlayer, WitServer, WitTextComponent,
+        WitWorld, format_block_state_id, from_wit_uuid, perm_level_to_i32, teleport_cause_to_name,
+        wit_event,
     },
 };
 
@@ -326,13 +328,17 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::PlayerTeleport => {
-            let Ok(mut data) = event.get_player_teleport() else {
+            let (Ok(mut data), Ok(mut details), Ok(target)) = (
+                event.get_player_teleport(),
+                event.teleport_details(),
+                event.teleport_destination(),
+            ) else {
                 return;
             };
+            let destination = from_wit_uuid(target.destination_world).to_string();
+            let yaw = data.player.get_yaw();
+            let pitch = data.player.get_pitch();
             let proto_data = {
-                let yaw = data.player.get_yaw();
-                let pitch = data.player.get_pitch();
-                let world_uuid = from_wit_uuid(data.player.get_world().get_uuid()).to_string();
                 Data::PlayerTeleport(PlayerTeleportEvent {
                     player_uuid: wit_player_proto_uuid(&data.player),
                     from_x: data.from_position.0,
@@ -343,23 +349,32 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                     to_z: data.to_position.2,
                     from_yaw: yaw,
                     from_pitch: pitch,
-                    to_yaw: yaw,
-                    to_pitch: pitch,
-                    from_world_uuid: Some(Uuid {
-                        value: world_uuid.clone(),
+                    to_yaw: details.yaw.unwrap_or(yaw),
+                    to_pitch: details.pitch.unwrap_or(pitch),
+                    from_world_uuid: wit_world_proto_uuid(&data.player.get_world()),
+                    to_world_uuid: Some(Uuid {
+                        value: destination.clone(),
                     }),
-                    to_world_uuid: Some(Uuid { value: world_uuid }),
+                    cause: teleport_cause_to_name(details.cause).to_ascii_uppercase(),
+                    cancelled: data.cancelled,
                 })
             };
-            if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
+            if let Some(resp) = dispatch_event(proto_data, Some(&data.player))
+                && blocking
+            {
                 data.cancelled = resp.cancelled;
-                if let Some(ev_data) = resp.data.and_then(|d| d.data) {
-                    if let Data::PlayerTeleport(ev) = ev_data {
-                        data.to_position = (ev.to_x, ev.to_y, ev.to_z);
+                if let Some(Data::PlayerTeleport(ev)) = resp.data.and_then(|d| d.data) {
+                    // Rust reserved this destination world. A different world needs another transition.
+                    data.cancelled |= ev.to_world_uuid.is_none_or(|id| id.value != destination);
+                    data.to_position = (ev.to_x, ev.to_y, ev.to_z);
+                    if details.yaw.is_some() || ev.to_yaw != yaw {
+                        details.yaw = Some(ev.to_yaw);
                     }
+                    if details.pitch.is_some() || ev.to_pitch != pitch {
+                        details.pitch = Some(ev.to_pitch);
+                    }
+                    let _ = event.set_teleport_details(details);
                 }
-            }
-            if blocking {
                 let _ = event.set_player_teleport(data);
             }
         }
@@ -645,40 +660,43 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::InventoryClick => {
-            let Ok(mut data) = event.get_inventory_click() else {
+            let (Ok(mut data), Ok(mut details)) =
+                (event.get_inventory_click(), event.inventory_click_details())
+            else {
                 return;
             };
+            let item = wit_item_to_proto(Some(&details.current_item));
+            let cursor = wit_item_to_proto(Some(&details.carried_item));
             let proto_data = Data::InventoryClick(InventoryClickEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
                 click_type: format!("{:?}", data.click_type),
                 slot: i32::from(data.slot),
                 raw_slot: i32::from(data.raw_slot),
-                clicked_item_name: data
-                    .clicked_item
-                    .as_ref()
-                    .map(|i| i.get_registry_key())
-                    .unwrap_or_default(),
-                clicked_item_count: data
-                    .clicked_item
-                    .as_ref()
-                    .map(|i| i32::from(i.get_count()))
-                    .unwrap_or(0),
-                cursor_name: data
-                    .cursor
-                    .as_ref()
-                    .map(|i| i.get_registry_key())
-                    .unwrap_or_default(),
-                cursor_count: data
-                    .cursor
-                    .as_ref()
-                    .map(|i| i32::from(i.get_count()))
-                    .unwrap_or(0),
+                clicked_item_name: item.r#type.clone(),
+                clicked_item_count: item.amount as i32,
+                cursor_name: cursor.r#type.clone(),
+                cursor_count: cursor.amount as i32,
+                clicked_item: Some(item),
+                cursor: Some(cursor),
+                recipe_id: details.recipe_id.clone().unwrap_or_default(),
+                cancelled: data.cancelled,
                 hotbar_button: data.hotbar_button,
             });
-            if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
+            if let Some(resp) = dispatch_event(proto_data, Some(&data.player))
+                && blocking
+            {
                 data.cancelled = resp.cancelled;
-            }
-            if blocking {
+                if let Some(Data::InventoryClick(ev)) = resp.data.and_then(|d| d.data) {
+                    if ev.clicked_item.is_some() {
+                        details.current_item = proto_item_to_wit(ev.clicked_item.as_ref())
+                            .unwrap_or_else(|| WitItemStack::new("air", 0));
+                    }
+                    if ev.cursor.is_some() {
+                        details.carried_item = proto_item_to_wit(ev.cursor.as_ref())
+                            .unwrap_or_else(|| WitItemStack::new("air", 0));
+                    }
+                    let _ = event.set_inventory_click_details(details);
+                }
                 let _ = event.set_inventory_click(data);
             }
         }
@@ -722,6 +740,8 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             };
             let proto_data = Data::BlockBreak(BlockBreakEvent {
                 player_uuid: data.player.as_ref().and_then(wit_player_proto_uuid),
+                world_uuid: wit_world_proto_uuid(&data.target_world),
+                cancelled: data.cancelled,
                 block: data.block.clone(),
                 block_x: data.block_pos.x,
                 block_y: data.block_pos.y,
@@ -729,16 +749,13 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 exp: data.exp,
                 drop: data.should_drop,
             });
-            if let Some(resp) = dispatch_event(proto_data, data.player.as_ref()) {
+            if let Some(resp) = dispatch_event(proto_data, data.player.as_ref())
+                && blocking
+                && let Some(Data::BlockBreak(ev)) = resp.data.and_then(|d| d.data)
+            {
                 data.cancelled = resp.cancelled;
-                if let Some(ev_data) = resp.data.and_then(|d| d.data) {
-                    if let Data::BlockBreak(ev) = ev_data {
-                        data.exp = ev.exp;
-                        data.should_drop = ev.drop;
-                    }
-                }
-            }
-            if blocking {
+                data.exp = ev.exp;
+                data.should_drop = ev.drop;
                 let _ = event.set_block_break(data);
             }
         }
@@ -762,24 +779,28 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::BlockCanBuild => {
-            let Ok(mut data) = event.get_block_can_build() else {
+            let (Ok(mut data), Ok(details)) =
+                (event.get_block_can_build(), event.block_can_build_details())
+            else {
                 return;
             };
             let proto_data = Data::BlockCanBuild(BlockCanBuildEvent {
+                world_uuid: wit_world_proto_uuid(&data.player.get_world()),
+                block_x: details.block_pos.x,
+                block_y: details.block_pos.y,
+                block_z: details.block_pos.z,
+                block_state: format_block_state_id(details.state_id),
+                off_hand: matches!(details.hand, WitHand::Left),
                 block_to_build: data.block_to_build.clone(),
                 buildable: data.buildable,
                 player_uuid: wit_player_proto_uuid(&data.player),
                 block: data.block.clone(),
             });
-            if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
-                data.cancelled = resp.cancelled;
-                if let Some(ev_data) = resp.data.and_then(|d| d.data) {
-                    if let Data::BlockCanBuild(ev) = ev_data {
-                        data.buildable = ev.buildable;
-                    }
-                }
-            }
-            if blocking {
+            if let Some(resp) = dispatch_event(proto_data, Some(&data.player))
+                && blocking
+                && let Some(Data::BlockCanBuild(ev)) = resp.data.and_then(|d| d.data)
+            {
+                data.buildable = ev.buildable;
                 let _ = event.set_block_can_build(data);
             }
         }
@@ -812,10 +833,20 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::BlockPlace => {
-            let Ok(mut data) = event.get_block_place() else {
+            let (Ok(mut data), Ok(details)) =
+                (event.get_block_place(), event.block_place_details())
+            else {
                 return;
             };
             let proto_data = Data::BlockPlace(BlockPlaceEvent {
+                world_uuid: wit_world_proto_uuid(&data.player.get_world()),
+                clicked_x: details.clicked_pos.x,
+                clicked_y: details.clicked_pos.y,
+                clicked_z: details.clicked_pos.z,
+                block_state: format_block_state_id(details.state_id),
+                off_hand: matches!(details.hand, WitHand::Left),
+                cancelled: data.cancelled,
+                item_in_hand: Some(wit_item_to_proto(Some(&details.item_in_hand))),
                 player_uuid: wit_player_proto_uuid(&data.player),
                 block_placed: data.block_placed.clone(),
                 block_placed_against: data.block_placed_against.clone(),
@@ -824,15 +855,12 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 block_z: data.block_pos.z,
                 can_build: data.can_build,
             });
-            if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
+            if let Some(resp) = dispatch_event(proto_data, Some(&data.player))
+                && blocking
+                && let Some(Data::BlockPlace(ev)) = resp.data.and_then(|d| d.data)
+            {
                 data.cancelled = resp.cancelled;
-                if let Some(ev_data) = resp.data.and_then(|d| d.data) {
-                    if let Data::BlockPlace(ev) = ev_data {
-                        data.can_build = ev.can_build;
-                    }
-                }
-            }
-            if blocking {
+                data.can_build = ev.can_build;
                 let _ = event.set_block_place(data);
             }
         }
@@ -2258,16 +2286,36 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
             }
         }
         WitEventType::InventoryDrag => {
-            let Ok(mut data) = event.get_inventory_drag() else {
+            let (Ok(mut data), Ok(mut details)) =
+                (event.get_inventory_drag(), event.inventory_drag_details())
+            else {
                 return;
             };
             let proto_data = Data::InventoryDrag(InventoryDragEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
+                old_cursor: Some(wit_item_to_proto(Some(&details.old_cursor))),
+                cursor: Some(wit_item_to_proto(Some(&details.cursor))),
+                cursor_count: u32::from(details.cursor_count),
+                slot_counts: details
+                    .new_items
+                    .iter()
+                    .map(|&(index, count)| (index as i32, u32::from(count)))
+                    .collect(),
+                right_click: details.right_click,
+                cancelled: data.cancelled,
             });
-            if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
+            if let Some(resp) = dispatch_event(proto_data, Some(&data.player))
+                && blocking
+            {
                 data.cancelled = resp.cancelled;
-            }
-            if blocking {
+                if let Some(Data::InventoryDrag(ev)) = resp.data.and_then(|d| d.data)
+                    && ev.cursor.is_some()
+                {
+                    details.cursor = proto_item_to_wit(ev.cursor.as_ref())
+                        .unwrap_or_else(|| WitItemStack::new("air", 0));
+                    details.cursor_count = details.cursor.get_count();
+                    let _ = event.set_inventory_drag_details(details);
+                }
                 let _ = event.set_inventory_drag(data);
             }
         }
@@ -4401,20 +4449,43 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 let _ = event.set_player_channel(data);
             }
         }
+        WitEventType::PlayerCommandSend => {
+            let Ok(mut data) = event.get_player_command_send() else {
+                return;
+            };
+            let request = Data::PlayerCommandSend(PlayerCommandSendEvent {
+                player_uuid: wit_player_proto_uuid(&data.player),
+                commands: std::mem::take(&mut data.commands),
+                ..Default::default()
+            });
+            if let Some(response) = dispatch_event(request, Some(&data.player))
+                && blocking
+                && let Some(Data::PlayerCommandSend(sent)) =
+                    response.data.and_then(|data| data.data)
+            {
+                data.commands = sent.commands;
+                let _ = event.set_player_command_send(data);
+            }
+        }
         WitEventType::PlayerCommandPreprocess => {
             let Ok(mut data) = event.get_player_command_preprocess() else {
                 return;
             };
             let proto_data = Data::PlayerCommandPreprocess(PlayerCommandPreprocessEvent {
                 player_uuid: wit_player_proto_uuid(&data.player),
-                command: data.command.clone(),
+                // The wire command omits exactly one slash, including for //wand.
+                command: format!("/{}", data.command),
             });
             if let Some(resp) = dispatch_event(proto_data, Some(&data.player)) {
                 data.cancelled = resp.cancelled;
                 if let Some(ev_data) = resp.data.and_then(|d| d.data) {
                     match ev_data {
                         Data::PlayerCommandPreprocess(ev) if !ev.command.is_empty() => {
-                            data.command = ev.command;
+                            data.command = ev
+                                .command
+                                .strip_prefix('/')
+                                .unwrap_or(&ev.command)
+                                .to_owned();
                         }
                         Data::PlayerCommandSend(ev) if !ev.command.is_empty() => {
                             data.command = ev.command;

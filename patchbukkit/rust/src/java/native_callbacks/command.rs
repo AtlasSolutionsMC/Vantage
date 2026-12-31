@@ -1,12 +1,8 @@
-use std::sync::{LazyLock, Mutex};
-
 use crate::{
     commands::register_java_wit_command,
     proto::patchbukkit::command::RegisterCommandRequest,
     wit::{WitPermission, WitPermissionDefault},
 };
-
-static COMMAND_REGISTER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub fn ffi_native_bridge_register_command_impl(request: RegisterCommandRequest) -> Option<()> {
     let Some(context) = super::CALLBACK_CONTEXT.get() else {
@@ -69,17 +65,16 @@ pub fn ffi_native_bridge_register_command_impl(request: RegisterCommandRequest) 
         tracing::debug!("Permission '{}' registration notice: {}", permission, e);
     }
 
-    {
-        let _guard = COMMAND_REGISTER_LOCK.lock().unwrap();
-        register_java_wit_command(
-            &plugin_context,
-            primary_name.clone(),
-            &alias_names,
-            &description,
-            &permission,
-            command_tx,
-        );
-    }
+    // Registration refreshes every player's command tree, re-entering the permission bridge.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
+    register_java_wit_command(
+        &plugin_context,
+        primary_name.clone(),
+        &alias_names,
+        &description,
+        &permission,
+        command_tx,
+    );
 
     tracing::info!(
         "Successfully registered command '{}' with aliases {:?} and permission '{}'",

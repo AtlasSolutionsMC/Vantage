@@ -42,6 +42,10 @@ pub async fn verify_gsit_heavily(harness: &TestServerHarness) {
                     block_y: 64,
                     block_z: 10,
                     can_build: true,
+                    clicked_x: x,
+                    clicked_y: 63,
+                    clicked_z: 10,
+                    ..Default::default()
                 }),
             )
             .await;

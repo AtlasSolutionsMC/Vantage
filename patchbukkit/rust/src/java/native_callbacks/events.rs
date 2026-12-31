@@ -195,7 +195,8 @@ pub fn ffi_native_bridge_register_event_impl(request: RegisterEventRequest) -> O
         // Inventory events
         "org.bukkit.event.inventory.BrewEvent" => [Brew],
         "org.bukkit.event.inventory.BrewingStandFuelEvent" => [BrewingStandFuel],
-        "org.bukkit.event.inventory.CraftItemEvent" => [CraftItem],
+        // Paper replaces the result-slot click with a CraftItemEvent on the same handler list.
+        "org.bukkit.event.inventory.CraftItemEvent" => [InventoryClick],
         "org.bukkit.event.inventory.FurnaceBurnEvent" => [FurnaceBurn],
         "org.bukkit.event.inventory.FurnaceExtractEvent" => [FurnaceExtract],
         "org.bukkit.event.inventory.FurnaceSmeltEvent" => [FurnaceSmelt],
@@ -208,7 +209,6 @@ pub fn ffi_native_bridge_register_event_impl(request: RegisterEventRequest) -> O
             InventoryClick,
             InventoryCreative,
             InventoryDrag,
-            CraftItem,
             SmithItem,
         ],
         "org.bukkit.event.inventory.InventoryMoveItemEvent" => [InventoryMoveItem],
@@ -231,7 +231,6 @@ pub fn ffi_native_bridge_register_event_impl(request: RegisterEventRequest) -> O
         "org.bukkit.event.inventory.InventoryClickEvent" => [
             InventoryClick,
             InventoryCreative,
-            CraftItem,
             SmithItem,
         ],
 
@@ -331,10 +330,7 @@ pub fn ffi_native_bridge_register_event_impl(request: RegisterEventRequest) -> O
         "org.bukkit.event.player.PlayerBucketEmptyEvent" => [PlayerBucketEmpty],
         "org.bukkit.event.player.PlayerBucketFillEvent" => [PlayerBucketFill],
         "org.bukkit.event.player.PlayerBucketEntityEvent" => [PlayerBucketEntity],
-        "org.bukkit.event.player.PlayerChangedWorldEvent" => [
-            PlayerChangedWorld,
-            PlayerChangeWorld,
-        ],
+        "org.bukkit.event.player.PlayerChangedWorldEvent" => [PlayerChangedWorld],
         "org.bukkit.event.player.PlayerChannelEvent" => [
             PlayerChannel,
             PlayerRegisterChannel,

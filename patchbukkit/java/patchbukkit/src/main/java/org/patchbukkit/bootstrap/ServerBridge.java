@@ -39,7 +39,6 @@ import org.patchbukkit.bridge.NativeFastPathFfi;
 import patchbukkit.bridge.NativeBridgeFfi;
 import patchbukkit.common.EmptyRequest;
 import patchbukkit.server.BanEntryProto;
-import patchbukkit.server.BroadcastMessageRequest;
 import patchbukkit.server.CreateWorldRequest;
 import patchbukkit.server.CreateWorldResponse;
 import patchbukkit.server.GetBanListRequest;
@@ -113,9 +112,6 @@ public final class ServerBridge {
                 ))
                 .visit(Advice.to(OnSetDefaultGameModeAdvice.class).on(
                     ElementMatchers.named("setDefaultGameMode").and(ElementMatchers.takesArguments(GameMode.class))
-                ))
-                .visit(Advice.to(OnBroadcastAdvice.class).on(
-                    ElementMatchers.named("broadcast").and(ElementMatchers.takesArguments(Component.class, String.class))
                 ))
                 .visit(Advice.to(OnGetTpsAdvice.class).on(
                     ElementMatchers.named("getTPS").and(ElementMatchers.takesNoArguments())
@@ -347,23 +343,6 @@ public final class ServerBridge {
         }
     }
 
-    public static void pushBroadcastToPumpkin(Component message, String permission) {
-        if (message == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
-        SYNCING.set(true);
-        try {
-            String legacy = LegacyComponentSerializer.legacySection().serialize(message);
-            NativeBridgeFfi.broadcastMessage(
-                BroadcastMessageRequest.newBuilder()
-                    .setMessage(legacy)
-                    .setPermission(permission != null ? permission : "")
-                    .build()
-            );
-        } catch (Throwable ignored) {
-        } finally {
-            SYNCING.set(false);
-        }
-    }
-
     public static double[] getTpsFromPumpkin(double[] fallback) {
         if (!NativeFastPathFfi.isInitialized() || SYNCING.get()) return fallback;
         SYNCING.set(true);
@@ -478,7 +457,9 @@ public final class ServerBridge {
     }
 
     public static void pushUnloadWorldToPumpkin(World world, boolean save, boolean unloaded) {
-        if (!unloaded || world == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
+        if (!unloaded || world == null) return;
+        if (world instanceof CraftWorld craft) WorldBridge.forgetLevel(craft.getHandle());
+        if (!NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         SYNCING.set(true);
         try {
             NativeBridgeFfi.unloadWorld(
@@ -881,13 +862,6 @@ public final class ServerBridge {
         @Advice.OnMethodExit
         public static void onExit(@Advice.Argument(0) GameMode mode) {
             ServerBridge.pushDefaultGameModeToPumpkin(mode);
-        }
-    }
-
-    public static final class OnBroadcastAdvice {
-        @Advice.OnMethodExit
-        public static void onExit(@Advice.Argument(0) Component message, @Advice.Argument(1) String permission) {
-            ServerBridge.pushBroadcastToPumpkin(message, permission);
         }
     }
 

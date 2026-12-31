@@ -1,5 +1,6 @@
-use pumpkin_data::Block;
+use pumpkin_data::{Block, BlockStateId, item_stack::ItemStack};
 use pumpkin_macros::{Event, cancellable};
+use pumpkin_util::Hand;
 use pumpkin_util::math::position::BlockPos;
 use std::sync::Arc;
 
@@ -28,6 +29,16 @@ pub struct BlockPlaceEvent {
 
     /// A boolean indicating whether the player can build.
     pub can_build: bool,
+
+    #[event(extension = "block-place-details")]
+    pub clicked_pos: BlockPos,
+    #[event(extension = "block-place-details")]
+    pub state_id: BlockStateId,
+    #[event(extension = "block-place-details")]
+    pub hand: Hand,
+    /// The item used for the placement, before callbacks can replace the hand.
+    #[event(extension = "block-place-details")]
+    pub item_in_hand: ItemStack,
 }
 
 impl BlockPlaceEvent {
@@ -37,14 +48,21 @@ impl BlockPlaceEvent {
         block_placed: &'static Block,
         block_placed_against: &'static Block,
         block_position: BlockPos,
-        can_build: bool,
+        clicked_pos: BlockPos,
+        state_id: BlockStateId,
+        hand: Hand,
+        item_in_hand: ItemStack,
     ) -> Self {
         Self {
             player,
             block_placed,
             block_placed_against,
             block_position,
-            can_build,
+            can_build: true,
+            clicked_pos,
+            state_id,
+            hand,
+            item_in_hand,
             cancelled: false,
         }
     }

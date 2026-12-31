@@ -104,19 +104,10 @@ public final class EventBridge {
         BridgePatcher.registerByName(
             "io.papermc.paper.plugin.manager.PaperPluginInstanceManager",
             "EventBridge",
-            builder -> builder.visit(Advice.to(SinglePluginAdvice.class).on(
-                ElementMatchers.named("loadPlugin").and(ElementMatchers.takesArguments(java.nio.file.Path.class))
-            )).visit(Advice.to(EnablePluginAdvice.class).on(
+            builder -> builder.visit(Advice.to(EnablePluginAdvice.class).on(
                 ElementMatchers.named("enablePlugin").and(ElementMatchers.takesArguments(1))
             ))
         );
-    }
-
-    public static class SinglePluginAdvice {
-        @Advice.OnMethodEnter
-        public static void enter(@Advice.Argument(0) java.nio.file.Path path) throws org.bukkit.plugin.InvalidPluginException {
-            PluginCompatibilityFilter.requireSingle(path, false);
-        }
     }
 
     public static class FileProviderSourceAdvice {

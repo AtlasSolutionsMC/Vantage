@@ -1,7 +1,7 @@
 //! Host event conversions and selective writeback.
 use super::{Conversion, FieldDefault, ResolvedEvent, WireField, Writeback};
 use heck::{ToSnakeCase, ToUpperCamelCase};
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use wit_encoder::Type as Wit;
 
@@ -20,6 +20,22 @@ fn direct(conversion: &Conversion) -> bool {
         Conversion::Tuple(items) => !items.is_empty() && items.iter().all(direct),
         Conversion::Option(inner) | Conversion::List(inner) => direct(inner),
         _ => false,
+    }
+}
+
+fn allocate_resource(allocate: TokenStream, handles: &[Ident]) -> TokenStream {
+    if handles.is_empty() {
+        quote!(#allocate?)
+    } else {
+        quote! {
+            match #allocate {
+                Ok(handle) => handle,
+                Err(error) => {
+                    #(#handles.cleanup_event(state);)*
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
@@ -373,18 +389,8 @@ pub(super) fn generate(event: &ResolvedEvent<'_>) -> Result<String, String> {
                 let add = if event.case == "entity-dye" && *source == "player" {
                     // v0.2 still exposes the dye event without a player when the table is full.
                     quote!(#allocate.unwrap_or_default())
-                } else if handles.is_empty() {
-                    quote!(#allocate?)
                 } else {
-                    quote! {
-                        match #allocate {
-                            Ok(handle) => handle,
-                            Err(error) => {
-                                #(#handles.cleanup_event(state);)*
-                                return Err(error);
-                            }
-                        }
-                    }
+                    allocate_resource(allocate, &handles)
                 };
                 allocations.push(quote!(let #handle = #add;));
                 if field.writable {
@@ -448,33 +454,8 @@ pub(super) fn generate(event: &ResolvedEvent<'_>) -> Result<String, String> {
     } else {
         quote!(_state)
     };
-    let from = if matches!(event.core.writeback, Writeback::Replace) && !event.extensions.is_empty()
-    {
-        if !reconstruct {
-            return Err(format!("{} cannot reconstruct the event", event.record));
-        }
-        // Handlers built against the original record must not reset the extension fields.
-        let kept = event
-            .extensions
-            .iter()
-            .flat_map(|e| &e.fields)
-            .map(|field| {
-                let core = format_ident!("{}", field.sources[0]);
-                if needs_clone(&field.ty) {
-                    quote!(#core: self.#core.clone())
-                } else {
-                    quote!(#core: self.#core)
-                }
-            });
-        quote! {
-            fn apply_wasm_event(&mut self, data: Self::Wit, #state: &mut PluginHostState) -> wasmtime::Result<()> {
-                #(#takes)*
-                #lookup
-                *self = Self { #(#decode,)* #(#kept),* };
-                Ok(())
-            }
-        }
-    } else if matches!(event.core.writeback, Writeback::Replace) {
+    let replace = matches!(event.core.writeback, Writeback::Replace) && event.extensions.is_empty();
+    let from = if replace {
         if !reconstruct {
             return Err(format!("{} cannot reconstruct the event", event.record));
         }
@@ -488,7 +469,8 @@ pub(super) fn generate(event: &ResolvedEvent<'_>) -> Result<String, String> {
     } else {
         quote!()
     };
-    let apply = if matches!(event.core.writeback, Writeback::Only(_)) {
+    // An older record cannot replace extension fields or read-only native snapshots.
+    let apply = if !replace {
         // Evaluate every fallible conversion before changing any field.
         let (names, values): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
         let state = if updates.is_empty() {
@@ -513,28 +495,71 @@ pub(super) fn generate(event: &ResolvedEvent<'_>) -> Result<String, String> {
         let mut encode = Vec::new();
         let mut names = Vec::new();
         let mut values = Vec::new();
+        let mut allocations = Vec::new();
+        let mut handles = Vec::new();
+        let mut takes = Vec::new();
         for field in &extension.fields {
             let core = format_ident!("{}", field.sources[0]);
             let wire = format_ident!("{}", field.name.to_snake_case());
             let value = quote!(self.#core);
             let input = quote!(data.#wire);
-            let Value::Both(outgoing, incoming) = value_conversion(event, field, &value, &input)?
-            else {
-                return Err(format!(
-                    "{}: extension field {} needs a plain two-way conversion",
-                    extension.name, field.name
-                ));
+            let (outgoing, incoming) = match value_conversion(event, field, &value, &input)? {
+                Value::Both(outgoing, incoming) => (outgoing, incoming),
+                Value::Resource => {
+                    let Some((allocate, take)) = resource(&field.conversion, value, input.clone())
+                    else {
+                        return Err(format!(
+                            "{}: unsupported extension field {}",
+                            extension.name, field.name
+                        ));
+                    };
+                    let handle = format_ident!("handle_{}", wire);
+                    let add = allocate_resource(allocate, &handles);
+                    allocations.push(quote!(let #handle = #add;));
+                    let incoming = if field.writable {
+                        let take = if field.conversion == Conversion::SharedItemStack {
+                            quote!(enchantment::take_item(state, #input))
+                        } else {
+                            take.ok_or_else(|| {
+                                format!("{}: no reverse mapping for {}", extension.name, field.name)
+                            })?
+                        };
+                        takes.push(quote!(let #handle = #take;));
+                        quote!(#handle?)
+                    } else {
+                        takes.push(quote!(#input.cleanup_event(state);));
+                        quote!()
+                    };
+                    handles.push(handle.clone());
+                    (quote!(#handle), incoming)
+                }
+                Value::ReadOnly(outgoing) if !field.writable => (outgoing, quote!()),
+                Value::ReadOnly(_) => {
+                    return Err(format!(
+                        "{}: no reverse mapping for {}",
+                        extension.name, field.name
+                    ));
+                }
             };
             encode.push(quote!(#wire: #outgoing));
-            names.push(core);
-            values.push(incoming);
+            if field.writable {
+                names.push(core);
+                values.push(incoming);
+            }
         }
+        let state = if handles.is_empty() {
+            quote!(_state)
+        } else {
+            quote!(state)
+        };
         extensions.push(quote! {
             impl EventExtension<pumpkin::plugin::event::#record> for #payload {
-                fn to_wasm_extension(&self, _state: &mut PluginHostState) -> wasmtime::Result<pumpkin::plugin::event::#record> {
+                fn to_wasm_extension(&self, #state: &mut PluginHostState) -> wasmtime::Result<pumpkin::plugin::event::#record> {
+                    #(#allocations)*
                     Ok(pumpkin::plugin::event::#record { #(#encode),* })
                 }
-                fn apply_wasm_extension(&mut self, data: pumpkin::plugin::event::#record, _state: &mut PluginHostState) -> wasmtime::Result<()> {
+                fn apply_wasm_extension(&mut self, data: pumpkin::plugin::event::#record, #state: &mut PluginHostState) -> wasmtime::Result<()> {
+                    #(#takes)*
                     (#(self.#names,)*) = (#(#values,)*);
                     Ok(())
                 }

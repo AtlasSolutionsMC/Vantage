@@ -219,11 +219,12 @@ public final class PumpkinDedicatedServer {
             }
         }
 
+        String levelName = overworld == null || overworld.res.getName().isEmpty()
+            ? server.settings.getProperties().levelName : overworld.res.getName();
         if (overworld != null) {
-            String name = overworld.res.getName().isEmpty() ? server.settings.getProperties().levelName : overworld.res.getName();
             createPumpkinLevel(
                 server,
-                name,
+                levelName,
                 overworld.uuid,
                 World.Environment.NORMAL,
                 LevelStem.OVERWORLD,
@@ -265,7 +266,15 @@ public final class PumpkinDedicatedServer {
                 dimType = overworldType;
             }
 
-            String name = info.res.getName().isEmpty() ? "world_" + env.name().toLowerCase() : info.res.getName();
+            // Rust dimensions can share level.dat. CraftServer indexes worlds by lower-case name.
+            String name = info.res.getName();
+            if (name.isEmpty() || name.equalsIgnoreCase(levelName)) {
+                name = switch (env) {
+                    case NETHER -> levelName + "_nether";
+                    case THE_END -> levelName + "_the_end";
+                    default -> throw new IllegalStateException("Duplicate or missing Bukkit world name for " + info.uuid);
+                };
+            }
             createPumpkinLevel(
                 server,
                 name,

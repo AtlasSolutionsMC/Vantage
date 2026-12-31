@@ -54,6 +54,10 @@ pub mod patchbukkit {
     pub mod server {
         include!(concat!(env!("OUT_DIR"), "/patchbukkit.server.rs"));
     }
+
+    pub mod scheduler {
+        include!(concat!(env!("OUT_DIR"), "/patchbukkit.scheduler.rs"));
+    }
 }
 
 include!(concat!(env!("OUT_DIR"), "/ffi_init.rs"));

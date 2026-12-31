@@ -683,16 +683,7 @@ public final class VirtualChannelManager {
                 }
             }
 
-            // In authentic Paper/Spigot, placing a player into the server dispatches
-            // PlayerJoinEvent so all plugins associate the player before play packets are processed.
-            try {
-                org.bukkit.event.player.PlayerJoinEvent joinEvent =
-                        new org.bukkit.event.player.PlayerJoinEvent(bukkitPlayer, net.kyori.adventure.text.Component.empty());
-                org.bukkit.Bukkit.getPluginManager().callEvent(joinEvent);
-            } catch (Throwable t) {
-                LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed dispatching PlayerJoinEvent for " + name, t);
-            }
-
+            // Channel setup can precede admission. Only the Rust PlayerJoin event fires Bukkit's join callback.
             // 7. Outbound JOIN_GAME (ClientboundLoginPacket) -> initializes entityId, dimensionType, and world in packet listeners
             net.minecraft.network.protocol.game.ClientboundLoginPacket loginPacket =
                     new net.minecraft.network.protocol.game.ClientboundLoginPacket(

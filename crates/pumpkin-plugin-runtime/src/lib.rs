@@ -7,7 +7,7 @@ mod spawn;
 
 pub use chain::current_packet_writer;
 pub use executor::{
-    GuestScope, PluginStore, StoreDataMut, StoreExecutor, StoreFuture, StoreHandle,
+    GuestBatch, GuestScope, PluginStore, StoreDataMut, StoreExecutor, StoreFuture, StoreHandle,
     block_on_with_region,
 };
 pub use lifecycle::{DriverError, DriverJoin, DriverState};

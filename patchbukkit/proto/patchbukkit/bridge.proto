@@ -13,6 +13,7 @@ import "patchbukkit/itemstack.proto";
 import "patchbukkit/log.proto";
 import "patchbukkit/message.proto";
 import "patchbukkit/registry.proto";
+import "patchbukkit/scheduler.proto";
 import "patchbukkit/server.proto";
 import "patchbukkit/sound.proto";
 import "patchbukkit/world.proto";
@@ -30,6 +31,7 @@ service NativeBridge {
   rpc SetEntityVelocity(patchbukkit.entity.SetEntityVelocityRequest) returns (google.protobuf.Empty);
   rpc SetEntityPose(patchbukkit.entity.SetEntityPoseRequest) returns (google.protobuf.Empty);
   rpc TeleportEntity(patchbukkit.entity.TeleportEntityRequest) returns (google.protobuf.Empty);
+  rpc TeleportPlayerChecked(patchbukkit.entity.TeleportEntityRequest) returns (google.protobuf.BoolValue);
   rpc RemoveEntity(patchbukkit.common.UUID) returns (google.protobuf.Empty);
   rpc GetGamemode(patchbukkit.common.UUID) returns (patchbukkit.entity.GetGamemodeResponse);
   rpc SetGamemode(patchbukkit.entity.SetGamemodeRequest) returns (google.protobuf.Empty);
@@ -192,5 +194,9 @@ service NativeBridge {
   rpc StrikeLightning(patchbukkit.world.StrikeLightningRequest) returns (google.protobuf.Empty);
   rpc GetBlockEntityNbt(patchbukkit.world.GetBlockEntityNbtRequest) returns (patchbukkit.world.GetBlockEntityNbtResponse);
   rpc SetBlockEntityNbt(patchbukkit.world.SetBlockEntityNbtRequest) returns (google.protobuf.Empty);
+  rpc ScheduleFoliaTask(patchbukkit.scheduler.TaskRequest) returns (google.protobuf.BoolValue);
+  rpc CancelFoliaTask(patchbukkit.scheduler.TaskKey) returns (google.protobuf.BoolValue);
+  rpc OwnsFoliaTarget(patchbukkit.scheduler.OwnershipQuery) returns (google.protobuf.BoolValue);
+  rpc IsChunkLoaded(patchbukkit.scheduler.OwnershipQuery) returns (google.protobuf.BoolValue);
 }
 

@@ -1,6 +1,28 @@
 // Generated from pumpkin-plugin-host by pumpkin-api-compiler.
 @since(version = 0.1.0)
 interface scheduler {
+    use uuid.{uuid};
+
+    /// An exact world and chunk, or a live entity identified by UUID and runtime ID.
+    @since(version = 0.2.1)
+    variant task-target {
+        global,
+        chunk(tuple<uuid, s32, s32>),
+        entity(tuple<uuid, s32>),
+    }
+
+    /// Tick callbacks complete before the next simulation phase. Retirement is terminal.
+    @since(version = 0.2.1)
+    record owned-task {
+        target: task-target,
+        /// Native bridges that enforce read-only callbacks may opt into concurrent chunk dispatch.
+        parallel-reads: bool,
+        handler-id: u32,
+        retired-handler-id: u32,
+        delay-ticks: u64,
+        period-ticks: option<u64>,
+    }
+
     /// Schedules a task to be executed once after the specified number of ticks.
     ///
     /// * `handler-id`: The unique ID of the handler to call when the task executes.
@@ -22,4 +44,20 @@ interface scheduler {
     ///
     /// * `task-id`: The ID of the task to cancel.
     cancel-task: func(task-id: u32);
+
+    /// Resolves the target now and revalidates its owner at each dispatch.
+    @since(version = 0.2.1)
+    schedule-owned-task: func(task: owned-task) -> option<u64>;
+
+    /// Cancels pending occurrences belonging to the calling plugin.
+    @since(version = 0.2.1)
+    cancel-owned-task: func(task-id: u64) -> bool;
+
+    /// Checks every chunk of an inclusive rectangle against the active invocation.
+    @since(version = 0.2.1)
+    owns-chunks: func(world-id: uuid, min-x: s32, min-z: s32, max-x: s32, max-z: s32) -> bool;
+
+    /// Checks the live entity and its current position, including a pending owner change.
+    @since(version = 0.2.1)
+    owns-entity: func(entity-uuid: uuid, entity-id: s32) -> bool;
 }

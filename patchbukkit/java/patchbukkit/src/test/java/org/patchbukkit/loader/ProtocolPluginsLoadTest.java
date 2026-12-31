@@ -2,6 +2,7 @@ package org.patchbukkit.loader;
 
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -39,6 +40,14 @@ public class ProtocolPluginsLoadTest {
         Files.createDirectories(testPluginsDir);
     }
 
+    @AfterAll
+    static void shutDown() {
+        assertTrue(HeadlessPaperServer.disablePlugins());
+        for (Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
+            assertFalse(plugin.isEnabled(), plugin.getName());
+        }
+    }
+
     private static File ensurePluginJar(String filename, String url) throws Exception {
         Path target = testPluginsDir.resolve(filename);
         if (!Files.exists(target) || Files.size(target) == 0) {
@@ -46,8 +55,7 @@ public class ProtocolPluginsLoadTest {
                 Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
             }
         }
-        org.junit.jupiter.api.Assumptions.assumeFalse(HeadlessPaperServer.shouldSkipPluginJar(target),
-                filename + " rejected by Folia admission; API behavior not tested");
+        assertFalse(HeadlessPaperServer.shouldSkipPluginJar(target), filename + " declares Folia support");
         return target.toFile();
     }
 
@@ -122,7 +130,7 @@ public class ProtocolPluginsLoadTest {
 
     @Test
     public void testLoadLuckPerms() throws Exception {
-        File jarFile = ensurePluginJar("LuckPerms.jar", "https://download.luckperms.net/1675/bukkit/loader/LuckPerms-Bukkit-5.5.88.jar");
+        File jarFile = ensurePluginJar("LuckPerms-5.5.106.jar", "https://download.luckperms.net/1693/bukkit/loader/LuckPerms-Bukkit-5.5.106.jar");
         assertTrue(jarFile.exists(), "LuckPerms jar must exist");
 
         Plugin plugin = Bukkit.getPluginManager().loadPlugin(jarFile);
@@ -139,7 +147,7 @@ public class ProtocolPluginsLoadTest {
 
         Object meta = api.getClass().getMethod("getPluginMetadata").invoke(api);
         String version = (String) meta.getClass().getMethod("getVersion").invoke(meta);
-        assertEquals("5.5.88", version, "LuckPerms version should be 5.5.88");
+        assertEquals("5.5.106", version);
 
         // Test player permission integration
         java.util.UUID uuid = java.util.UUID.randomUUID();

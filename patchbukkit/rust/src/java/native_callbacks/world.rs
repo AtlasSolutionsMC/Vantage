@@ -33,20 +33,15 @@ use crate::{
 };
 
 pub(crate) fn find_world(world_uuid_proto: Option<&ProtoUuid>) -> Option<WitWorld> {
-    let ctx = CALLBACK_CONTEXT.get()?;
-    let target = world_uuid_proto.and_then(|p| uuid::Uuid::parse_str(&p.value).ok());
-    let mut fallback = None;
-    for world in ctx.server.get_all_worlds() {
-        if let Some(target_uuid) = target
-            && from_wit_uuid(world.get_uuid()) == target_uuid
-        {
-            return Some(world);
-        }
-        if fallback.is_none() {
-            fallback = Some(world);
-        }
+    match world_uuid_proto {
+        Some(id) => find_world_exact(uuid::Uuid::parse_str(&id.value).ok()?),
+        None => CALLBACK_CONTEXT
+            .get()?
+            .server
+            .get_all_worlds()
+            .into_iter()
+            .next(),
     }
-    fallback
 }
 
 pub(crate) fn find_world_exact(world_uuid: uuid::Uuid) -> Option<WitWorld> {
@@ -57,12 +52,13 @@ pub(crate) fn find_world_exact(world_uuid: uuid::Uuid) -> Option<WitWorld> {
         .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
 }
 
-fn ensure_chunk_loaded(world: &WitWorld, x: i32, z: i32) {
+pub(super) fn ensure_chunk_loaded(world: &WitWorld, x: i32, z: i32) -> Option<()> {
     let chunk_x = x.div_euclid(16);
     let chunk_z = z.div_euclid(16);
     if !world.is_chunk_loaded(chunk_x, chunk_z) {
-        let _ = world.get_chunk_at_async(chunk_x, chunk_z);
+        world.load_chunk(chunk_x, chunk_z, true)?;
     }
+    Some(())
 }
 
 const LEGACY_GAMERULE_ALIASES: &[(&str, WitGameRule, bool)] = &[
@@ -218,6 +214,7 @@ pub fn ffi_native_bridge_get_block_data_impl(
     request: GetBlockDataRequest,
 ) -> Option<GetBlockDataResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     let state = world.get_block_state(WitBlockPos {
         x: request.x,
         y: request.y,
@@ -236,7 +233,7 @@ pub fn ffi_native_bridge_set_block_data_impl(request: SetBlockDataRequest) -> Op
     } else {
         WitBlockFlags::NOTIFY_LISTENERS
     };
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     world.set_block_state(
         WitBlockPos {
             x: request.x,
@@ -700,13 +697,13 @@ pub fn ffi_native_bridge_get_force_loaded_chunks_impl(
 
 pub fn ffi_native_bridge_save_world_impl(request: SaveWorldRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let _ = world.save();
+    world.save().ok()?;
     Some(())
 }
 
 pub fn ffi_native_bridge_get_biome_impl(request: GetBiomeRequest) -> Option<GetBiomeResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     let biome = world.get_biome(WitBlockPos {
         x: request.x,
         y: request.y,
@@ -721,7 +718,7 @@ pub fn ffi_native_bridge_get_highest_block_y_impl(
     request: GetHighestBlockYRequest,
 ) -> Option<GetHighestBlockYResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     let y = match request.heightmap {
         1 => world.get_heightmap_height(WitHeightmapType::MotionBlocking, request.x, request.z),
         2 => world.get_heightmap_height(
@@ -738,7 +735,7 @@ pub fn ffi_native_bridge_get_light_level_impl(
     request: GetLightLevelRequest,
 ) -> Option<GetLightLevelResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     let pos = WitBlockPos {
         x: request.x,
         y: request.y,
@@ -792,7 +789,7 @@ pub fn ffi_native_bridge_get_block_entity_nbt_impl(
     request: GetBlockEntityNbtRequest,
 ) -> Option<GetBlockEntityNbtResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     if let Some(bytes) = world.get_block_entity_nbt(WitBlockPos {
         x: request.x,
         y: request.y,
@@ -814,7 +811,7 @@ pub fn ffi_native_bridge_set_block_entity_nbt_impl(
     request: SetBlockEntityNbtRequest,
 ) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-    ensure_chunk_loaded(&world, request.x, request.z);
+    ensure_chunk_loaded(&world, request.x, request.z)?;
     let pos = WitBlockPos {
         x: request.x,
         y: request.y,
@@ -834,6 +831,7 @@ pub fn ffi_native_bridge_set_block_entity_nbt_impl(
             pos.y,
             pos.z
         );
+        return None;
     }
     Some(())
 }

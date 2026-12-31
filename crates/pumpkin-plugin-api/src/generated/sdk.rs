@@ -416,25 +416,26 @@ macro_rules! sdk_exports {
         TargetReason, TeleportCause, EnchantmentOffer, EnchantmentValue, PlayerJoinEvent,
         PlayerLeaveEvent, PlayerTransferEvent, PlayerLoginEvent, PlayerChatEvent,
         PlayerCommandSendEvent, PlayerPermissionCheckEvent, PlayerMoveEvent,
-        PlayerTeleportEvent, TeleportDetails, PlayerChangeWorldEvent, PlayerRespawnEvent,
-        PlayerExpChangeEvent, PlayerItemHeldEvent, PlayerChangedMainHandEvent,
-        PlayerGamemodeChangeEvent, PlayerCustomPayloadEvent, PlayerFishEvent,
-        PlayerEggThrowEvent, PlayerInteractUnknownEntityEvent, PlayerInteractEntityEvent,
-        PlayerInteractEvent, PlayerToggleSneakEvent, PlayerToggleFlightEvent,
-        PlayerToggleSprintEvent, InventoryClickEvent, InventoryCloseEvent,
+        PlayerTeleportEvent, TeleportDetails, TeleportDestination,
+        PlayerChangeWorldEvent, PlayerRespawnEvent, PlayerExpChangeEvent,
+        PlayerItemHeldEvent, PlayerChangedMainHandEvent, PlayerGamemodeChangeEvent,
+        PlayerCustomPayloadEvent, PlayerFishEvent, PlayerEggThrowEvent,
+        PlayerInteractUnknownEntityEvent, PlayerInteractEntityEvent, PlayerInteractEvent,
+        PlayerToggleSneakEvent, PlayerToggleFlightEvent, PlayerToggleSprintEvent,
+        InventoryClickEvent, InventoryClickDetails, InventoryCloseEvent,
         BlockRedstoneEvent, BlockBreakEvent, BlockBurnEvent, BlockDestroyEvent,
-        BlockCanBuildEvent, BlockGrowEvent, BlockPlaceEvent, BedrockFormResponseEvent,
-        DialogClickActionEvent, DialogShowEvent, DialogClearEvent, ServerCommandEvent,
-        ServerListPingEvent, ServerLoadEvent, SpawnChangeEvent, ServerBroadcastEvent,
-        ServerTickStartEvent, ServerTickEndEvent, TabCompleteEvent, PluginEnableEvent,
-        PluginDisableEvent, ServiceRegisterEvent, ServiceUnregisterEvent,
-        PacketReceivedEvent, PacketSentEvent, PacketSentOrder,
-        JavaConnectionPacketReceivedEvent, JavaConnectionPacketSentEvent,
-        BedrockConnectionPacketReceivedEvent, BedrockConnectionPacketSentEvent,
-        ChunkLoadEvent, ChunkSaveEvent, ChunkSendEvent, EntityDamageEvent,
-        EntityDeathEvent, PlayerDeathEvent, EntitySpawnEvent, EntityCombustEvent,
-        EntityRegainHealthEvent, EntityAirChangeEvent, EntityBreedEvent,
-        EntityDismountEvent, EntityDyeEvent, EntityEnterLoveModeEvent,
+        BlockCanBuildEvent, BlockCanBuildDetails, BlockGrowEvent, BlockPlaceEvent,
+        BlockPlaceDetails, BedrockFormResponseEvent, DialogClickActionEvent,
+        DialogShowEvent, DialogClearEvent, ServerCommandEvent, ServerListPingEvent,
+        ServerLoadEvent, SpawnChangeEvent, ServerBroadcastEvent, ServerTickStartEvent,
+        ServerTickEndEvent, TabCompleteEvent, PluginEnableEvent, PluginDisableEvent,
+        ServiceRegisterEvent, ServiceUnregisterEvent, PacketReceivedEvent,
+        PacketSentEvent, PacketSentOrder, JavaConnectionPacketReceivedEvent,
+        JavaConnectionPacketSentEvent, BedrockConnectionPacketReceivedEvent,
+        BedrockConnectionPacketSentEvent, ChunkLoadEvent, ChunkSaveEvent, ChunkSendEvent,
+        EntityDamageEvent, EntityDeathEvent, PlayerDeathEvent, EntitySpawnEvent,
+        EntityCombustEvent, EntityRegainHealthEvent, EntityAirChangeEvent,
+        EntityBreedEvent, EntityDismountEvent, EntityDyeEvent, EntityEnterLoveModeEvent,
         EntityExplodeEvent, EntityMountEvent, EntityPickupItemEvent, EntityPortalEvent,
         EntityResurrectEvent, EntityShootBowEvent, EntityTameEvent, EntityTargetEvent,
         EntityTeleportEvent, EntityToggleGlideEvent, EntityTransformEvent,
@@ -449,12 +450,12 @@ macro_rules! sdk_exports {
         ChunkUnloadEvent, EntitiesLoadEvent, EntitiesUnloadEvent, GenericGameEvent,
         LootGenerateEvent, PortalCreateEvent, StructureGrowEvent, TimeSkipEvent,
         WorldInitEvent, WorldSaveEvent, InventoryOpenEvent, InventoryDragEvent,
-        CraftItemEvent, FurnaceSmeltEvent, BrewEvent, BrewingStandFuelEvent,
-        FurnaceBurnEvent, FurnaceExtractEvent, FurnaceStartSmeltEvent,
-        HopperInventorySearchEvent, InventoryCreativeEvent, InventoryInteractEvent,
-        InventoryMoveItemEvent, InventoryPickupItemEvent, PrepareAnvilEvent,
-        PrepareGrindstoneEvent, PrepareInventoryResultEvent, PrepareItemCraftEvent,
-        PrepareSmithingEvent, SmithItemEvent, TradeSelectEvent,
+        InventoryDragDetails, CraftItemEvent, FurnaceSmeltEvent, BrewEvent,
+        BrewingStandFuelEvent, FurnaceBurnEvent, FurnaceExtractEvent,
+        FurnaceStartSmeltEvent, HopperInventorySearchEvent, InventoryCreativeEvent,
+        InventoryInteractEvent, InventoryMoveItemEvent, InventoryPickupItemEvent,
+        PrepareAnvilEvent, PrepareGrindstoneEvent, PrepareInventoryResultEvent,
+        PrepareItemCraftEvent, PrepareSmithingEvent, SmithItemEvent, TradeSelectEvent,
         VehicleBlockCollisionEvent, VehicleCollisionEvent, VehicleCreateEvent,
         VehicleDamageEvent, VehicleDestroyEvent, VehicleEnterEvent,
         VehicleEntityCollisionEvent, VehicleExitEvent, VehicleMoveEvent,
@@ -548,11 +549,12 @@ macro_rules! sdk_exports {
         };
     };
     (types scheduler) => {
-        pub use $crate::host::scheduler:: {};
+        pub use $crate::host::scheduler:: { TaskTarget, OwnedTask };
     };
     (scheduler) => {
         sdk_exports!(types scheduler); pub use $crate::host::scheduler:: {
-        schedule_delayed_task, schedule_repeating_task, cancel_task };
+        schedule_delayed_task, schedule_repeating_task, cancel_task, schedule_owned_task,
+        cancel_owned_task, owns_chunks, owns_entity };
     };
     (types game_events) => {
         pub use $crate::host::game_events:: { GameEvent };

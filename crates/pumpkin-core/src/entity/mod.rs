@@ -111,6 +111,7 @@ pub mod projectile_deflection;
 pub mod shearable;
 pub mod spawn_util;
 pub mod synched_entity_data;
+pub mod task_target;
 pub mod tnt;
 pub mod r#type;
 pub mod vehicle;
@@ -5972,6 +5973,7 @@ impl Entity {
         let Some(new_entity) =
             crate::entity::r#type::load_static_entity_from_nbt(&nbt, position, dest_world)
         else {
+            task_target::transfer(&old_arc, None);
             transfer_players(None);
             return None;
         };
@@ -5991,6 +5993,7 @@ impl Entity {
             new_base.add_passenger_silently(new_entity.clone(), new_passenger);
         }
         let added = dest_world.add_entity_silent(new_entity.clone());
+        task_target::transfer(&old_arc, added.then_some(&new_entity));
         transfer_players(added.then_some(new_base.entity_id));
         added.then_some(new_entity)
     }
@@ -8712,6 +8715,7 @@ mod cross_dimension_teleport_tests {
             .set_target(Some(holder.clone()));
         assert!(vex.get_entity().leash_to(holder.clone()));
 
+        let target = super::task_target::EntityTaskTarget::track(&vex);
         vex.teleport(dest, Some(90.0), Some(15.0), end_world.clone());
 
         assert!(vex.get_entity().removal_reason.load() == Some(RemovalReason::ChangedDimension));
@@ -8720,6 +8724,11 @@ mod cross_dimension_teleport_tests {
             .get_entity_by_uuid(vex_uuid)
             .ok_or("vex missing in destination world")?;
         assert_ne!(new_vex.get_entity().entity_id, vex.get_entity().entity_id);
+        assert!(
+            target
+                .current()
+                .is_some_and(|entity| Arc::ptr_eq(&entity, &new_vex))
+        );
         assert!(Arc::ptr_eq(&new_vex.get_entity().world.load(), &end_world));
         assert_eq!(new_vex.get_entity().pos.load(), dest);
         assert_eq!(new_vex.get_entity().last_pos.load(), dest);

@@ -946,43 +946,13 @@ pub trait ScreenHandler: Send + Sync {
                     .cursor_stack
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let initial_count = cursor_stack.item_count;
-                let mut remaining = initial_count;
-                let slots_count = behaviour.drag_slots.len();
-                for slot_index in &behaviour.drag_slots {
-                    let Some(slot) = behaviour.slots.get(*slot_index as usize).cloned() else {
-                        continue;
-                    };
-                    let stack = slot.get_stack();
-
-                    if behaviour.can_put_in_slot(*slot_index as usize)
-                        && (stack.are_items_and_components_equal(&cursor_stack) || stack.is_empty())
-                        && slot.can_insert(&cursor_stack)
-                    {
-                        let mut inserting_count = match drag_button {
-                            0 => (initial_count as usize)
-                                .checked_div(slots_count)
-                                .map_or(0, |c| c as u8),
-                            1 => 1,
-                            2 => cursor_stack.get_max_stack_size(),
-                            _ => 0,
-                        };
-                        inserting_count = inserting_count
-                            .min(
-                                slot.get_max_item_count_for_stack(&cursor_stack)
-                                    .saturating_sub(stack.item_count),
-                            )
-                            .min(if drag_button == 2 { u8::MAX } else { remaining });
-                        if inserting_count > 0 {
-                            let leftover = slot.insert_stack_count(
-                                cursor_stack.copy_with_count(inserting_count),
-                                inserting_count,
-                            );
-                            let inserted = inserting_count.saturating_sub(leftover.item_count);
-                            remaining = remaining.saturating_sub(inserted);
-                        }
-                    }
-                }
+                let remaining =
+                    behaviour.distribute_drag(&cursor_stack, drag_button, |index, _, amount| {
+                        let slot = &behaviour.slots[index as usize];
+                        let leftover =
+                            slot.insert_stack_count(cursor_stack.copy_with_count(amount), amount);
+                        amount.saturating_sub(leftover.item_count)
+                    });
                 cursor_stack.set_count(remaining);
                 if cursor_stack.is_empty() {
                     *cursor_stack = ItemStack::EMPTY.clone();
@@ -1519,6 +1489,56 @@ pub enum ClickType {
 }
 
 impl ScreenHandlerBehaviour {
+    fn distribute_drag(
+        &self,
+        cursor: &ItemStack,
+        mode: i32,
+        mut place: impl FnMut(u32, u8, u8) -> u8,
+    ) -> u8 {
+        let mut remaining = cursor.item_count;
+        let per_slot = match mode {
+            0 => usize::from(remaining)
+                .checked_div(self.drag_slots.len())
+                .unwrap_or_default() as u8,
+            1 => 1,
+            2 => cursor.get_max_stack_size(),
+            _ => return remaining,
+        };
+        for &index in &self.drag_slots {
+            let Some(slot) = self.slots.get(index as usize) else {
+                continue;
+            };
+            let stack = slot.get_stack();
+            if !self.can_put_in_slot(index as usize)
+                || !(stack.is_empty() || stack.are_items_and_components_equal(cursor))
+                || !slot.can_insert(cursor)
+            {
+                continue;
+            }
+            let space = slot
+                .get_max_item_count_for_stack(cursor)
+                .saturating_sub(stack.item_count);
+            let amount = per_slot
+                .min(space)
+                .min(if mode == 2 { u8::MAX } else { remaining });
+            if amount > 0 {
+                remaining = remaining.saturating_sub(place(index, stack.item_count, amount));
+            }
+        }
+        remaining
+    }
+
+    /// Returns the proposed final counts without updating the cursor or any slot.
+    #[must_use]
+    pub fn preview_drag(&self, cursor: &ItemStack, mode: i32) -> (Vec<(u32, u8)>, u8) {
+        let mut slots = Vec::with_capacity(self.drag_slots.len());
+        let remaining = self.distribute_drag(cursor, mode, |index, count, amount| {
+            slots.push((index, count + amount));
+            amount
+        });
+        (slots, remaining)
+    }
+
     #[must_use]
     pub fn new(sync_id: u8, window_type: Option<WindowType>) -> Self {
         Self {

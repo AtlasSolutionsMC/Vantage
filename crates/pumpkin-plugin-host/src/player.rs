@@ -1900,6 +1900,20 @@ impl Player {
             .teleport_with_cause(position.into(), yaw, pitch, world, TeleportCause::Plugin);
     }
 
+    /// Loads the target from outside a region callback and reports whether the move committed.
+    #[api(since = "0.2.1")]
+    pub async fn teleport_checked(
+        &self,
+        position: Position,
+        yaw: f32,
+        pitch: f32,
+        world: World,
+    ) -> bool {
+        self.0
+            .teleport_for_plugin(world, position.into(), yaw, pitch)
+            .await
+    }
+
     /// Teleports the player to another world at a specific position.
     pub async fn teleport_world(
         &self,

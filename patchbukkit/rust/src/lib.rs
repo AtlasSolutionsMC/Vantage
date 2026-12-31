@@ -200,9 +200,14 @@ pub fn on_unload_wit(_context: WitContext) -> Result<(), String> {
             .command_tx
             .blocking_send(JvmCommand::DisableAllPlugins { respond_to: tx })
             .map_err(|e| format!("Failed to send command to disable all plugins: {e}"))?;
-        rx.blocking_recv()
+        let disabled = rx
+            .blocking_recv()
             .map_err(|e| format!("Unable to receive response from disable all plugins: {e}"))?
-            .map_err(|e| format!("Failed to disable all plugins: {e}"))?;
+            .map_err(|e| format!("Failed to disable all plugins: {e}"));
+        plugin
+            .runtime
+            .block_on(crate::java::native_callbacks::scheduler::drain_async_tasks());
+        disabled?;
     }
 
     {

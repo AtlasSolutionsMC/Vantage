@@ -5193,6 +5193,11 @@ interface event {
         cause: teleport-cause
     }
 
+    record teleport-destination {
+        /// World of the reserved destination, before the player moves.
+        destination-world: uuid
+    }
+
     /// An event that occurs when a player gets teleported to another world.
     ///
     /// `new_world` and the position/yaw/pitch fields are mutable; when not
@@ -5450,6 +5455,15 @@ interface event {
         cancelled: bool
     }
 
+    record inventory-click-details {
+        /// The matched recipe when clicking a crafting result.
+        recipe-id: option<string>,
+        /// The clicked slot's stack to keep when listeners edit it.
+        current-item: item-stack,
+        /// The cursor stack to keep when listeners edit it.
+        carried-item: item-stack
+    }
+
     /// Event that is triggered when a player closes an inventory.
     record inventory-close-event {
         /// The player who closed the inventory.
@@ -5535,6 +5549,12 @@ interface event {
         cancelled: bool
     }
 
+    record block-can-build-details {
+        block-pos: block-pos,
+        state-id: u16,
+        hand: hand
+    }
+
     /// An event that occurs when a block grows.
     ///
     /// Scope:
@@ -5573,6 +5593,14 @@ interface event {
         /// A boolean indicating whether the player can build.
         can-build: bool,
         cancelled: bool
+    }
+
+    record block-place-details {
+        clicked-pos: block-pos,
+        state-id: u16,
+        hand: hand,
+        /// The item used for the placement, before callbacks can replace the hand.
+        item-in-hand: item-stack
     }
 
     /// An event that occurs when a player responds to a Bedrock custom form.
@@ -6396,6 +6424,17 @@ interface event {
         /// The player dragging items.
         player: player,
         cancelled: bool
+    }
+
+    record inventory-drag-details {
+        /// Final stack counts by raw slot. Each stack has the original cursor's components.
+        new-items: list<tuple<u32, u8>>,
+        cursor-count: u8,
+        right-click: bool,
+        /// The cursor copied before any inventory callbacks.
+        old-cursor: item-stack,
+        /// The cursor to keep after an accepted drag.
+        cursor: item-stack
     }
 
     /// An event that occurs when a player crafts an item.
@@ -8350,6 +8389,9 @@ interface event {
         /// Separate from the original record so older handlers can still read and update it.
         teleport-details: func() -> result<teleport-details>;
         set-teleport-details: func(data: teleport-details) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        teleport-destination: func() -> result<teleport-destination>;
+        set-teleport-destination: func(data: teleport-destination) -> result;
 
         get-player-change-world: func() -> result<player-change-world-event>;
         set-player-change-world: func(data: player-change-world-event) -> result;
@@ -8398,6 +8440,9 @@ interface event {
 
         get-inventory-click: func() -> result<inventory-click-event>;
         set-inventory-click: func(data: inventory-click-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        inventory-click-details: func() -> result<inventory-click-details>;
+        set-inventory-click-details: func(data: inventory-click-details) -> result;
 
         get-inventory-close: func() -> result<inventory-close-event>;
         set-inventory-close: func(data: inventory-close-event) -> result;
@@ -8416,12 +8461,18 @@ interface event {
 
         get-block-can-build: func() -> result<block-can-build-event>;
         set-block-can-build: func(data: block-can-build-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        block-can-build-details: func() -> result<block-can-build-details>;
+        set-block-can-build-details: func(data: block-can-build-details) -> result;
 
         get-block-grow: func() -> result<block-grow-event>;
         set-block-grow: func(data: block-grow-event) -> result;
 
         get-block-place: func() -> result<block-place-event>;
         set-block-place: func(data: block-place-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        block-place-details: func() -> result<block-place-details>;
+        set-block-place-details: func(data: block-place-details) -> result;
 
         get-dialog-click-action: func() -> result<dialog-click-action-event>;
         set-dialog-click-action: func(data: dialog-click-action-event) -> result;
@@ -8683,6 +8734,9 @@ interface event {
 
         get-inventory-drag: func() -> result<inventory-drag-event>;
         set-inventory-drag: func(data: inventory-drag-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        inventory-drag-details: func() -> result<inventory-drag-details>;
+        set-inventory-drag-details: func(data: inventory-drag-details) -> result;
 
         get-craft-item: func() -> result<craft-item-event>;
         set-craft-item: func(data: craft-item-event) -> result;
@@ -14662,6 +14716,9 @@ interface player {
         set-server-links: func(links: list<server-link>);
         /// Teleports the player to a position in a world.
         teleport: async func(position: position, yaw: option<f32>, pitch: option<f32>, %world: %world);
+        /// Loads the target from outside a region callback and reports whether the move committed.
+        @since(version = 0.2.1)
+        teleport-checked: async func(position: position, yaw: f32, pitch: f32, %world: %world) -> bool;
         /// Teleports the player to another world at a specific position.
         teleport-world: async func(world-ref: %world, position: position, yaw: option<f32>, pitch: option<f32>);
         /// Forces the player to respawn.
@@ -15239,6 +15296,28 @@ interface recipe {
 // Generated from pumpkin-plugin-host by pumpkin-api-compiler.
 @since(version = 0.1.0)
 interface scheduler {
+    use uuid.{uuid};
+
+    /// An exact world and chunk, or a live entity identified by UUID and runtime ID.
+    @since(version = 0.2.1)
+    variant task-target {
+        global,
+        chunk(tuple<uuid, s32, s32>),
+        entity(tuple<uuid, s32>),
+    }
+
+    /// Tick callbacks complete before the next simulation phase. Retirement is terminal.
+    @since(version = 0.2.1)
+    record owned-task {
+        target: task-target,
+        /// Native bridges that enforce read-only callbacks may opt into concurrent chunk dispatch.
+        parallel-reads: bool,
+        handler-id: u32,
+        retired-handler-id: u32,
+        delay-ticks: u64,
+        period-ticks: option<u64>,
+    }
+
     /// Schedules a task to be executed once after the specified number of ticks.
     ///
     /// * `handler-id`: The unique ID of the handler to call when the task executes.
@@ -15260,6 +15339,22 @@ interface scheduler {
     ///
     /// * `task-id`: The ID of the task to cancel.
     cancel-task: func(task-id: u32);
+
+    /// Resolves the target now and revalidates its owner at each dispatch.
+    @since(version = 0.2.1)
+    schedule-owned-task: func(task: owned-task) -> option<u64>;
+
+    /// Cancels pending occurrences belonging to the calling plugin.
+    @since(version = 0.2.1)
+    cancel-owned-task: func(task-id: u64) -> bool;
+
+    /// Checks every chunk of an inclusive rectangle against the active invocation.
+    @since(version = 0.2.1)
+    owns-chunks: func(world-id: uuid, min-x: s32, min-z: s32, max-x: s32, max-z: s32) -> bool;
+
+    /// Checks the live entity and its current position, including a pending owner change.
+    @since(version = 0.2.1)
+    owns-entity: func(entity-uuid: uuid, entity-id: s32) -> bool;
 }
 
 // scoreboard.wit

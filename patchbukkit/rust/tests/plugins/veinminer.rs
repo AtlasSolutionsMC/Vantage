@@ -83,6 +83,7 @@ pub async fn verify_veinminer_heavily(harness: &TestServerHarness) {
                 block_z: 10,
                 exp: 2,
                 drop: true,
+                ..Default::default()
             }),
         )
         .await;
@@ -136,6 +137,7 @@ pub async fn verify_veinminer_heavily(harness: &TestServerHarness) {
                     block_z: 0,
                     exp: 3,
                     drop: true,
+                    ..Default::default()
                 }),
             )
             .await;
@@ -172,6 +174,7 @@ pub async fn verify_veinminer_heavily(harness: &TestServerHarness) {
                 block_z: 0,
                 exp: 0,
                 drop: true,
+                ..Default::default()
             }),
         )
         .await;

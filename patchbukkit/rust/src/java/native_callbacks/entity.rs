@@ -416,22 +416,43 @@ pub fn ffi_native_bridge_set_gamemode_impl(request: SetGamemodeRequest) -> Optio
     })
 }
 
+pub fn ffi_native_bridge_teleport_player_checked_impl(
+    request: TeleportEntityRequest,
+) -> Option<bool> {
+    let id = request.entity_id?;
+    let location = request.location?;
+    let pos = location.position?;
+    let world_id = uuid::Uuid::parse_str(&location.world?.uuid?.value).ok()?;
+    let Some(world) = find_world_exact(world_id) else {
+        return Some(false);
+    };
+    Some(
+        with_player(request.uuid.as_ref(), |player| {
+            player.as_entity().get_id() as i32 == id
+                && player.teleport_checked(
+                    (pos.x, pos.y, pos.z),
+                    location.yaw,
+                    location.pitch,
+                    world,
+                )
+        })
+        .unwrap_or(false),
+    )
+}
+
 pub fn ffi_native_bridge_teleport_entity_impl(request: TeleportEntityRequest) -> Option<()> {
     let loc = request.location?;
     let pos = loc.position?;
     let yaw = loc.yaw;
     let pitch = loc.pitch;
-    let requested_world_uuid = loc
-        .world
-        .as_ref()
-        .and_then(|w| w.uuid.as_ref())
-        .and_then(|u| uuid::Uuid::parse_str(&u.value).ok());
+    let mut destination = match loc.world.and_then(|world| world.uuid) {
+        Some(id) => Some(find_world_exact(uuid::Uuid::parse_str(&id.value).ok()?)?),
+        None => None,
+    };
 
     if let Some(()) = with_player(request.uuid.as_ref(), |player| {
         let _guard = NativeBridgeWriteGuard::enter();
-        let target_world = requested_world_uuid
-            .and_then(find_world_exact)
-            .unwrap_or_else(|| player.get_world());
+        let target_world = destination.take().unwrap_or_else(|| player.get_world());
         player.teleport((pos.x, pos.y, pos.z), Some(yaw), Some(pitch), target_world);
     }) {
         return Some(());
@@ -439,9 +460,7 @@ pub fn ffi_native_bridge_teleport_entity_impl(request: TeleportEntityRequest) ->
 
     let uuid = uuid::Uuid::parse_str(&request.uuid.as_ref()?.value).ok()?;
     let entity = find_entity(uuid)?;
-    let target_world = requested_world_uuid
-        .and_then(find_world_exact)
-        .unwrap_or_else(|| entity.get_world());
+    let target_world = destination.unwrap_or_else(|| entity.get_world());
     let _guard = NativeBridgeWriteGuard::enter();
     entity.teleport_with_rotation((pos.x, pos.y, pos.z), yaw, pitch, target_world);
     Some(())
@@ -1312,6 +1331,10 @@ pub fn ffi_native_bridge_send_plugin_message_impl(request: SendPluginMessageRequ
 pub fn ffi_native_bridge_update_boss_bar_impl(request: UpdateBossBarRequest) -> Option<()> {
     let bossbar_uuid = uuid::Uuid::parse_str(&request.bossbar_uuid.as_ref()?.value).ok()?;
     with_player(request.player_uuid.as_ref(), |player| {
+        // ServerBossEvent already sent Java's packet through the virtual channel.
+        if player.as_java().is_some() {
+            return;
+        }
         let title = if request.action == 0 || request.action == 3 {
             Some(WitTextComponent::from_legacy_string(&request.title))
         } else {

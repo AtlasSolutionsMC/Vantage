@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use futures::FutureExt;
 use pumpkin_scheduler::RegionContext;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wasmtime::{Store, component::Accessor};
@@ -68,6 +69,18 @@ struct StoreShared<T, P> {
 /// Cloneable submission and observation capability for one Wasmtime Store.
 pub struct StoreHandle<T, P> {
     shared: Arc<StoreShared<T, P>>,
+}
+
+/// One tick's related calls share admission but each carries its own region reservation.
+pub struct GuestBatch(RootAdmissionGuard);
+
+impl GuestBatch {
+    /// Each task must reserve its own target rather than borrowing the tick caller's regions.
+    pub fn run<R>(&self, operation: impl FnOnce() -> R) -> R {
+        RegionContext::with_optional(None, || {
+            crate::chain::sync_scope(self.0.context(), operation)
+        })
+    }
 }
 
 impl<T, P> Clone for StoreHandle<T, P> {
@@ -172,9 +185,18 @@ where
                 reentry: Arc::clone(&self.shared.reentry),
             }))
             .map_err(|_| self.terminal_error("Wasm plugin store driver is not running"))?;
-        RegionContext::suspend_execution(|| receiver.recv()).unwrap_or_else(|_| {
-            Err(self.terminal_error("Wasm plugin accessor operation did not complete"))
-        })
+        let wait = || {
+            RegionContext::suspend_execution(|| receiver.recv()).unwrap_or_else(|_| {
+                Err(self.terminal_error("Wasm plugin accessor operation did not complete"))
+            })
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        }
     }
 
     /// The submitting thread's chain one level deeper, leased while it is live so the job can
@@ -246,6 +268,17 @@ where
         R: Send + 'static,
     {
         self.call_guest_from_packet_writer(None, call).await
+    }
+
+    /// A tick cannot wait behind a plugin that may itself be waiting for the tick.
+    pub fn try_guest_batch(&self) -> wasmtime::Result<Option<GuestBatch>> {
+        self.ensure_accepting("Wasm plugin store is shutting down")?;
+        self.shared
+            .policy
+            .acquire_root()
+            .now_or_never()
+            .transpose()
+            .map(|guard| guard.map(GuestBatch))
     }
 
     /// Queues a guest call and carries the writer identity to any reentrant host imports.
@@ -649,6 +682,74 @@ mod tests {
     };
     use wasmtime::{Config, Engine, Store};
 
+    struct Spawner;
+
+    impl crate::RuntimeSpawner for Spawner {
+        fn spawn(&self, task: crate::SpawnFuture) -> Result<(), crate::SpawnError> {
+            drop(tokio::spawn(task));
+            Ok(())
+        }
+
+        fn spawn_blocking(
+            &self,
+            task: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<(), crate::SpawnError> {
+            drop(tokio::task::spawn_blocking(task));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocking_accessor_leaves_a_tokio_worker_available() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (finished, received) = std::sync::mpsc::sync_channel(1);
+        drop(runtime.spawn(async move {
+            let mut config = Config::new();
+            config.wasm_component_model(true);
+            config.wasm_component_model_async(true);
+            config.concurrency_support(true);
+            let engine = Engine::new(&config).expect("test engine");
+            let executor = crate::StoreExecutor::start(
+                Store::new(&engine, 0u32),
+                crate::ReentryPolicy::new(),
+                Arc::new(Spawner),
+            )
+            .await
+            .expect("test store");
+            let handle = executor.handle();
+            let result = tokio::spawn(async move {
+                handle.run_with_accessor_blocking(|accessor| {
+                    Box::pin(async move {
+                        Ok(accessor.with(|mut access| {
+                            *access.data_mut() += 1;
+                            *access.data_mut()
+                        }))
+                    })
+                })
+            })
+            .await;
+            executor
+                .shutdown(|_| Box::pin(async { Ok(()) }))
+                .await
+                .expect("shutdown store");
+            finished.send(result).expect("report accessor result");
+        }));
+        // Use an external deadline: the regression blocks the runtime's only timer worker too.
+        let result = received.recv_timeout(Duration::from_secs(5));
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        assert_eq!(
+            result
+                .expect("accessor stalled the runtime")
+                .expect("accessor task")
+                .expect("accessor call"),
+            1
+        );
+    }
+
     #[test]
     fn expired_guest_group_cannot_inherit_a_new_root_call() {
         use super::{ReentryContext, ReentryState};
@@ -715,20 +816,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_guest_calls_retain_ownership_until_blocking_work_finishes() {
-        struct Spawner;
-        impl crate::RuntimeSpawner for Spawner {
-            fn spawn(&self, task: crate::SpawnFuture) -> Result<(), crate::SpawnError> {
-                drop(tokio::spawn(task));
-                Ok(())
-            }
-            fn spawn_blocking(
-                &self,
-                task: Box<dyn FnOnce() + Send + 'static>,
-            ) -> Result<(), crate::SpawnError> {
-                drop(tokio::task::spawn_blocking(task));
-                Ok(())
-            }
-        }
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.wasm_component_model_async(true);

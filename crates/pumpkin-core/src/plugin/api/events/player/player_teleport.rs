@@ -1,6 +1,7 @@
 use pumpkin_macros::{Event, cancellable};
 use pumpkin_util::math::vector3::Vector3;
 use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::entity::player::Player;
 
@@ -58,6 +59,10 @@ pub struct PlayerTeleportEvent {
     /// Why the player is teleported.
     #[event(extension = "teleport-details")]
     pub cause: TeleportCause,
+
+    /// World of the reserved destination, before the player moves.
+    #[event(extension = "teleport-destination")]
+    pub destination_world: Uuid,
 }
 
 impl PlayerTeleportEvent {
@@ -70,6 +75,7 @@ impl PlayerTeleportEvent {
     /// - `yaw`: The new yaw, or `None` to keep the view.
     /// - `pitch`: The new pitch, or `None` to keep the view.
     /// - `cause`: Why the player is teleported.
+    /// - `destination_world`: The requested world's UUID.
     ///
     /// # Returns
     /// A new instance of `PlayerTeleportEvent`.
@@ -80,6 +86,7 @@ impl PlayerTeleportEvent {
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
+        destination_world: Uuid,
     ) -> Self {
         Self {
             player,
@@ -88,6 +95,7 @@ impl PlayerTeleportEvent {
             yaw,
             pitch,
             cause,
+            destination_world,
             cancelled: false,
         }
     }

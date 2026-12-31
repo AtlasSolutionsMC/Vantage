@@ -2,6 +2,7 @@ syntax = "proto3";
 package patchbukkit.events;
 
 import "patchbukkit/common/types.proto";
+import "patchbukkit/itemstack.proto";
 
 option java_multiple_files = true;
 option java_package = "patchbukkit.events";
@@ -67,6 +68,10 @@ message InventoryClickEvent {
   string cursor_name = 7;
   int32 cursor_count = 8;
   int32 hotbar_button = 9;
+  patchbukkit.itemstack.ItemStack clicked_item = 10;
+  patchbukkit.itemstack.ItemStack cursor = 11;
+  string recipe_id = 12;
+  bool cancelled = 13;
 }
 
 message PlayerItemHeldEvent {
@@ -162,7 +167,9 @@ message PlayerCommandPreprocessEvent {
 
 message PlayerCommandSendEvent {
   patchbukkit.common.UUID player_uuid = 1;
+  // Older event payloads used this for a single incoming command.
   string command = 2;
+  repeated string commands = 3;
 }
 
 message PlayerCustomPayloadEvent {
@@ -484,6 +491,8 @@ message PlayerTeleportEvent {
   float to_pitch = 11;
   patchbukkit.common.UUID from_world_uuid = 12;
   patchbukkit.common.UUID to_world_uuid = 13;
+  string cause = 14;
+  bool cancelled = 15;
 }
 
 message PlayerToggleFlightEvent {

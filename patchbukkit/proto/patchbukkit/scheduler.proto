@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package patchbukkit.scheduler;
+
+import "patchbukkit/common/types.proto";
+
+option java_multiple_files = true;
+
+enum TaskKind {
+  GLOBAL = 0;
+  REGION = 1;
+  ENTITY = 2;
+  ASYNC = 3;
+}
+
+message TaskKey {
+  uint32 handler = 1;
+  uint64 generation = 2;
+}
+
+message TaskRequest {
+  TaskKey key = 1;
+  TaskKind kind = 2;
+  patchbukkit.common.UUID target = 3;
+  int32 chunk_x = 4;
+  int32 chunk_z = 5;
+  int32 entity_id = 6;
+  // Ticks for global/region/entity, nanoseconds for real-time asynchronous work.
+  uint64 delay = 7;
+  uint64 period = 8;
+}
+
+message OwnershipQuery {
+  patchbukkit.common.UUID target = 1;
+  optional int32 entity_id = 2;
+  int32 min_x = 3;
+  int32 min_z = 4;
+  int32 max_x = 5;
+  int32 max_z = 6;
+}

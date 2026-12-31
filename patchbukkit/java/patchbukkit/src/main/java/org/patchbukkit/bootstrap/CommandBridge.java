@@ -18,6 +18,8 @@ import net.bytebuddy.asm.Advice;
 import net.bytebuddy.dynamic.loading.ClassReloadingStrategy;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.PluginIdentifiableCommand;
 import org.bukkit.craftbukkit.CraftServer;
 import patchbukkit.bridge.NativeBridgeFfi;
 import patchbukkit.command.RegisterCommandRequest;
@@ -33,6 +35,18 @@ public final class CommandBridge {
     private static final Set<String> VANILLA_COMMANDS = ConcurrentHashMap.newKeySet();
 
     private CommandBridge() {}
+
+    public static boolean canUse(CommandSender sender, String label) {
+        Command command = org.bukkit.Bukkit.getServer().getCommandMap().getCommand(label);
+        if (command == null) {
+            if (!HeadlessPaperServer.isBooted()) return false;
+            var root = HeadlessPaperServer.get().getCommands().upstreamDispatcher.getRoot();
+            var node = root.getChild(label.toLowerCase(java.util.Locale.ROOT));
+            return node != null && node.canUse(org.bukkit.craftbukkit.command.VanillaCommandWrapper.getListener(sender));
+        }
+        if (command instanceof PluginIdentifiableCommand owned && !owned.getPlugin().isEnabled()) return false;
+        return command.testPermissionSilent(sender);
+    }
 
     public static void patch() {
         BridgePatcher.register(
@@ -421,13 +435,6 @@ public final class CommandBridge {
                         sender = nmsPlayer.getBukkitEntity();
                     }
                 }
-                if (sender == null) {
-                    var sp = org.patchbukkit.network.VirtualChannelManager.getInstance()
-                        .getOrCreateServerPlayer(uuid, senderName != null ? senderName : "Player", -1);
-                    if (sp != null) {
-                        sender = sp.getBukkitEntity();
-                    }
-                }
             }
             if (sender instanceof org.bukkit.craftbukkit.entity.CraftHumanEntity human) {
                 try {
@@ -435,14 +442,9 @@ public final class CommandBridge {
                         PlayerBridge.applyOpFromPumpkin(human, isOp);
                     }
                 } catch (Throwable ignored) {}
-            } else if (sender != null && isOp) {
-                try {
-                    sender.setOp(true);
-                } catch (Throwable ignored) {}
             }
-            if (sender != null) {
-                return sender;
-            }
+            if (sender == null) throw new IllegalStateException("Command sender is no longer online");
+            return sender;
         }
         if (HeadlessPaperServer.isBooted()) {
             return HeadlessPaperServer.get().server.getConsoleSender();
@@ -473,6 +475,15 @@ public final class CommandBridge {
     }
 
     public static boolean dispatchRaw(String senderUuid, String senderName, boolean isOp, String commandLine) {
+        return dispatch(senderUuid, senderName, isOp, commandLine, true);
+    }
+
+    /** The server has already sent the player's input through PlayerCommandPreprocessEvent. */
+    public static boolean dispatchFromServer(String senderUuid, String senderName, boolean isOp, String commandLine) {
+        return dispatch(senderUuid, senderName, isOp, commandLine, false);
+    }
+
+    private static boolean dispatch(String senderUuid, String senderName, boolean isOp, String commandLine, boolean preprocess) {
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();
         try {
             org.bukkit.command.CommandSender sender = resolveSender(senderUuid, senderName, isOp);
@@ -480,7 +491,7 @@ public final class CommandBridge {
             String fullWithSlash = rawMsg.startsWith("/") ? rawMsg : ("/" + rawMsg);
             String cmdWithoutSlash = fullWithSlash.substring(1).trim();
 
-            if (sender instanceof org.bukkit.entity.Player player) {
+            if (preprocess && sender instanceof org.bukkit.entity.Player player) {
                 try {
                     org.bukkit.event.player.PlayerCommandPreprocessEvent event =
                         new org.bukkit.event.player.PlayerCommandPreprocessEvent(player, fullWithSlash);
@@ -496,7 +507,7 @@ public final class CommandBridge {
                 } catch (Throwable t) {
                     LOGGER.log(Level.WARNING, "[PatchBukkit] Error firing PlayerCommandPreprocessEvent for: " + commandLabel(fullWithSlash), redacted(t));
                 }
-            } else if (sender != null) {
+            } else if (!(sender instanceof org.bukkit.entity.Player)) {
                 try {
                     org.bukkit.event.server.ServerCommandEvent event =
                         new org.bukkit.event.server.ServerCommandEvent(sender, cmdWithoutSlash);
@@ -516,6 +527,7 @@ public final class CommandBridge {
                 }
             }
 
+            if (!canUse(sender, cmdWithoutSlash.split("\\s+", 2)[0])) return false;
             if (HeadlessPaperServer.isBooted()) {
                 try {
                     boolean handled = HeadlessPaperServer.get().server.dispatchCommand(sender, cmdWithoutSlash);
@@ -528,6 +540,7 @@ public final class CommandBridge {
                         + sender.getName() + " (" + sender.getClass().getSimpleName() + ") op=" + sender.isOp());
                 } catch (Throwable t) {
                     LOGGER.log(Level.WARNING, "[PatchBukkit] dispatchCommand threw for '" + commandLabel(cmdWithoutSlash) + "' sender=" + sender.getName(), redacted(t));
+                    return false;
                 }
                 try {
                     boolean r = HeadlessPaperServer.get().server.getCommandMap().dispatch(sender, cmdWithoutSlash);
@@ -560,6 +573,8 @@ public final class CommandBridge {
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();
         try {
             org.bukkit.command.CommandSender sender = resolveSender(senderUuid, senderName, isOp);
+            String raw = fullCommand.startsWith("/") ? fullCommand.substring(1) : fullCommand;
+            if (!canUse(sender, raw.split("\\s+", 2)[0])) return new String[0];
             org.bukkit.Location loc = null;
             if (worldName != null && !worldName.isBlank()) {
                 org.bukkit.World world = org.bukkit.Bukkit.getWorld(worldName);
@@ -568,19 +583,15 @@ public final class CommandBridge {
                         world = org.bukkit.Bukkit.getWorld(java.util.UUID.fromString(worldName));
                     } catch (IllegalArgumentException ignored) {}
                 }
-                if (world == null && !org.bukkit.Bukkit.getWorlds().isEmpty()) {
-                    world = org.bukkit.Bukkit.getWorlds().get(0);
-                }
                 if (world != null) {
                     loc = new org.bukkit.Location(world, x, y, z);
                 }
             }
             List<String> list = HeadlessPaperServer.isBooted()
-                ? HeadlessPaperServer.get().server.getCommandMap().tabComplete(sender, fullCommand, loc)
-                : org.bukkit.Bukkit.getServer().getCommandMap().tabComplete(sender, fullCommand, loc);
+                ? HeadlessPaperServer.get().server.getCommandMap().tabComplete(sender, raw, loc)
+                : org.bukkit.Bukkit.getServer().getCommandMap().tabComplete(sender, raw, loc);
             if ((list == null || list.isEmpty()) && HeadlessPaperServer.isBooted()) {
                 try {
-                    String raw = fullCommand.startsWith("/") ? fullCommand.substring(1) : fullCommand;
                     var nmsCommands = HeadlessPaperServer.get().getCommands();
                     var nmsSource = org.bukkit.craftbukkit.command.VanillaCommandWrapper.getListener(sender);
                     var parseResults = nmsCommands.upstreamDispatcher.parse(raw, nmsSource);

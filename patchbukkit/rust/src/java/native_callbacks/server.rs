@@ -206,6 +206,8 @@ pub fn ffi_native_bridge_shutdown_server_impl(request: ShutdownServerRequest) ->
 
 pub fn ffi_native_bridge_broadcast_message_impl(request: BroadcastMessageRequest) -> Option<()> {
     let ctx = CALLBACK_CONTEXT.get()?;
+    // Permission checks and packet delivery can synchronously call back on a host worker.
+    let _yield = crate::java::jvm::worker::PrimaryLockYieldGuard::enter();
     if request.permission.is_empty() {
         let text = WitTextComponent::from_legacy_string(&request.message);
         let sender = WitTextComponent::text("Server");

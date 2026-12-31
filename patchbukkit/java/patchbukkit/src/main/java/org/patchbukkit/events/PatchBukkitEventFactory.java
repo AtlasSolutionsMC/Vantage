@@ -7,11 +7,19 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.craftbukkit.block.CraftBlock;
+import org.bukkit.craftbukkit.entity.CraftPlayer;
+import org.bukkit.craftbukkit.inventory.CraftItemStack;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.inventory.InventoryAction;
+import org.bukkit.event.player.PlayerTeleportEvent.TeleportCause;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.patchbukkit.bootstrap.InventoryBridge;
+import org.patchbukkit.bootstrap.WorldBridge;
 import patchbukkit.common.UUID;
 import patchbukkit.events.*;
 
@@ -67,6 +75,10 @@ public class PatchBukkitEventFactory {
             }
         }
 
+        // Registration can synchronously send a new command tree and re-enter this bridge.
+        if (protoEvent.getDataCase() == Event.DataCase.SERVER_TICK_START) {
+            org.patchbukkit.bootstrap.CommandBridge.checkAndSyncIfNeeded();
+        }
         synchronized (org.patchbukkit.bootstrap.SchedulerBridge.class) {
             Boolean prevThreadState = org.patchbukkit.bootstrap.HeadlessPaperServer.enterPrimaryThread();
             try {
@@ -85,7 +97,13 @@ public class PatchBukkitEventFactory {
                 if (event.isAsynchronous()) {
                     org.patchbukkit.bootstrap.HeadlessPaperServer.enterAsyncThread();
                 }
-                dispatchEventListeners(event, pluginName);
+                if (event instanceof org.bukkit.event.block.BlockPlaceEvent place && protoEvent.hasBlockPlace()) {
+                    var request = protoEvent.getBlockPlace();
+                    String proposed = request.getBlockState().isEmpty() ? request.getBlockPlaced() : request.getBlockState();
+                    WorldBridge.withPlacement((CraftBlock) place.getBlockPlaced(), proposed, () -> dispatchEventListeners(event, pluginName));
+                } else {
+                    dispatchEventListeners(event, pluginName);
+                }
                 return toFireEventResponse(event);
             } finally {
                 org.patchbukkit.bootstrap.HeadlessPaperServer.restoreThreadState(prevThreadState);
@@ -94,13 +112,17 @@ public class PatchBukkitEventFactory {
     }
 
     private static byte[] handlePlayerPermissionCheck(PlayerPermissionCheckEvent ev) {
-        boolean result = ev.getResult();
+        String perm = ev.getPermission();
+        boolean command = perm.startsWith("patchbukkit:command.");
+        boolean result = !command && ev.getResult();
         try {
-            if (ev.hasPlayerUuid() && !ev.getPermission().isEmpty() && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
+            if (ev.hasPlayerUuid() && !perm.isEmpty() && org.patchbukkit.bootstrap.HeadlessPaperServer.isBooted()) {
                 Player player = getPlayer(ev.getPlayerUuid().getValue());
                 if (player != null) {
-                    String perm = ev.getPermission();
-                    if (player.isPermissionSet(perm)
+                    if (command) {
+                        result = ev.getResult() && org.patchbukkit.bootstrap.CommandBridge.canUse(player,
+                            perm.substring("patchbukkit:command.".length()));
+                    } else if (player.isPermissionSet(perm)
                             || (Bukkit.getPluginManager() != null && Bukkit.getPluginManager().getPermission(perm) != null)) {
                         result = player.hasPermission(perm);
                     }
@@ -724,14 +746,18 @@ public class PatchBukkitEventFactory {
             case INVENTORY_DRAG -> {
                 var ev = event.getInventoryDrag();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
-                if (player == null) yield null;
-                yield new org.bukkit.event.inventory.InventoryDragEvent(
-                    player.getOpenInventory(),
-                    null,
-                    new ItemStack(org.bukkit.Material.AIR),
-                    false,
-                    java.util.Collections.emptyMap()
-                );
+                if (player == null || !ev.hasOldCursor()) yield null;
+                var cursor = CraftItemStack.asBukkitCopy(InventoryBridge.protoToNms(ev.getOldCursor()));
+                if (cursor.isEmpty()) yield null;
+                var items = new java.util.HashMap<Integer, ItemStack>();
+                ev.getSlotCountsMap().forEach((slot, count) -> items.put(slot, cursor.asQuantity(count)));
+                ItemStack newCursor = ev.hasCursor()
+                    ? CraftItemStack.asBukkitCopy(InventoryBridge.protoToNms(ev.getCursor()))
+                    : ev.getCursorCount() == 0 ? null : cursor.asQuantity(ev.getCursorCount());
+                var drag = new org.bukkit.event.inventory.InventoryDragEvent(player.getOpenInventory(),
+                    newCursor, cursor, ev.getRightClick(), items);
+                drag.setCancelled(ev.getCancelled());
+                yield drag;
             }
             case INVENTORY_INTERACT -> {
                 var ev = event.getInventoryInteract();
@@ -791,8 +817,11 @@ public class PatchBukkitEventFactory {
                 var ev = event.getBlockBreak();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
                 if (player == null) yield null;
-                Block b = player.getWorld().getBlockAt(ev.getBlockX(), ev.getBlockY(), ev.getBlockZ());
+                World world = ev.hasWorldUuid() ? getWorld(ev.getWorldUuid().getValue()) : player.getWorld();
+                if (world == null) yield null;
+                Block b = world.getBlockAt(ev.getBlockX(), ev.getBlockY(), ev.getBlockZ());
                 var bbe = new org.bukkit.event.block.BlockBreakEvent(b, player);
+                bbe.setCancelled(ev.getCancelled());
                 bbe.setExpToDrop(ev.getExp());
                 bbe.setDropItems(ev.getDrop());
                 yield bbe;
@@ -808,12 +837,12 @@ public class PatchBukkitEventFactory {
             case BLOCK_CAN_BUILD -> {
                 var ev = event.getBlockCanBuild();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
-                World w = player != null ? player.getWorld() : defaultWorld();
-                if (w == null) yield null;
-                org.bukkit.Material mat = org.bukkit.Material.matchMaterial(ev.getBlockToBuild());
-                if (mat == null || !mat.isBlock()) mat = org.bukkit.Material.STONE;
-                Block b = w.getBlockAt(0, 64, 0);
-                yield new org.bukkit.event.block.BlockCanBuildEvent(b, player, Bukkit.createBlockData(mat), ev.getBuildable());
+                World world = ev.hasWorldUuid() ? getWorld(ev.getWorldUuid().getValue()) : null;
+                if (world == null || ev.getBlockState().isEmpty()) yield null;
+                Block block = world.getBlockAt(ev.getBlockX(), ev.getBlockY(), ev.getBlockZ());
+                EquipmentSlot hand = ev.getOffHand() ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND;
+                yield new org.bukkit.event.block.BlockCanBuildEvent(block, player,
+                    WorldBridge.parseBlockState(ev.getBlockState()).asBlockData(), ev.getBuildable(), hand);
             }
             case BLOCK_COOK -> {
                 var ev = event.getBlockCook();
@@ -929,8 +958,18 @@ public class PatchBukkitEventFactory {
                 var ev = event.getBlockPlace();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
                 if (player == null) yield null;
-                Block b = player.getWorld().getBlockAt(ev.getBlockX(), ev.getBlockY(), ev.getBlockZ());
-                yield new org.bukkit.event.block.BlockPlaceEvent(b, b.getState(), b, player.getInventory().getItemInMainHand(), player, ev.getCanBuild(), org.bukkit.inventory.EquipmentSlot.HAND);
+                World world = ev.hasWorldUuid() ? getWorld(ev.getWorldUuid().getValue()) : player.getWorld();
+                if (world == null) yield null;
+                Block placed = world.getBlockAt(ev.getBlockX(), ev.getBlockY(), ev.getBlockZ());
+                Block clicked = world.getBlockAt(ev.getClickedX(), ev.getClickedY(), ev.getClickedZ());
+                EquipmentSlot hand = ev.getOffHand() ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND;
+                ItemStack item = ev.hasItemInHand()
+                    ? CraftItemStack.asBukkitCopy(InventoryBridge.protoToNms(ev.getItemInHand()))
+                    : player.getInventory().getItem(hand);
+                var place = new org.bukkit.event.block.BlockPlaceEvent(placed, placed.getState(), clicked,
+                    item, player, ev.getCanBuild(), hand);
+                place.setCancelled(ev.getCancelled());
+                yield place;
             }
             case BLOCK_RECEIVE_GAME -> {
                 var ev = event.getBlockReceiveGame();
@@ -1090,7 +1129,7 @@ public class PatchBukkitEventFactory {
                 var ev = event.getInventoryClick();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
                 if (player == null) yield null;
-                org.bukkit.inventory.InventoryView view = player.getOpenInventory();
+                org.bukkit.inventory.InventoryView view = InventoryBridge.createClickView(player.getOpenInventory(), ev);
                 int rawSlot = ev.getRawSlot();
                 org.bukkit.event.inventory.InventoryType.SlotType slotType;
                 try {
@@ -1110,37 +1149,28 @@ public class PatchBukkitEventFactory {
                     case "ControlDrop" -> org.bukkit.event.inventory.ClickType.CONTROL_DROP;
                     case "DoubleClick" -> org.bukkit.event.inventory.ClickType.DOUBLE_CLICK;
                     case "SwapOffhand" -> org.bukkit.event.inventory.ClickType.SWAP_OFFHAND;
-                    default -> rawClick.startsWith("NumberKey")
-                        ? org.bukkit.event.inventory.ClickType.NUMBER_KEY
-                        : org.bukkit.event.inventory.ClickType.LEFT;
+                    case "NumberKey" -> ev.getHotbarButton() == 40 ? org.bukkit.event.inventory.ClickType.SWAP_OFFHAND
+                        : org.bukkit.event.inventory.ClickType.NUMBER_KEY;
+                    case "Left" -> org.bukkit.event.inventory.ClickType.LEFT;
+                    default -> org.bukkit.event.inventory.ClickType.UNKNOWN;
                 };
-                org.bukkit.event.inventory.InventoryAction action = switch (clickType) {
-                    case RIGHT -> org.bukkit.event.inventory.InventoryAction.PICKUP_HALF;
-                    case SHIFT_LEFT, SHIFT_RIGHT -> org.bukkit.event.inventory.InventoryAction.MOVE_TO_OTHER_INVENTORY;
-                    case NUMBER_KEY, SWAP_OFFHAND -> org.bukkit.event.inventory.InventoryAction.HOTBAR_SWAP;
-                    case MIDDLE -> org.bukkit.event.inventory.InventoryAction.CLONE_STACK;
-                    case DROP -> org.bukkit.event.inventory.InventoryAction.DROP_ONE_SLOT;
-                    case CONTROL_DROP -> org.bukkit.event.inventory.InventoryAction.DROP_ALL_SLOT;
-                    case DOUBLE_CLICK -> org.bukkit.event.inventory.InventoryAction.COLLECT_TO_CURSOR;
-                    default -> org.bukkit.event.inventory.InventoryAction.PICKUP_ALL;
+                InventoryAction action = switch (clickType) {
+                    case RIGHT, LEFT -> pickupAction(view, rawSlot, clickType == org.bukkit.event.inventory.ClickType.RIGHT);
+                    case SHIFT_LEFT, SHIFT_RIGHT -> InventoryAction.MOVE_TO_OTHER_INVENTORY;
+                    case NUMBER_KEY, SWAP_OFFHAND -> InventoryAction.HOTBAR_SWAP;
+                    case MIDDLE -> InventoryAction.CLONE_STACK;
+                    case DROP -> InventoryAction.DROP_ONE_SLOT;
+                    case CONTROL_DROP -> InventoryAction.DROP_ALL_SLOT;
+                    case DOUBLE_CLICK -> InventoryAction.COLLECT_TO_CURSOR;
+                    default -> InventoryAction.UNKNOWN;
                 };
-                var clickEvent = new org.bukkit.event.inventory.InventoryClickEvent(
-                    view,
-                    slotType,
-                    rawSlot,
-                    clickType,
-                    action,
-                    ev.getHotbarButton()
-                );
-                if (!ev.getClickedItemName().isEmpty() && ev.getClickedItemCount() > 0) {
-                    ItemStack existing = clickEvent.getCurrentItem();
-                    if (existing == null || existing.getType().isAir()) {
-                        org.bukkit.Material mat = org.bukkit.Material.matchMaterial(ev.getClickedItemName());
-                        if (mat != null) {
-                            clickEvent.setCurrentItem(new ItemStack(mat, ev.getClickedItemCount()));
-                        }
-                    }
-                }
+                int button = clickType == org.bukkit.event.inventory.ClickType.NUMBER_KEY ? ev.getHotbarButton() : -1;
+                var key = ev.getRecipeId().isEmpty() ? null : org.bukkit.NamespacedKey.fromString(ev.getRecipeId());
+                var recipe = key == null ? null : Bukkit.getRecipe(key);
+                var clickEvent = recipe != null && view.getTopInventory() instanceof org.bukkit.inventory.CraftingInventory
+                    ? new org.bukkit.event.inventory.CraftItemEvent(recipe, view, slotType, rawSlot, clickType, action, button)
+                    : new org.bukkit.event.inventory.InventoryClickEvent(view, slotType, rawSlot, clickType, action, button);
+                clickEvent.setCancelled(ev.getCancelled());
                 yield clickEvent;
             }
             case PLAYER_ITEM_HELD -> {
@@ -1239,6 +1269,9 @@ public class PatchBukkitEventFactory {
                 var ev = event.getPlayerCommandSend();
                 Player player = ev.hasPlayerUuid() ? getPlayer(ev.getPlayerUuid().getValue()) : null;
                 if (player == null) yield null;
+                if (ev.getCommand().isEmpty()) {
+                    yield new org.bukkit.event.player.PlayerCommandSendEvent(player, new java.util.ArrayList<>(ev.getCommandsList()));
+                }
                 // Pumpkin strips exactly one leading slash; always prepend "/" so double-slash
                 // commands like //wand (arriving as "/wand") remain "//wand".
                 String msg = "/" + ev.getCommand();
@@ -1536,9 +1569,13 @@ public class PatchBukkitEventFactory {
                 if (player == null) yield null;
                 World fromWorld = ev.hasFromWorldUuid() ? getWorld(ev.getFromWorldUuid().getValue()) : player.getWorld();
                 World toWorld = ev.hasToWorldUuid() ? getWorld(ev.getToWorldUuid().getValue()) : player.getWorld();
-                Location from = new Location(fromWorld != null ? fromWorld : player.getWorld(), ev.getFromX(), ev.getFromY(), ev.getFromZ(), ev.getFromYaw(), ev.getFromPitch());
-                Location to = new Location(toWorld != null ? toWorld : player.getWorld(), ev.getToX(), ev.getToY(), ev.getToZ(), ev.getToYaw(), ev.getToPitch());
-                yield new org.bukkit.event.player.PlayerTeleportEvent(player, from, to);
+                if (fromWorld == null || toWorld == null) yield null;
+                Location from = new Location(fromWorld, ev.getFromX(), ev.getFromY(), ev.getFromZ(), ev.getFromYaw(), ev.getFromPitch());
+                Location to = new Location(toWorld, ev.getToX(), ev.getToY(), ev.getToZ(), ev.getToYaw(), ev.getToPitch());
+                TeleportCause cause = ev.getCause().isEmpty() ? TeleportCause.UNKNOWN : TeleportCause.valueOf(ev.getCause());
+                var teleport = new org.bukkit.event.player.PlayerTeleportEvent(player, from, to, cause);
+                teleport.setCancelled(ev.getCancelled());
+                yield teleport;
             }
             case PLAYER_TOGGLE_FLIGHT -> {
                 var ev = event.getPlayerToggleFlight();
@@ -2103,7 +2140,7 @@ public class PatchBukkitEventFactory {
                 case org.bukkit.event.block.BlockBreakEvent bbe -> resp.setData(
                     Event.newBuilder().setBlockBreak(
                         BlockBreakEvent.newBuilder()
-                            .setExp(bbe.getExpToDrop())
+                            .setExp(Math.max(0, bbe.getExpToDrop()))
                             .setDrop(bbe.isDropItems())
                     )
                 );
@@ -2117,6 +2154,19 @@ public class PatchBukkitEventFactory {
                     Event.newBuilder().setBlockCanBuild(
                         BlockCanBuildEvent.newBuilder()
                             .setBuildable(bcbe.isBuildable())
+                    )
+                );
+                case org.bukkit.event.inventory.InventoryDragEvent drag -> resp.setData(
+                    Event.newBuilder().setInventoryDrag(
+                        InventoryDragEvent.newBuilder().setCursor(
+                            InventoryBridge.nmsToProto(CraftItemStack.asNMSCopy(drag.getCursor())))
+                    )
+                );
+                case org.bukkit.event.inventory.InventoryClickEvent click -> resp.setData(
+                    Event.newBuilder().setInventoryClick(
+                        InventoryClickEvent.newBuilder()
+                            .setClickedItem(InventoryBridge.nmsToProto(CraftItemStack.asNMSCopy(click.getCurrentItem())))
+                            .setCursor(InventoryBridge.nmsToProto(CraftItemStack.asNMSCopy(click.getCursor())))
                     )
                 );
                 case org.bukkit.event.block.BlockRedstoneEvent redstoneEvent -> resp.setData(
@@ -2258,7 +2308,9 @@ public class PatchBukkitEventFactory {
                 );
                 case org.bukkit.event.player.PlayerTeleportEvent pte -> {
                     Location to = pte.getTo();
-                    if (to != null) {
+                    if (to == null || to.getWorld() == null) {
+                        resp.setCancelled(true);
+                    } else {
                         PlayerTeleportEvent.Builder ptb = PlayerTeleportEvent.newBuilder()
                             .setToX(to.getX())
                             .setToY(to.getY())
@@ -2335,6 +2387,11 @@ public class PatchBukkitEventFactory {
                     Event.newBuilder().setPlayerExpChange(
                         PlayerExpChangeEvent.newBuilder()
                             .setAmount(pece.getAmount())
+                    )
+                );
+                case org.bukkit.event.player.PlayerCommandSendEvent sent -> resp.setData(
+                    Event.newBuilder().setPlayerCommandSend(
+                        PlayerCommandSendEvent.newBuilder().addAllCommands(sent.getCommands())
                     )
                 );
                 case org.bukkit.event.player.PlayerCommandPreprocessEvent pcpe -> resp.setData(
@@ -2982,9 +3039,30 @@ public class PatchBukkitEventFactory {
                 if (w != null) return w;
             }
             return Bukkit.getWorld(uuid);
-        } catch (Exception e) {
-            return Bukkit.getWorlds().isEmpty() ? null : Bukkit.getWorlds().get(0);
+        } catch (IllegalArgumentException e) {
+            return null;
         }
+    }
+
+    private static InventoryAction pickupAction(org.bukkit.inventory.InventoryView view, int rawSlot, boolean right) {
+        var cursor = view.getCursor();
+        boolean empty = cursor == null || cursor.isEmpty();
+        if (rawSlot == org.bukkit.inventory.InventoryView.OUTSIDE) {
+            if (empty) return InventoryAction.NOTHING;
+            return right ? InventoryAction.DROP_ONE_CURSOR : InventoryAction.DROP_ALL_CURSOR;
+        }
+        if (rawSlot < 0 || rawSlot >= view.countSlots()) return InventoryAction.NOTHING;
+        var item = view.getItem(rawSlot);
+        if (item == null || item.isEmpty()) {
+            if (empty) return InventoryAction.NOTHING;
+            return right ? InventoryAction.PLACE_ONE : InventoryAction.PLACE_ALL;
+        }
+        if (empty) return right ? InventoryAction.PICKUP_HALF : InventoryAction.PICKUP_ALL;
+        if (!item.isSimilar(cursor)) return InventoryAction.SWAP_WITH_CURSOR;
+        int space = item.getMaxStackSize() - item.getAmount();
+        if (space <= 0) return InventoryAction.NOTHING;
+        if (right || Math.min(space, cursor.getAmount()) == 1) return InventoryAction.PLACE_ONE;
+        return space < cursor.getAmount() ? InventoryAction.PLACE_SOME : InventoryAction.PLACE_ALL;
     }
 
     public static class PatchBukkitStatusClient implements com.destroystokyo.paper.network.StatusClient {

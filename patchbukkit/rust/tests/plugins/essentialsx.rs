@@ -124,6 +124,10 @@ pub async fn verify_essentialsx_heavily(harness: &TestServerHarness) {
                 block_y: 64,
                 block_z: 3,
                 can_build: true,
+                clicked_x: 3,
+                clicked_y: 63,
+                clicked_z: 3,
+                ..Default::default()
             }),
         )
         .await;

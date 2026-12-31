@@ -745,6 +745,29 @@ impl RegionDirectory {
                 .is_some_and(|region| region.ready && region.scheduler.route() == route)
     }
 
+    /// Checks an inclusive rectangle without iterating over every chunk or allocating a batch.
+    pub fn covers_area(&self, route: RegionRoute, min: ChunkPos, max: ChunkPos) -> bool {
+        if min.x > max.x || min.y > max.y || self.is_closed() {
+            return false;
+        }
+        let min = cell_at(min);
+        let max = cell_at(max);
+        let directory = self
+            .directory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(region) = directory.regions.get(&route.id) else {
+            return false;
+        };
+        let width = u64::from(max.x.abs_diff(min.x)) + 1;
+        let height = u64::from(max.y.abs_diff(min.y)) + 1;
+        region.ready
+            && region.scheduler.route() == route
+            && width.saturating_mul(height) <= region.cells.len() as u64
+            && (min.x..=max.x)
+                .all(|x| (min.y..=max.y).all(|z| region.cells.contains(&Vector2::new(x, z))))
+    }
+
     /// Keeps replacement regions out of the next tick until the old turn finishes.
     pub fn include_replacement_regions(
         &self,

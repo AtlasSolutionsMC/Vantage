@@ -234,6 +234,11 @@ interface event {
         cause: teleport-cause
     }
 
+    record teleport-destination {
+        /// World of the reserved destination, before the player moves.
+        destination-world: uuid
+    }
+
     /// An event that occurs when a player gets teleported to another world.
     ///
     /// `new_world` and the position/yaw/pitch fields are mutable; when not
@@ -491,6 +496,15 @@ interface event {
         cancelled: bool
     }
 
+    record inventory-click-details {
+        /// The matched recipe when clicking a crafting result.
+        recipe-id: option<string>,
+        /// The clicked slot's stack to keep when listeners edit it.
+        current-item: item-stack,
+        /// The cursor stack to keep when listeners edit it.
+        carried-item: item-stack
+    }
+
     /// Event that is triggered when a player closes an inventory.
     record inventory-close-event {
         /// The player who closed the inventory.
@@ -576,6 +590,12 @@ interface event {
         cancelled: bool
     }
 
+    record block-can-build-details {
+        block-pos: block-pos,
+        state-id: u16,
+        hand: hand
+    }
+
     /// An event that occurs when a block grows.
     ///
     /// Scope:
@@ -614,6 +634,14 @@ interface event {
         /// A boolean indicating whether the player can build.
         can-build: bool,
         cancelled: bool
+    }
+
+    record block-place-details {
+        clicked-pos: block-pos,
+        state-id: u16,
+        hand: hand,
+        /// The item used for the placement, before callbacks can replace the hand.
+        item-in-hand: item-stack
     }
 
     /// An event that occurs when a player responds to a Bedrock custom form.
@@ -1437,6 +1465,17 @@ interface event {
         /// The player dragging items.
         player: player,
         cancelled: bool
+    }
+
+    record inventory-drag-details {
+        /// Final stack counts by raw slot. Each stack has the original cursor's components.
+        new-items: list<tuple<u32, u8>>,
+        cursor-count: u8,
+        right-click: bool,
+        /// The cursor copied before any inventory callbacks.
+        old-cursor: item-stack,
+        /// The cursor to keep after an accepted drag.
+        cursor: item-stack
     }
 
     /// An event that occurs when a player crafts an item.
@@ -3391,6 +3430,9 @@ interface event {
         /// Separate from the original record so older handlers can still read and update it.
         teleport-details: func() -> result<teleport-details>;
         set-teleport-details: func(data: teleport-details) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        teleport-destination: func() -> result<teleport-destination>;
+        set-teleport-destination: func(data: teleport-destination) -> result;
 
         get-player-change-world: func() -> result<player-change-world-event>;
         set-player-change-world: func(data: player-change-world-event) -> result;
@@ -3439,6 +3481,9 @@ interface event {
 
         get-inventory-click: func() -> result<inventory-click-event>;
         set-inventory-click: func(data: inventory-click-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        inventory-click-details: func() -> result<inventory-click-details>;
+        set-inventory-click-details: func(data: inventory-click-details) -> result;
 
         get-inventory-close: func() -> result<inventory-close-event>;
         set-inventory-close: func(data: inventory-close-event) -> result;
@@ -3457,12 +3502,18 @@ interface event {
 
         get-block-can-build: func() -> result<block-can-build-event>;
         set-block-can-build: func(data: block-can-build-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        block-can-build-details: func() -> result<block-can-build-details>;
+        set-block-can-build-details: func(data: block-can-build-details) -> result;
 
         get-block-grow: func() -> result<block-grow-event>;
         set-block-grow: func(data: block-grow-event) -> result;
 
         get-block-place: func() -> result<block-place-event>;
         set-block-place: func(data: block-place-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        block-place-details: func() -> result<block-place-details>;
+        set-block-place-details: func(data: block-place-details) -> result;
 
         get-dialog-click-action: func() -> result<dialog-click-action-event>;
         set-dialog-click-action: func(data: dialog-click-action-event) -> result;
@@ -3724,6 +3775,9 @@ interface event {
 
         get-inventory-drag: func() -> result<inventory-drag-event>;
         set-inventory-drag: func(data: inventory-drag-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        inventory-drag-details: func() -> result<inventory-drag-details>;
+        set-inventory-drag-details: func(data: inventory-drag-details) -> result;
 
         get-craft-item: func() -> result<craft-item-event>;
         set-craft-item: func(data: craft-item-event) -> result;

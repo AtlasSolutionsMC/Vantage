@@ -22,12 +22,67 @@ use crate::{
     registry::{LocalBoxFuture, Registry},
 };
 
+pub use crate::host::scheduler::{TaskTarget, owns_chunks, owns_entity};
+
 type DelayedHandler = Box<dyn FnOnce(Server) -> LocalBoxFuture<'static, ()> + Send>;
 type RepeatingHandler = Box<dyn Fn(Server) -> LocalBoxFuture<'static, ()> + Send + Sync>;
 
 enum TaskHandler {
     Delayed(Mutex<Option<DelayedHandler>>),
     Repeating(RepeatingHandler),
+    Owned(Arc<OwnedCallback>, bool),
+}
+
+struct OwnedCallback {
+    handler: Box<dyn Fn(Server, bool) + Send + Sync>,
+    repeating: bool,
+    ids: std::sync::OnceLock<(u32, u32)>,
+}
+
+/// An owner-bound task. Cancellation removes both the normal and retirement handlers.
+pub struct OwnedTask {
+    task_id: u64,
+    handlers: (u32, u32),
+}
+
+impl OwnedTask {
+    pub fn cancel(&self) -> bool {
+        let cancelled = scheduler::cancel_owned_task(self.task_id);
+        TASK_HANDLERS.take(self.handlers.0);
+        TASK_HANDLERS.take(self.handlers.1);
+        cancelled
+    }
+}
+
+/// Schedules a synchronous tick callback. The second argument is true on terminal retirement.
+pub fn schedule_owned_task(
+    target: TaskTarget,
+    delay_ticks: u64,
+    period_ticks: Option<u64>,
+    handler: impl Fn(Server, bool) + Send + Sync + 'static,
+) -> Option<OwnedTask> {
+    let callback = Arc::new(OwnedCallback {
+        handler: Box::new(handler),
+        repeating: period_ticks.is_some(),
+        ids: std::sync::OnceLock::new(),
+    });
+    let register =
+        |retired| TASK_HANDLERS.register(Arc::new(TaskHandler::Owned(callback.clone(), retired)));
+    let handlers = (register(false), register(true));
+    let _ = callback.ids.set(handlers);
+    let task_id = scheduler::schedule_owned_task(scheduler::OwnedTask {
+        target,
+        parallel_reads: false,
+        handler_id: handlers.0,
+        retired_handler_id: handlers.1,
+        delay_ticks,
+        period_ticks,
+    });
+    if task_id.is_none() {
+        TASK_HANDLERS.take(handlers.0);
+        TASK_HANDLERS.take(handlers.1);
+    }
+    task_id.map(|task_id| OwnedTask { task_id, handlers })
 }
 
 static TASK_HANDLERS: Registry<TaskHandler> = Registry::new();
@@ -83,6 +138,16 @@ pub(crate) async fn dispatch(handler_id: u32, server: Server) {
             callback.map(|callback| callback(server))
         }
         TaskHandler::Repeating(callback) => Some(callback(server)),
+        TaskHandler::Owned(callback, retired) => {
+            if (*retired || !callback.repeating)
+                && let Some(&(run, retire)) = callback.ids.get()
+            {
+                TASK_HANDLERS.take(run);
+                TASK_HANDLERS.take(retire);
+            }
+            (callback.handler)(server, *retired);
+            None
+        }
     };
     if let Some(future) = future {
         future.await;

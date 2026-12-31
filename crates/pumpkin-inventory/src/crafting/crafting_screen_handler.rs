@@ -40,7 +40,8 @@ use pumpkin_data::dye_color::DyeColor;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::recipes::{
-    CraftingRecipeTypes, RECIPES_CRAFTING, RecipeResultStruct, SpecialCraftingRecipe,
+    CRAFTING_RECIPE_IDS, CraftingRecipeTypes, RECIPES_CRAFTING, RecipeResultStruct,
+    SpecialCraftingRecipe,
 };
 use pumpkin_data::screen::WindowType;
 use pumpkin_data::statistic::StatisticCategory;
@@ -1007,6 +1008,15 @@ pub fn match_crafting_recipe(
     inventory: &dyn RecipeInputInventory,
     provider: Option<&dyn RecipeProvider>,
 ) -> Option<RecipeResult> {
+    match_crafting_recipe_with_id(inventory, provider).map(|(result, _)| result)
+}
+
+/// Matches the crafting grid and retains the recipe key, which can differ from the output item.
+#[must_use]
+pub fn match_crafting_recipe_with_id(
+    inventory: &dyn RecipeInputInventory,
+    provider: Option<&dyn RecipeProvider>,
+) -> Option<(RecipeResult, Option<std::borrow::Cow<'static, str>>)> {
     let mut count: usize = 0;
     let inventory_width = inventory.get_width();
     let mut top_x = 9;
@@ -1031,7 +1041,7 @@ pub fn match_crafting_recipe(
     let input_width = bottom_x + 1 - top_x;
     let input_height = bottom_y + 1 - top_y;
 
-    for recipe in RECIPES_CRAFTING {
+    for (recipe, &id) in RECIPES_CRAFTING.iter().zip(CRAFTING_RECIPE_IDS) {
         if let Some(result) = recipe_matches(
             GenericRecipe::Vanilla(recipe),
             input_height,
@@ -1041,7 +1051,7 @@ pub fn match_crafting_recipe(
             count,
             inventory,
         ) {
-            return Some(result);
+            return Some((result, Some(id.into())));
         }
     }
 
@@ -1059,7 +1069,7 @@ pub fn match_crafting_recipe(
                     inventory,
                 )
             {
-                return Some(result);
+                return Some((result, recipe.recipe_id().map(|id| id.to_owned().into())));
             }
         }
     }

@@ -312,6 +312,9 @@ use pumpkin_data::{
     Block, BlockId, BlockState, BlockStateId, screen::WindowType, tag, translation,
 };
 use pumpkin_inventory::beacon_screen_handler::BeaconScreenHandler;
+use pumpkin_inventory::crafting::{
+    crafting_inventory::CraftingInventory, crafting_screen_handler::match_crafting_recipe_with_id,
+};
 use pumpkin_inventory::generic_container_screen_handler::GenericContainerScreenHandler;
 use pumpkin_inventory::mount_screen_handler::MountScreenHandler;
 use pumpkin_inventory::player::{
@@ -376,6 +379,7 @@ use crate::log_at_level;
 use crate::net::{ClientPlatform, GameProfile};
 use crate::net::{DeliveryFailure, DisconnectReason, PlayerConfig};
 use crate::plugin::api::events::entity::horse_jump::HorseJumpEvent;
+use crate::plugin::inventory::inventory_drag::InventoryDragEvent;
 use crate::plugin::player::exp_change::PlayerExpChangeEvent;
 use crate::plugin::player::inventory_interact::InventoryClickEvent;
 use crate::plugin::player::item_held::PlayerItemHeldEvent;
@@ -5792,6 +5796,71 @@ impl Player {
         .await
     }
 
+    /// Awaits the actual plugin teleport, including destination loading and cancellation.
+    pub async fn teleport_for_plugin(
+        self: &Arc<Self>,
+        destination: Arc<World>,
+        position: Vector3<f64>,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        if pumpkin_scheduler::RegionContext::current().is_some()
+            || !position.is_finite()
+            || !yaw.is_finite()
+            || !pitch.is_finite()
+        {
+            return false;
+        }
+        let target = BlockPos::floored_v(position);
+        if !World::is_valid(target) || self.client.closed() {
+            return false;
+        }
+        let source = self.world();
+        let revision = self.get_entity().invalidate_pending_teleports();
+        let Some(_ticket) = destination
+            .level
+            .retain_chunk(target.chunk_position())
+            .await
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(&source, &destination) {
+            return self
+                .teleport_world_from(
+                    TeleportTransition::absolute(destination, position, Some(yaw), Some(pitch)),
+                    TeleportCause::Plugin,
+                    None,
+                    Some(source),
+                    revision,
+                )
+                .await;
+        }
+        source
+            .run_entity_transition(
+                self.clone(),
+                destination,
+                target,
+                Vec::new(),
+                move |world, entity| {
+                    entity.get_entity().teleport_revision() == revision
+                        && entity
+                            .get_player()
+                            .is_some_and(|player| !player.client.closed())
+                        && entity
+                            .teleport_with_cause(
+                                position,
+                                Some(yaw),
+                                Some(pitch),
+                                world.clone(),
+                                TeleportCause::Plugin,
+                            )
+                            .is_some()
+                },
+            )
+            .await
+            .is_ok_and(|moved| moved == Some(true))
+    }
+
     /// Schedules a world change, optionally remounting the player on arrival.
     pub(crate) fn schedule_world_teleport(
         &self,
@@ -6181,7 +6250,7 @@ impl Player {
                 // Fired before anything moves, so a cancel leaves the player where they are.
                 // A Wasm listener may need the same Store as the plugin requesting the transfer.
                 let (position, yaw, pitch) = if let Some((server, event)) =
-                    self.teleport_event(position, yaw, pitch, cause)
+                    self.teleport_event(position, yaw, pitch, cause, new_world.uuid)
                 {
                     self.teleport_target(&server.plugin_manager.fire(&server, event).await)?
                 } else {
@@ -6616,6 +6685,7 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
         cause: TeleportCause,
+        destination_world: Uuid,
     ) -> Option<(Arc<Server>, PlayerTeleportEvent)> {
         let world = self.world();
         let server = world.server.upgrade()?;
@@ -6632,6 +6702,7 @@ impl Player {
                 yaw,
                 pitch,
                 cause,
+                destination_world,
             ),
         ))
     }
@@ -6666,12 +6737,13 @@ impl Player {
         cause: TeleportCause,
     ) -> Option<(Vector3<f64>, Option<f32>, Option<f32>)> {
         let requested = position;
-        let (position, yaw, pitch) =
-            if let Some((server, event)) = self.teleport_event(position, yaw, pitch, cause) {
-                self.teleport_target(&server.plugin_manager.fire_blocking(&server, event))?
-            } else {
-                (position, yaw, pitch)
-            };
+        let (position, yaw, pitch) = if let Some((server, event)) =
+            self.teleport_event(position, yaw, pitch, cause, self.world().uuid)
+        {
+            self.teleport_target(&server.plugin_manager.fire_blocking(&server, event))?
+        } else {
+            (position, yaw, pitch)
+        };
         // A handler may redirect any teleport after the original destination was reserved.
         if (position != requested || cause == TeleportCause::Plugin)
             && !self.world().permits_plugin_teleport(position)
@@ -9196,52 +9268,87 @@ impl Player {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn on_slot_click(self: &Arc<Self>, packet: SClickSlot, server: &Arc<Server>) {
+    pub fn on_slot_click(self: &Arc<Self>, mut packet: SClickSlot, server: &Arc<Server>) {
         self.update_last_action_time();
 
-        let (
-            sync_id,
-            can_use,
-            is_slot_valid,
-            available_slots,
-            clicked_item,
-            cursor_item,
-            window_type,
-        ) = {
-            let screen_handler_arc = self
-                .current_screen_handler
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let screen_handler = screen_handler_arc
+        let screen_handler_arc = self
+            .current_screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut drag_preview = None;
+        let mut recipe_id = None;
+        let (can_use, is_slot_valid, available_slots, clicked_item, cursor_item, window_type) = {
+            let mut screen_handler = screen_handler_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let b = screen_handler.get_behaviour();
-            let sync_id = b.sync_id;
+            if i32::from(screen_handler.sync_id()) != packet.sync_id.0 {
+                return;
+            }
+            if self.gamemode.load() == GameMode::Spectator
+                || self.living_entity.health.load() <= 0.0
+            {
+                screen_handler.sync_state();
+                return;
+            }
             let can_use = screen_handler.can_use(self.as_ref());
             let is_slot_valid = screen_handler.is_slot_valid(i32::from(packet.slot));
+            let window_type = screen_handler.window_type();
+            let b = screen_handler.get_behaviour_mut();
             let available_slots = b.slots.len();
-
+            let cursor = b
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if can_use
+                && is_slot_valid
+                && packet.mode == SlotActionType::QuickCraft
+                && packet.button & 3 == 2
+                && !cursor.is_empty()
+                && let Some(mode) = b.drag_mode
+            {
+                if let [index] = b.drag_slots.as_slice() {
+                    // Paper turns a single-slot drag into a normal pickup before firing events.
+                    packet.slot = *index as i16;
+                    packet.button = mode as i8;
+                    packet.mode = SlotActionType::Pickup;
+                    b.drag_slots.clear();
+                    b.drag_mode = None;
+                } else if !b.drag_slots.is_empty()
+                    && server.plugin_manager.has_handlers::<InventoryDragEvent>()
+                {
+                    let (slots, remaining) = b.preview_drag(&cursor, mode);
+                    let previous = slots
+                        .iter()
+                        .map(|&(index, _)| b.slots[index as usize].get_cloned_stack())
+                        .collect::<Vec<_>>();
+                    drag_preview = Some((slots, previous, remaining, mode == 1, cursor.clone()));
+                }
+            }
             let clicked_item = (packet.slot >= 0 && (packet.slot as usize) < b.slots.len())
                 .then(|| b.slots[packet.slot as usize].get_cloned_stack());
-
-            let cursor_item = Some(
-                b.cursor_stack
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            );
-
-            let window_type = screen_handler.window_type();
+            if packet.slot == 0
+                && matches!(window_type, None | Some(WindowType::Crafting))
+                && clicked_item.as_ref().is_some_and(|item| !item.is_empty())
+                && let Some(slot) = b.slots.get(1)
+                && let Some(grid) = slot
+                    .get_inventory()
+                    .as_any()
+                    .downcast_ref::<CraftingInventory>()
+                && let Some((_, key)) =
+                    match_crafting_recipe_with_id(grid, Some(server.recipe_manager.as_ref()))
+            {
+                recipe_id = key.map(std::borrow::Cow::into_owned);
+            }
 
             (
-                sync_id,
                 can_use,
                 is_slot_valid,
                 available_slots,
                 clicked_item,
-                cursor_item,
+                Some(cursor),
                 window_type,
             )
         };
@@ -9278,49 +9385,9 @@ impl Player {
                     ClickType::ControlDrop
                 }
             }
-            SlotActionType::QuickCraft => {
-                if [0, 4, 8].contains(&packet.button) {
-                    ClickType::Left
-                } else if [1, 5, 9].contains(&packet.button) {
-                    ClickType::Right
-                } else {
-                    ClickType::Middle
-                }
-            }
+            SlotActionType::QuickCraft => ClickType::Unknown,
             SlotActionType::PickupAll => ClickType::DoubleClick,
         };
-
-        if i32::from(sync_id) != packet.sync_id.0 {
-            send_cancellable_blocking! {{
-                server;
-                InventoryClickEvent::new(
-                    self,
-                    window_type,
-                    click_type,
-                    slot,
-                    raw_slot,
-                    None,
-                    cursor_item,
-                    i32::from(hotbar_button),
-                );
-                'after: {}
-                'cancelled: {}
-            }}
-            return;
-        }
-
-        if self.gamemode.load() == GameMode::Spectator {
-            let screen_handler_arc = self
-                .current_screen_handler
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            screen_handler_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sync_state();
-            return;
-        }
 
         if !can_use {
             warn!(
@@ -9339,35 +9406,82 @@ impl Player {
         }
 
         let cancel_screen = || {
-            let screen_handler_arc = self
+            if packet.mode == SlotActionType::QuickCraft {
+                let mut handler = screen_handler_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let b = handler.get_behaviour_mut();
+                b.drag_mode = None;
+                b.drag_slots.clear();
+            }
+            let current = self
                 .current_screen_handler
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            screen_handler_arc
+            current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cancel();
         };
 
-        send_cancellable_blocking! {{
-            server;
-            InventoryClickEvent::new(
+        if packet.mode != SlotActionType::QuickCraft {
+            let mut click = InventoryClickEvent::new(
                 self,
                 window_type,
                 click_type,
                 slot,
                 raw_slot,
                 clicked_item.clone(),
-                cursor_item,
+                cursor_item.clone(),
                 i32::from(hotbar_button),
             );
-            'after: {}
-            'cancelled: {
+            click.recipe_id.clone_from(&recipe_id);
+            let click = server.plugin_manager.fire_blocking(server, click);
+            let current = self
+                .current_screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if !Arc::ptr_eq(&current, &screen_handler_arc) {
+                return;
+            }
+            let (clicked_slot, cursor) = {
+                let handler = screen_handler_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let b = handler.get_behaviour();
+                (
+                    usize::try_from(raw_slot).ok().and_then(|index| b.slots.get(index)).cloned(),
+                    b.cursor_stack.clone(),
+                )
+            };
+            // Explicit plugin edits survive cancellation; only the normal click is cancelled.
+            let previous = clicked_item.as_ref().unwrap_or(ItemStack::EMPTY);
+            let updated = if click.current_item.are_equal(previous) {
+                click.clicked_item.as_ref().unwrap_or(ItemStack::EMPTY)
+            } else {
+                &click.current_item
+            };
+            if !updated.are_equal(previous)
+                && let Some(slot) = clicked_slot
+            {
+                slot.set_stack(updated.clone());
+            }
+            let previous = cursor_item.as_ref().unwrap_or(ItemStack::EMPTY);
+            let updated = if click.carried_item.are_equal(previous) {
+                click.cursor.as_ref().unwrap_or(ItemStack::EMPTY)
+            } else {
+                &click.carried_item
+            };
+            if !updated.are_equal(previous) {
+                *cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = updated.clone();
+            }
+            if click.cancelled {
                 cancel_screen();
                 return;
             }
-        }}
+        }
 
         let mut interact_event =
             crate::plugin::api::events::inventory::inventory_interact::InventoryInteractEvent::new(
@@ -9381,19 +9495,16 @@ impl Player {
             return;
         }
 
-        if slot == 0
-            && let Some(ref stack) = clicked_item
-            && !stack.is_empty()
-        {
+        if let Some(recipe_id) = recipe_id {
             let mut craft_event =
                 crate::plugin::api::events::inventory::craft_item::CraftItemEvent::new(
                     self.clone(),
-                    stack.item.registry_key.to_string(),
+                    recipe_id.clone(),
                 );
             let mut prep_craft =
                 crate::plugin::api::events::inventory::prepare_item_craft::PrepareItemCraftEvent::new(
                     self.clone(),
-                    stack.item.registry_key.to_string(),
+                    recipe_id,
                 );
             if let Some(server) = self.world().server.upgrade() {
                 craft_event = server.plugin_manager.fire_blocking(&server, craft_event);
@@ -9476,28 +9587,66 @@ impl Player {
             }
         }
 
-        if packet.mode == SlotActionType::QuickCraft {
-            let mut drag_event =
-                crate::plugin::api::events::inventory::inventory_drag::InventoryDragEvent::new(
-                    self.clone(),
-                );
-            if let Some(server) = self.world().server.upgrade() {
-                drag_event = server.plugin_manager.fire_blocking(&server, drag_event);
-            }
-            if drag_event.cancelled {
+        let drag_commit = if let Some((slots, previous, remaining, right_click, cursor)) = drag_preview {
+            let event = server.plugin_manager.fire_blocking(
+                server,
+                InventoryDragEvent::new(self.clone(), slots.clone(), remaining, right_click, cursor.clone()),
+            );
+            if event.cancelled {
                 cancel_screen();
                 return;
             }
-        }
+            let mut updated_cursor = event.cursor;
+            if updated_cursor.are_equal(&cursor.copy_with_count(remaining)) {
+                updated_cursor.set_count(event.cursor_count);
+            }
+            Some((slots, previous, cursor, updated_cursor))
+        } else {
+            None
+        };
 
-        let screen_handler_arc = self
+        let current = self
             .current_screen_handler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        if !Arc::ptr_eq(&current, &screen_handler_arc) {
+            return;
+        }
         let mut screen_handler = screen_handler_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if self.gamemode.load() == GameMode::Spectator
+            || self.living_entity.health.load() <= 0.0
+            || !screen_handler.can_use(self.as_ref())
+        {
+            screen_handler.cancel();
+            return;
+        }
+
+        if let Some((slots, previous, cursor, updated_cursor)) = drag_commit {
+            let b = screen_handler.get_behaviour_mut();
+            b.drag_mode = None;
+            b.drag_slots.clear();
+            if !b.cursor_stack.lock().unwrap_or_else(std::sync::PoisonError::into_inner).are_equal(&cursor)
+                || slots.iter().zip(&previous).any(|(&(index, _), previous)| {
+                    b.slots.get(index as usize).is_none_or(|slot| {
+                        !slot.get_cloned_stack().are_equal(previous)
+                    })
+                })
+            {
+                screen_handler.cancel();
+                return;
+            }
+            // Commit exactly the preview. A callback must not redistribute a replacement cursor.
+            for &(index, count) in &slots {
+                b.slots[index as usize].set_stack(cursor.copy_with_count(count));
+            }
+            *b.cursor_stack.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = updated_cursor;
+            screen_handler.update_to_client();
+            return;
+        }
 
         let not_in_sync = packet.revision.0
             != (screen_handler

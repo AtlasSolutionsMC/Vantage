@@ -27,6 +27,33 @@ use crate::{
 };
 
 static GLOBAL_JVM: OnceLock<Arc<JavaVM>> = OnceLock::new();
+
+pub(crate) fn run_folia_task(handler: u32, generation: u64, retired: bool) -> bool {
+    let Some(jvm) = GLOBAL_JVM.get() else {
+        return false;
+    };
+    let result = jvm.attach_current_thread(|env| -> anyhow::Result<bool> {
+        let result = env.call_static_method(
+            jni::jni_str!("org/patchbukkit/bootstrap/FoliaTasks"),
+            jni::jni_str!("dispatch"),
+            jni::jni_sig!("(IJZ)Z"),
+            &[
+                jni::objects::JValue::Int(handler as i32),
+                jni::objects::JValue::Long(generation as i64),
+                jni::objects::JValue::Bool(retired),
+            ],
+        );
+        if result.is_err() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        Ok(result?.z()?)
+    });
+    result.unwrap_or_else(|error| {
+        tracing::error!(handler, generation, %error, "Java task dispatch failed");
+        false
+    })
+}
 static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(1);
 static PRIMARY_LOCK: ReentrantJvmLock = ReentrantJvmLock::new();
 static ACTIVE_COMMANDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -433,6 +460,7 @@ impl JvmWorker {
     pub fn attach_thread(mut self) {
         IS_JVM_WORKER_THREAD.with(|flag| flag.set(true));
         tracing::info!("JVM worker thread started");
+        let mut shutdown_reply = None;
 
         while let Some(command) = self.command_rx.blocking_recv() {
             match command {
@@ -483,7 +511,8 @@ impl JvmWorker {
                 }
                 JvmCommand::Shutdown { respond_to } => {
                     let _guard = PRIMARY_LOCK.lock();
-                    let _ = respond_to.send(Ok(()));
+                    self.command_rx.close();
+                    shutdown_reply = Some(respond_to);
                     break;
                 }
                 JvmCommand::FireEvent {
@@ -528,7 +557,12 @@ impl JvmWorker {
             }
         }
 
+        drop(self);
+        IS_JVM_WORKER_THREAD.with(|flag| flag.set(false));
         tracing::info!("JVM worker thread exited");
+        if let Some(respond_to) = shutdown_reply {
+            let _ = respond_to.send(Ok(()));
+        }
     }
 
     fn initialize_jvm(

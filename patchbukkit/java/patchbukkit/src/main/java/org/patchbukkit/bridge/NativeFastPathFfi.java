@@ -353,6 +353,7 @@ public final class NativeFastPathFfi {
             float pitch = (float) seg.getAtIndex(ValueLayout.JAVA_DOUBLE, 7);
             handle.setPosRaw(x, y, z);
             handle.setYRot(yaw);
+            handle.setYHeadRot(yaw);
             handle.setXRot(pitch);
             handle.setDeltaMovement(vx, vy, vz);
             return true;

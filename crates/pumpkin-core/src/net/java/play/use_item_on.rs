@@ -312,10 +312,14 @@ impl JavaClient {
         hand: Hand,
     ) -> Result<bool, BlockPlacingError> {
         let placement_world = player.world();
-        match server
-            .block_registry
-            .place_block(player, block, server, place_context, held_stack)
-        {
+        match server.block_registry.place_block_with_hand(
+            player,
+            block,
+            server,
+            place_context,
+            held_stack,
+            hand,
+        ) {
             Ok(Some((final_block_pos, new_state))) => {
                 player.try_send_client_packet(&CBlockUpdate::new(
                     final_block_pos,

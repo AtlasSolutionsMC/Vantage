@@ -59,6 +59,7 @@ pub async fn verify_protocollib_heavily(harness: &TestServerHarness) {
                 cursor_name: String::new(),
                 cursor_count: 0,
                 hotbar_button: -1,
+                ..Default::default()
             }),
         )
         .await;

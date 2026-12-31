@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{
     java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player_uuid},
-    wit::{WitBlockFlags, WitBlockPos, WitWorld, from_wit_uuid, to_wit_uuid},
+    wit::{WitBlockFlags, WitBlockPos, WitWorld, to_wit_uuid},
 };
 
 /// Whether any virtual Netty channel on the Java side has custom pipeline handlers
@@ -27,19 +27,8 @@ type PacketUpcallFn = unsafe extern "C" fn(
 type HeartbeatUpcallFn = unsafe extern "C" fn();
 
 fn find_world_by_pair(world_msb: i64, world_lsb: i64) -> Option<WitWorld> {
-    let ctx = CALLBACK_CONTEXT.get()?;
     let target = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-    let worlds = ctx.server.get_all_worlds();
-    let mut fallback = None;
-    for world in worlds {
-        if from_wit_uuid(world.get_uuid()) == target {
-            return Some(world);
-        }
-        if fallback.is_none() {
-            fallback = Some(world);
-        }
-    }
-    fallback
+    super::world::find_world_exact(target)
 }
 
 /// Whether `PacketReceivedEvent` and `PacketSentEvent` have been registered with Pumpkin.
@@ -143,6 +132,9 @@ pub extern "C" fn ffi_fast_get_block_state_id(
     let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return -1;
     };
+    if super::world::ensure_chunk_loaded(&world, x, z).is_none() {
+        return -1;
+    }
     i32::from(world.get_block_state_id(WitBlockPos { x, y, z }))
 }
 
@@ -165,10 +157,8 @@ pub extern "C" fn ffi_fast_set_block_state_id(
         return 0;
     };
 
-    let chunk_x = x.div_euclid(16);
-    let chunk_z = z.div_euclid(16);
-    if !world.is_chunk_loaded(chunk_x, chunk_z) {
-        let _ = world.get_chunk_at_async(chunk_x, chunk_z);
+    if super::world::ensure_chunk_loaded(&world, x, z).is_none() {
+        return 0;
     }
 
     let flags = if apply_physics != 0 {
@@ -198,18 +188,17 @@ pub extern "C" fn ffi_fast_teleport_entity(
     };
     let entity_uuid = uuid::Uuid::from_u64_pair(entity_msb as u64, entity_lsb as u64);
     let position = (x, y, z);
+    let mut destination = if world_msb == 0 && world_lsb == 0 {
+        None
+    } else {
+        let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
+            return 0;
+        };
+        Some(world)
+    };
 
     if let Some(()) = with_player_uuid(entity_uuid, |player| {
-        let target_world = if world_msb != 0 || world_lsb != 0 {
-            let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-            ctx.server
-                .get_all_worlds()
-                .into_iter()
-                .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
-                .unwrap_or_else(|| player.get_world())
-        } else {
-            player.get_world()
-        };
+        let target_world = destination.take().unwrap_or_else(|| player.get_world());
         player.teleport(position, Some(yaw), Some(pitch), target_world);
     }) {
         return 1;
@@ -218,16 +207,7 @@ pub extern "C" fn ffi_fast_teleport_entity(
     let wit_uuid = to_wit_uuid(entity_uuid);
     for world in ctx.server.get_all_worlds() {
         if let Some(entity) = world.get_entity_by_uuid(wit_uuid) {
-            let target_world = if world_msb != 0 || world_lsb != 0 {
-                let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-                ctx.server
-                    .get_all_worlds()
-                    .into_iter()
-                    .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
-                    .unwrap_or(world)
-            } else {
-                world
-            };
+            let target_world = destination.unwrap_or(world);
             entity.teleport_with_rotation(position, yaw, pitch, target_world);
             return 1;
         }

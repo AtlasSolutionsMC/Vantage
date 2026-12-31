@@ -190,6 +190,39 @@ enum RegionGroupResult<T, R> {
 }
 
 impl World {
+    /// Tests an inclusive chunk rectangle against the current live region reservation.
+    pub fn owns_chunks(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool {
+        let Some(context) = RegionContext::current() else {
+            return false;
+        };
+        let Ok(_active) = context.retain() else {
+            return false;
+        };
+        let min = Vector2::new(min_x, min_z);
+        let Some(route) = self.regions().region_at(min) else {
+            return false;
+        };
+        context.contains_route(route)
+            && self
+                .regions()
+                .covers_area(route, min, Vector2::new(max_x, max_z))
+    }
+
+    /// A transfer can publish the new position before the membership directory catches up.
+    pub fn owns_entity(&self, entity: &crate::entity::Entity) -> bool {
+        let pos = entity.chunk_pos.load();
+        !entity.is_removed()
+            && std::ptr::eq(self, entity.world.load().as_ref())
+            && self
+                .get_entity_by_uuid(entity.entity_uuid)
+                .is_some_and(|live| std::ptr::eq(live.get_entity(), entity))
+            && self.owns_chunks(pos.x, pos.y, pos.x, pos.y)
+            && self
+                .regions()
+                .published_region_for_member(entity.region_member())
+                .is_some_and(|owner| self.regions().region_at(pos) == Some(owner))
+    }
+
     pub(crate) fn regions_in_box(&self, area: BoundingBox) -> Vec<RegionRoute> {
         self.regions().routes_in_area(
             Vector2::new(
@@ -223,12 +256,7 @@ impl World {
             .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
         if regional {
             let context = RegionContext::current().ok_or(SchedulerError::InactiveRegionContext)?;
-            let member = entity.get_entity().region_member();
-            if !source
-                .regions()
-                .published_region_for_member(member)
-                .is_some_and(|route| context.contains_route(route))
-            {
+            if !source.owns_entity(entity.get_entity()) {
                 return Err(RegionAccessError::OutsideRegion);
             }
             // Only players have a coordinated cross-world transfer path.
@@ -301,11 +329,7 @@ impl World {
             return true;
         }
         let chunk = BlockPos::floored_v(position).chunk_position();
-        RegionContext::current().is_some_and(|context| {
-            self.regions()
-                .region_at(chunk)
-                .is_some_and(|route| context.contains_route(route))
-        })
+        self.owns_chunks(chunk.x, chunk.y, chunk.x, chunk.y)
     }
 
     /// Runs a transfer on the simulation pool with the source and destination locked.

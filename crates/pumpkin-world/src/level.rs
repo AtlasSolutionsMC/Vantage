@@ -74,6 +74,7 @@ use tokio_util::task::TaskTracker;
 const ENTITY_CHUNK_CHANNEL_CAPACITY: usize = 64;
 
 pub type SyncChunk = Arc<ChunkData>;
+pub type ChunkArrival = oneshot::Receiver<Result<SyncChunk, String>>;
 pub(crate) type ScheduledChunks = Arc<Mutex<FxHashSet<Vector2<i32>>>>;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
 
@@ -1926,11 +1927,12 @@ impl Level {
         self.fetch_chunk(pos, false).await.map(|(_, ticket)| ticket)
     }
 
-    async fn fetch_chunk(
+    /// Requests a chunk without waiting for publication. Keep the ticket until the owner finishes.
+    pub fn begin_chunk_fetch(
         self: &Arc<Self>,
         pos: Vector2<i32>,
         holds_guest_admission: bool,
-    ) -> Option<(SyncChunk, FetchTicket)> {
+    ) -> Option<(ChunkArrival, FetchTicket)> {
         if self.cancel_token.is_cancelled() {
             return None;
         }
@@ -1960,6 +1962,15 @@ impl Level {
                 pos,
             }
         };
+        Some((recv, ticket))
+    }
+
+    async fn fetch_chunk(
+        self: &Arc<Self>,
+        pos: Vector2<i32>,
+        holds_guest_admission: bool,
+    ) -> Option<(SyncChunk, FetchTicket)> {
+        let (recv, ticket) = self.begin_chunk_fetch(pos, holds_guest_admission)?;
         let chunk = tokio::select! {
             biased;
             () = self.cancel_token.cancelled() => return None,

@@ -37,6 +37,16 @@ pub struct InventoryClickEvent {
 
     /// If the `ClickType` is `NUMBER_KEY`, this field will return the index of the pressed key (0-8).
     pub hotbar_button: i32,
+
+    /// The matched recipe when clicking a crafting result.
+    #[event(extension = "inventory-click-details")]
+    pub recipe_id: Option<String>,
+    /// The clicked slot's stack to keep when listeners edit it.
+    #[event(extension = "inventory-click-details")]
+    pub current_item: ItemStack,
+    /// The cursor stack to keep when listeners edit it.
+    #[event(extension = "inventory-click-details")]
+    pub carried_item: ItemStack,
 }
 
 impl InventoryClickEvent {
@@ -73,9 +83,12 @@ impl InventoryClickEvent {
             click_type,
             slot,
             raw_slot,
+            current_item: clicked_item.clone().unwrap_or_else(|| ItemStack::EMPTY.clone()),
+            carried_item: cursor.clone().unwrap_or_else(|| ItemStack::EMPTY.clone()),
             clicked_item,
             cursor,
             hotbar_button,
+            recipe_id: None,
             cancelled: false,
         }
     }

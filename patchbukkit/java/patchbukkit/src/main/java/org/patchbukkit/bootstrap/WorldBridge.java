@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.logging.Logger;
 import io.papermc.paper.world.chunk.ChunkGenerationState;
 import net.bytebuddy.asm.Advice;
@@ -119,7 +120,7 @@ public final class WorldBridge {
     private static final Logger LOGGER = Logger.getLogger("PatchBukkit");
     private static final Map<String, BlockState> STATE_PARSE_CACHE = new ConcurrentHashMap<>();
     private static final Map<BlockState, String> STATE_SERIALIZE_CACHE = new ConcurrentHashMap<>();
-    private static final BlockState[] STATE_BY_PUMPKIN_ID = new BlockState[65536];
+    private static final AtomicReferenceArray<BlockState> STATE_BY_PUMPKIN_ID = new AtomicReferenceArray<>(1 << Short.SIZE);
     private static final Map<BlockState, Integer> PUMPKIN_ID_BY_STATE = new ConcurrentHashMap<>();
     private static final Map<Level, Map<Long, LevelChunk>> CHUNKS_BY_LEVEL = new ConcurrentHashMap<>();
     public static final Map<Level, Integer> VIEW_DISTANCES = new ConcurrentHashMap<>();
@@ -127,8 +128,38 @@ public final class WorldBridge {
     public static final Map<Level, Integer> SEND_VIEW_DISTANCES = new ConcurrentHashMap<>();
     public static final Map<Level, Map<Long, Set<Plugin>>> PLUGIN_CHUNK_TICKETS = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> SYNCING = ThreadLocal.withInitial(() -> false);
+    private static final ScopedValue<Placement> PLACEMENT = ScopedValue.newInstance();
+
+    // Paper listeners see the proposed state. Rust commits it only after all listeners agree.
+    private static final class Placement {
+        final CraftBlock block;
+        BlockState state;
+
+        Placement(CraftBlock block, BlockState state) {
+            this.block = block;
+            this.state = state;
+        }
+    }
+
+    private static Placement placementAt(Level level, BlockPos pos) {
+        if (!PLACEMENT.isBound()) return null;
+        Placement placement = PLACEMENT.get();
+        return placement.block.getLevel() == level && placement.block.getPosition().equals(pos) ? placement : null;
+    }
+
+    public static void withPlacement(CraftBlock block, String state, Runnable listeners) {
+        ScopedValue.where(PLACEMENT, new Placement(block, parseBlockState(state))).run(listeners);
+    }
 
     private WorldBridge() {}
+
+    static void forgetLevel(Level level) {
+        CHUNKS_BY_LEVEL.remove(level);
+        VIEW_DISTANCES.remove(level);
+        SIMULATION_DISTANCES.remove(level);
+        SEND_VIEW_DISTANCES.remove(level);
+        PLUGIN_CHUNK_TICKETS.remove(level);
+    }
 
     public static void patch() {
         try {
@@ -411,6 +442,7 @@ public final class WorldBridge {
             STATE_PARSE_CACHE.put(blockStateStr, parsed);
             return parsed;
         } catch (Throwable t) {
+            if (FoliaTasks.current() != null) throw new IllegalStateException("Unknown Rust block state " + blockStateStr, t);
             return Blocks.AIR.defaultBlockState();
         }
     }
@@ -436,6 +468,9 @@ public final class WorldBridge {
         if (level == null || pos == null) {
             return Blocks.AIR.defaultBlockState();
         }
+        requireOwnedChunk(level.getWorld(), pos.getX() >> 4, pos.getZ() >> 4);
+        Placement placement = placementAt(level, pos);
+        if (placement != null && placement.state != null) return placement.state;
         UUID uuid = (level.getWorld() != null) ? level.getWorld().getUID() : null;
         if (uuid == null) {
             return Blocks.AIR.defaultBlockState();
@@ -444,8 +479,8 @@ public final class WorldBridge {
         try {
             if (NativeFastPathFfi.isInitialized()) {
                 int id = NativeFastPathFfi.getBlockStateId(uuid, pos.getX(), pos.getY(), pos.getZ());
-                if (id >= 0 && id < STATE_BY_PUMPKIN_ID.length) {
-                    BlockState cached = STATE_BY_PUMPKIN_ID[id];
+                if (id >= 0 && id < STATE_BY_PUMPKIN_ID.length()) {
+                    BlockState cached = STATE_BY_PUMPKIN_ID.get(id);
                     if (cached != null) {
                         return cached;
                     }
@@ -458,7 +493,7 @@ public final class WorldBridge {
                     GetBlockDataResponse res = NativeBridgeFfi.getBlockData(req);
                     if (res != null && !res.getBlockState().isEmpty()) {
                         BlockState parsed = parseBlockState(res.getBlockState());
-                        STATE_BY_PUMPKIN_ID[id] = parsed;
+                        STATE_BY_PUMPKIN_ID.set(id, parsed);
                         PUMPKIN_ID_BY_STATE.putIfAbsent(parsed, id);
                         return parsed;
                     }
@@ -475,12 +510,15 @@ public final class WorldBridge {
             if (res != null && !res.getBlockState().isEmpty()) {
                 return parseBlockState(res.getBlockState());
             }
-        } catch (Throwable ignored) {}
-
+        } catch (Throwable error) {
+            if (FoliaTasks.current() != null) throw new IllegalStateException("Rust block read failed", error);
+        }
+        if (FoliaTasks.current() != null) throw new IllegalStateException("Rust block unavailable");
         return Blocks.AIR.defaultBlockState();
     }
 
     public static boolean setBlock(Level level, BlockPos pos, BlockState state, int flags, int updateLimit) {
+        FoliaTasks.requireWritable();
         if (level == null || pos == null || state == null) {
             return false;
         }
@@ -491,6 +529,8 @@ public final class WorldBridge {
 
         try {
             boolean applyPhysics = (flags & 1) != 0;
+            Placement placement = placementAt(level, pos);
+            if (placement != null) placement.state = null;
             if (NativeFastPathFfi.isInitialized()) {
                 Integer cachedId = PUMPKIN_ID_BY_STATE.get(state);
                 if (cachedId != null) {
@@ -507,22 +547,14 @@ public final class WorldBridge {
                 .setBlockState(blockStateStr)
                 .setApplyPhysics(applyPhysics)
                 .build();
-            NativeBridgeFfi.setBlockData(req);
-
-            if (NativeFastPathFfi.isInitialized()) {
-                int id = NativeFastPathFfi.getBlockStateId(uuid, pos.getX(), pos.getY(), pos.getZ());
-                if (id >= 0 && id < STATE_BY_PUMPKIN_ID.length) {
-                    STATE_BY_PUMPKIN_ID[id] = state;
-                    PUMPKIN_ID_BY_STATE.putIfAbsent(state, id);
-                }
-            }
-            return true;
+            return NativeBridgeFfi.setBlockData(req) != null;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
     public static LevelChunk getChunk(ServerChunkCache chunkCache, int x, int z) {
+        requireOwnedChunk(chunkCache.getLevel().getWorld(), x, z);
         ServerLevel level = (ServerLevel) chunkCache.getLevel();
         long key = ChunkPos.pack(x, z);
         Map<Long, LevelChunk> levelChunks = CHUNKS_BY_LEVEL.computeIfAbsent(level, l -> new ConcurrentHashMap<>());
@@ -532,6 +564,7 @@ public final class WorldBridge {
     /** The tracked chunk, or an untracked one, so a lookup alone does not make CraftWorld report it as loaded. */
     public static LevelChunk peekChunk(ServerChunkCache chunkCache, int x, int z) {
         ServerLevel level = (ServerLevel) chunkCache.getLevel();
+        requireOwnedChunk(level.getWorld(), x, z);
         Map<Long, LevelChunk> levelChunks = CHUNKS_BY_LEVEL.get(level);
         LevelChunk chunk = levelChunks == null ? null : levelChunks.get(ChunkPos.pack(x, z));
         return chunk != null ? chunk : newChunk(level, x, z);
@@ -565,7 +598,7 @@ public final class WorldBridge {
             @Argument(0) int chunkX,
             @Argument(1) int chunkZ
         ) {
-            return true;
+            return !NativeFastPathFfi.isInitialized() || level.getWorld().isChunkLoaded(chunkX, chunkZ);
         }
 
         public static FluidState getFluidState(
@@ -647,7 +680,7 @@ public final class WorldBridge {
             @Argument(0) int x,
             @Argument(1) int z
         ) {
-            return true;
+            return !NativeFastPathFfi.isInitialized() || chunkCache.getLevel().getWorld().isChunkLoaded(x, z);
         }
     }
 
@@ -717,6 +750,13 @@ public final class WorldBridge {
             @Argument(1) LevelChunk.EntityCreationType creationType
         ) {
             return WorldBridge.getBlockEntityFromPumpkin(chunk.getLevel(), pos);
+        }
+    }
+
+    private static void requireOwnedChunk(World world, int x, int z) {
+        if (FoliaTasks.current() == null) return;
+        if (!FoliaSchedulers.ServerAccess.isOwnedByCurrentRegion(world, x, z) || !world.isChunkLoaded(x, z)) {
+            throw new IllegalStateException("Chunk is not loaded and owned by this callback: " + x + "," + z);
         }
     }
 
@@ -818,7 +858,7 @@ public final class WorldBridge {
                     z,
                     generate ? 1 : 0
                 );
-                if (res != 0 || generate) {
+                if (res != 0) {
                     world.getChunkAt(x, z);
                     return true;
                 }
@@ -835,6 +875,7 @@ public final class WorldBridge {
             @Argument(1) int z,
             @Argument(2) boolean save
         ) {
+            if (NativeFastPathFfi.isInitialized()) throw new UnsupportedOperationException("Rust chunk unloading is not bridged");
             if (world != null && world.getHandle() != null) {
                 Map<Long, LevelChunk> map = CHUNKS_BY_LEVEL.get(world.getHandle());
                 if (map != null) {
@@ -850,6 +891,7 @@ public final class WorldBridge {
             @Argument(0) int x,
             @Argument(1) int z
         ) {
+            if (NativeFastPathFfi.isInitialized()) throw new UnsupportedOperationException("Rust chunk unloading is not bridged");
             if (world != null && world.getHandle() != null) {
                 Map<Long, LevelChunk> map = CHUNKS_BY_LEVEL.get(world.getHandle());
                 if (map != null) {
@@ -866,6 +908,11 @@ public final class WorldBridge {
             @Argument(1) int z
         ) {
             if (world == null || world.getHandle() == null) return false;
+            if (NativeFastPathFfi.isInitialized()) {
+                var result = NativeBridgeFfi.isChunkLoaded(patchbukkit.scheduler.OwnershipQuery.newBuilder()
+                    .setTarget(BridgeUtils.convertUuid(world.getUID())).setMinX(x).setMinZ(z).build());
+                return result != null && result.getValue();
+            }
             Map<Long, LevelChunk> map = CHUNKS_BY_LEVEL.get(world.getHandle());
             return map != null && map.containsKey(ChunkPos.pack(x, z));
         }
@@ -896,6 +943,7 @@ public final class WorldBridge {
             @Argument(0) int x,
             @Argument(1) int z
         ) {
+            if (NativeFastPathFfi.isInitialized()) throw new UnsupportedOperationException("Rust chunk resending is not bridged");
             return world != null && isChunkLoaded(world, x, z);
         }
 
@@ -1401,9 +1449,29 @@ public final class WorldBridge {
     }
 
     public static final class OnSyncWorldInfoAdvice {
-        @Advice.OnMethodEnter
-        public static void onEnter(@Advice.This CraftWorld world) {
+        @Advice.OnMethodEnter(skipOn = Advice.OnNonDefaultValue.class)
+        public static GetWorldInfoResponse onEnter(@Advice.This CraftWorld world) {
+            if (FoliaTasks.current() != null) {
+                var info = NativeBridgeFfi.getWorldInfo(GetWorldInfoRequest.newBuilder()
+                    .setWorldUuid(BridgeUtils.convertUuid(world.getUID())).build());
+                if (info == null) throw new IllegalStateException("World information unavailable");
+                return info;
+            }
             WorldBridge.syncWorldInfoFromPumpkin(world);
+            return null;
+        }
+
+        @Advice.OnMethodExit
+        public static void onExit(@Advice.Enter GetWorldInfoResponse info, @Advice.Origin("#m") String method,
+                                  @Advice.Return(readOnly = false, typing = net.bytebuddy.implementation.bytecode.assign.Assigner.Typing.DYNAMIC) Object result) {
+            if (info == null) return;
+            result = switch (method) {
+                case "getTime" -> info.getTime();
+                case "getFullTime" -> info.getFullTime();
+                case "hasStorm" -> info.getIsStorm();
+                case "isThundering" -> info.getIsThundering();
+                default -> throw new IllegalStateException(method);
+            };
         }
     }
 
@@ -1714,6 +1782,7 @@ public final class WorldBridge {
         if (!(accessor instanceof CraftWorld world) || !NativeFastPathFfi.isInitialized() || SYNCING.get()) {
             return fallback;
         }
+        requireOwnedChunk(world, x >> 4, z >> 4);
         SYNCING.set(true);
         try {
             GetBiomeResponse res = NativeBridgeFfi.getBiome(
@@ -1734,15 +1803,18 @@ public final class WorldBridge {
                     }
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            if (FoliaTasks.current() != null) throw new IllegalStateException("Rust biome read failed", error);
         } finally {
             SYNCING.set(false);
         }
+        if (FoliaTasks.current() != null) throw new IllegalStateException("Rust biome unavailable");
         return fallback;
     }
 
     public static Holder<Biome> getNoiseBiomeFromPumpkin(Level level, int x, int y, int z) {
         if (level != null && level.getWorld() != null && NativeFastPathFfi.isInitialized() && !SYNCING.get()) {
+            requireOwnedChunk(level.getWorld(), x >> 4, z >> 4);
             SYNCING.set(true);
             try {
                 GetBiomeResponse res = NativeBridgeFfi.getBiome(
@@ -1762,11 +1834,13 @@ public final class WorldBridge {
                         return holderOpt.get();
                     }
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                if (FoliaTasks.current() != null) throw new IllegalStateException("Rust biome read failed", error);
             } finally {
                 SYNCING.set(false);
             }
         }
+        if (FoliaTasks.current() != null) throw new IllegalStateException("Rust biome unavailable");
         if (level != null) {
             return level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
         }
@@ -1777,6 +1851,7 @@ public final class WorldBridge {
         if (level == null || level.getWorld() == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) {
             return fallback;
         }
+        requireOwnedChunk(level.getWorld(), x >> 4, z >> 4);
         SYNCING.set(true);
         try {
             GetHighestBlockYResponse res = NativeBridgeFfi.getHighestBlockY(
@@ -1790,10 +1865,12 @@ public final class WorldBridge {
             if (res != null) {
                 return res.getY();
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            if (FoliaTasks.current() != null) throw new IllegalStateException("Rust heightmap read failed", error);
         } finally {
             SYNCING.set(false);
         }
+        if (FoliaTasks.current() != null) throw new IllegalStateException("Rust heightmap unavailable");
         return fallback;
     }
 
@@ -1804,6 +1881,8 @@ public final class WorldBridge {
             hm = 1;
         } else if (heightMap == HeightMap.MOTION_BLOCKING_NO_LEAVES) {
             hm = 2;
+        } else if (heightMap != HeightMap.WORLD_SURFACE) {
+            throw new UnsupportedOperationException("Heightmap is not bridged: " + heightMap);
         }
         return getHighestBlockYFromPumpkin(world.getHandle(), x, z, hm, fallback);
     }
@@ -1812,6 +1891,7 @@ public final class WorldBridge {
         if (block == null || block.getWorld() == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) {
             return fallback;
         }
+        requireOwnedChunk(block.getWorld(), block.getX() >> 4, block.getZ() >> 4);
         SYNCING.set(true);
         try {
             GetLightLevelResponse res = NativeBridgeFfi.getLightLevel(
@@ -1831,10 +1911,12 @@ public final class WorldBridge {
                     default -> (byte) Math.max(blockLight, skyLight);
                 };
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            if (FoliaTasks.current() != null) throw new IllegalStateException("Rust light read failed", error);
         } finally {
             SYNCING.set(false);
         }
+        if (FoliaTasks.current() != null) throw new IllegalStateException("Rust light unavailable");
         return fallback;
     }
 
@@ -1861,6 +1943,7 @@ public final class WorldBridge {
         if (level == null || pos == null || level.getWorld() == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) {
             return null;
         }
+        requireOwnedChunk(level.getWorld(), pos.getX() >> 4, pos.getZ() >> 4);
         SYNCING.set(true);
         try {
             BlockState state = getBlockState(level, pos);
@@ -1925,6 +2008,7 @@ public final class WorldBridge {
     }
 
     public static void syncWorldBorderFromPumpkin(CraftWorldBorder border) {
+        FoliaTasks.requireMirrorAccess();
         if (border == null || border.isVirtual() || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         World world = border.getWorld();
         if (world == null) return;

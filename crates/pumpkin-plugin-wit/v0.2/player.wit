@@ -1158,6 +1158,9 @@ interface player {
         set-server-links: func(links: list<server-link>);
         /// Teleports the player to a position in a world.
         teleport: async func(position: position, yaw: option<f32>, pitch: option<f32>, %world: %world);
+        /// Loads the target from outside a region callback and reports whether the move committed.
+        @since(version = 0.2.1)
+        teleport-checked: async func(position: position, yaw: f32, pitch: f32, %world: %world) -> bool;
         /// Teleports the player to another world at a specific position.
         teleport-world: async func(world-ref: %world, position: position, yaw: option<f32>, pitch: option<f32>);
         /// Forces the player to respawn.

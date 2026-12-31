@@ -15,6 +15,14 @@ struct EnumSpec {
 
 const SPECS: &[EnumSpec] = &[
     EnumSpec {
+        file: "event.wit",
+        wit_enum: "teleport-cause",
+        rust_type: "crate::wit::pumpkin::plugin::event::TeleportCause",
+        fn_prefix: "teleport_cause",
+        normalize_dots_to_kebab: false,
+        emit_all_const: false,
+    },
+    EnumSpec {
         file: "sounds.wit",
         wit_enum: "sound",
         rust_type: "crate::wit::pumpkin::plugin::sounds::Sound",

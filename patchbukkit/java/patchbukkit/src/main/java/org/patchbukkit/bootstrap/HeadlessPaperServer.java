@@ -237,6 +237,7 @@ public final class HeadlessPaperServer {
                     LOGGER.log(Level.FINE, "[PatchBukkit] Could not mark Paper as stopping", t);
                 }
                 SERVER.server.disablePlugins();
+                for (var world : SERVER.getAllLevels()) WorldBridge.forgetLevel(world);
             }
             SchedulerBridge.stopFallbackTicker();
             org.patchbukkit.network.VirtualChannelManager.getInstance().shutdown();
@@ -245,6 +246,7 @@ public final class HeadlessPaperServer {
             LOGGER.log(Level.SEVERE, "[PatchBukkit] Failed to disable plugins", t);
             return false;
         } finally {
+            FoliaTasks.shutdown();
             restoreThreadState(prevThreadState);
         }
     }
@@ -273,9 +275,11 @@ public final class HeadlessPaperServer {
         ServerBridge.patch();
         EventBridge.patch();
         PluginCompatibilityFilter.patch();
+        FoliaSchedulers.patch();
         CommandBridge.patch();
         BridgePatcher.applyAll();
         PluginCompatibilityFilter.initialize();
+        FoliaSchedulers.verify();
         sanitizeRuntimeEnvironment();
         root = root.toAbsolutePath();
         pluginsDir = pluginsDir.toAbsolutePath();
@@ -404,10 +408,19 @@ public final class HeadlessPaperServer {
             );
             CommandBridge.syncAll(server);
             org.patchbukkit.network.VirtualChannelManager.getInstance().refreshPacketInterceptionState();
+        } catch (Throwable failure) {
+            FoliaTasks.shutdown();
+            throw failure;
         } finally {
             SchedulerBridge.setInPluginBootstrap(false);
             restoreThreadState(prevThreadState);
             SchedulerBridge.heartbeat();
+        }
+        try {
+            FoliaTasks.startTickTasks();
+        } catch (Throwable failure) {
+            FoliaTasks.shutdown();
+            throw failure;
         }
 
         LOGGER.info(String.format(

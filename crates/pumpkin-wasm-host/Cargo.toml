@@ -36,6 +36,7 @@ pumpkin-nbt.workspace = true
 pumpkin-protocol = { workspace = true, features = ["default"] }
 pumpkin-util.workspace = true
 pumpkin-world.workspace = true
+rayon.workspace = true
 bytes.workspace = true
 crossbeam.workspace = true
 flate2.workspace = true

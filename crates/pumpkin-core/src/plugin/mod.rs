@@ -65,7 +65,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Bump this whenever the public plugin API or any event layout changes in a way
 /// that makes old binary plugins incompatible.
-pub const PLUGIN_API_VERSION: u32 = 28;
+pub const PLUGIN_API_VERSION: u32 = 29;
 
 const PLUGIN_DIR: &str = "./plugins";
 // Older decisions were keyed by a declared name or a separate read of the path.
@@ -754,10 +754,16 @@ impl PluginManager {
 
     /// Lets every loader run its per-tick work.
     pub fn tick_loaders(&self, server: &Arc<Server>) {
-        if let Ok(loaders) = self.loaders.try_read() {
-            for registered in loaders.iter() {
-                registered.loader.on_tick(server);
-            }
+        let Ok(loaders) = self.loaders.try_read() else {
+            return;
+        };
+        let active: Vec<_> = loaders
+            .iter()
+            .map(|entry| Arc::clone(&entry.loader))
+            .collect();
+        drop(loaders);
+        for loader in active {
+            loader.on_tick(server);
         }
     }
 

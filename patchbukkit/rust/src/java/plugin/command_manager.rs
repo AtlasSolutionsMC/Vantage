@@ -145,7 +145,7 @@ impl CommandManager {
 
         let result = env.call_static_method(
             jni::jni_str!("org/patchbukkit/bootstrap/CommandBridge"),
-            jni::jni_str!("dispatchRaw"),
+            jni::jni_str!("dispatchFromServer"),
             jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;ZLjava/lang/String;)Z"),
             &[
                 uuid_val,

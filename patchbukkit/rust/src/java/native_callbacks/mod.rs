@@ -54,6 +54,9 @@ pub use command::*;
 pub mod server;
 pub use server::*;
 
+pub mod scheduler;
+pub use scheduler::*;
+
 pub mod fast_path;
 pub use fast_path::*;
 

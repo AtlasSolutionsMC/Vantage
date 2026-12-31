@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, Weak, atomic::Ordering as AtomicOrdering};
 use crate::plugin::WasmPlugin;
 use crate::runtime::guest_exports;
 use pumpkin_core::server::Server;
-use pumpkin_plugin_host::scheduler::TaskOwner;
+use pumpkin_plugin_host::scheduler::{OwnedTask, TaskOwner};
+
+mod owned;
 
 pub type TaskId = u32;
 
@@ -39,6 +41,7 @@ impl Ord for ScheduledTask {
 }
 
 pub struct TaskScheduler {
+    owned: Mutex<owned::Queue>,
     tasks: Mutex<BinaryHeap<ScheduledTask>>,
     cancelled_tasks: Mutex<HashSet<TaskId>>,
     disabled_plugins: Mutex<Vec<Weak<WasmPlugin>>>,
@@ -55,6 +58,7 @@ impl TaskScheduler {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            owned: Mutex::default(),
             tasks: Mutex::new(BinaryHeap::new()),
             cancelled_tasks: Mutex::new(HashSet::new()),
             disabled_plugins: Mutex::new(Vec::new()),
@@ -136,6 +140,10 @@ impl TaskScheduler {
         if !Self::is_plugin_disabled(&mut disabled_plugins, plugin) {
             disabled_plugins.push(Arc::downgrade(plugin));
         }
+        self.owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disable(plugin);
 
         self.tasks
             .lock()
@@ -213,6 +221,7 @@ impl TaskScheduler {
 
 /// Runs the plugin tasks that are due on this tick.
 pub fn tick(scheduler: &TaskScheduler, server: &Arc<Server>) {
+    owned::tick(scheduler, server);
     let current_tick = server.tick_count.load(AtomicOrdering::Relaxed) as u64;
     for task in scheduler.take_due_tasks(current_tick) {
         run_task(server, &task);
@@ -277,5 +286,17 @@ impl TaskOwner for WasmPlugin {
 
     fn cancel_task(&self, task_id: u32) {
         self.task_scheduler.cancel_task(task_id);
+    }
+
+    fn schedule_owned_task(self: Arc<Self>, server: &Arc<Server>, task: OwnedTask) -> Option<u64> {
+        owned::schedule(server, &self, task)
+    }
+
+    fn cancel_owned_task(&self, task_id: u64) -> bool {
+        self.task_scheduler
+            .owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel(self, task_id)
     }
 }

@@ -4,10 +4,10 @@ import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
 import io.papermc.paper.threadedregions.scheduler.RegionScheduler;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Entity;
-import org.bukkit.entity.EntityType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.patchbukkit.testplugin.ConformanceTest;
 import org.patchbukkit.testplugin.TestCategory;
@@ -15,15 +15,20 @@ import org.patchbukkit.testplugin.TestCategory;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.patchbukkit.testplugin.TestAssertions.*;
 
 public final class FoliaSchedulerTests {
 
     private final JavaPlugin plugin;
+    private final Location location;
+    private final Entity entity;
 
-    public FoliaSchedulerTests(JavaPlugin plugin) {
+    public FoliaSchedulerTests(JavaPlugin plugin, Location location, Entity entity) {
         this.plugin = plugin;
+        this.location = location;
+        this.entity = entity;
     }
 
     @ConformanceTest(name = "Folia AsyncScheduler.runNow executes task", category = TestCategory.SCHEDULER)
@@ -58,11 +63,11 @@ public final class FoliaSchedulerTests {
     public void testRegionSchedulerRun() throws InterruptedException {
         RegionScheduler region = Bukkit.getRegionScheduler();
         assertNotNull(region, "Bukkit.getRegionScheduler()");
-        Location loc = spawnLocation();
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean ran = new AtomicBoolean(false);
-        region.run(plugin, loc, task -> {
-            ran.set(true);
+        region.run(plugin, location, task -> {
+            ran.set(Bukkit.isOwnedByCurrentRegion(location) && Bukkit.isOwnedByCurrentRegion(location.getBlock())
+                && location.getBlock().getType() != null);
             latch.countDown();
         });
         assertTrue(latch.await(5, TimeUnit.SECONDS) && ran.get(),
@@ -72,37 +77,42 @@ public final class FoliaSchedulerTests {
     @ConformanceTest(name = "Folia RegionScheduler.runDelayed executes after delay", category = TestCategory.SCHEDULER)
     public void testRegionSchedulerRunDelayed() throws InterruptedException {
         RegionScheduler region = Bukkit.getRegionScheduler();
-        Location loc = spawnLocation();
         CountDownLatch latch = new CountDownLatch(1);
-        region.runDelayed(plugin, loc, task -> latch.countDown(), 20L);
+        region.runDelayed(plugin, location, task -> latch.countDown(), 20L);
         assertTrue(latch.await(8, TimeUnit.SECONDS),
             "RegionScheduler.runDelayed task must execute within 8s");
     }
 
     @ConformanceTest(name = "Folia EntityScheduler.run executes on entity", category = TestCategory.SCHEDULER)
     public void testEntitySchedulerRun() throws InterruptedException {
-        Location loc = spawnLocation();
-        Entity entity = loc.getWorld().spawnEntity(loc, EntityType.ZOMBIE);
-        try {
-            EntityScheduler entityScheduler = entity.getScheduler();
-            assertNotNull(entityScheduler, "entity.getScheduler()");
-            CountDownLatch latch = new CountDownLatch(1);
-            AtomicBoolean ran = new AtomicBoolean(false);
-            entityScheduler.run(plugin, task -> {
-                ran.set(true);
-                latch.countDown();
-            }, null);
-            assertTrue(latch.await(5, TimeUnit.SECONDS) && ran.get(),
-                "EntityScheduler.run task must execute within 5s");
-        } finally {
-            entity.remove();
-        }
+        EntityScheduler entityScheduler = entity.getScheduler();
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean ran = new AtomicBoolean(false);
+        assertNotNull(entityScheduler.run(plugin, task -> {
+            ran.set(Bukkit.isOwnedByCurrentRegion(entity) && Bukkit.isOwnedByCurrentRegion(entity.getLocation()));
+            latch.countDown();
+        }, latch::countDown), "Scheduling a live entity");
+        assertTrue(latch.await(5, TimeUnit.SECONDS) && ran.get(), "Expected normal dispatch on the entity owner");
     }
 
-    private Location spawnLocation() {
-        var world = Bukkit.getWorlds().get(0);
-        return new Location(world, world.getSpawnLocation().getX(),
-            world.getHighestBlockYAt(world.getSpawnLocation()) + 1,
-            world.getSpawnLocation().getZ());
+    @ConformanceTest(name = "Folia cancellation while running prevents future executions", category = TestCategory.SCHEDULER)
+    public void cancelRunningTask() throws InterruptedException {
+        var global = Bukkit.getGlobalRegionScheduler();
+        var calls = new AtomicInteger();
+        var finished = new CountDownLatch(1);
+        var repeating = global.runAtFixedRate(plugin, task -> {
+            if (calls.incrementAndGet() == 2) {
+                assertEquals(ScheduledTask.CancelledState.NEXT_RUNS_CANCELLED, task.cancel(), "cancel in callback");
+                assertEquals(ScheduledTask.ExecutionState.CANCELLED_RUNNING, task.getExecutionState(), "running state");
+                global.runDelayed(plugin, check -> finished.countDown(), 3);
+            }
+        }, 1, 1);
+        try {
+            assertTrue(finished.await(5, TimeUnit.SECONDS), "Cancellation check timed out");
+            assertEquals(2, calls.get(), "Run count after cancellation");
+            assertEquals(ScheduledTask.ExecutionState.CANCELLED, repeating.getExecutionState(), "terminal state");
+        } finally {
+            repeating.cancel();
+        }
     }
 }

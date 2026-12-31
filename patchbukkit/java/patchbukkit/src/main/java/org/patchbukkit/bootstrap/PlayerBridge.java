@@ -387,6 +387,7 @@ public final class PlayerBridge {
     // ---- Food / Saturation / Exhaustion ----
 
     public static void syncFoodFromPumpkin(CraftHumanEntity human) {
+        FoliaTasks.requireMirrorAccess();
         if (human == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         net.minecraft.world.entity.player.Player handle = human.getHandle();
         if (handle == null) return;
@@ -462,6 +463,7 @@ public final class PlayerBridge {
     // ---- GameMode / Exp / Abilities / Pose / Op ----
 
     public static void syncGameModeFromPumpkin(CraftHumanEntity human) {
+        FoliaTasks.requireMirrorAccess();
         if (human == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         if (!(human.getHandle() instanceof ServerPlayer sp)) return;
         SYNCING.set(true);
@@ -496,6 +498,7 @@ public final class PlayerBridge {
     }
 
     public static void syncExpFromPumpkin(CraftPlayer player) {
+        FoliaTasks.requireMirrorAccess();
         if (player == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         ServerPlayer sp = player.getHandle();
         if (sp == null) return;
@@ -534,6 +537,7 @@ public final class PlayerBridge {
     }
 
     public static void syncAbilitiesFromPumpkin(CraftPlayer player) {
+        FoliaTasks.requireMirrorAccess();
         if (player == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         ServerPlayer sp = player.getHandle();
         if (sp == null) return;
@@ -590,6 +594,7 @@ public final class PlayerBridge {
     }
 
     public static void syncPoseFromPumpkin(CraftPlayer player) {
+        FoliaTasks.requireMirrorAccess();
         if (player == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         ServerPlayer sp = player.getHandle();
         if (sp == null) return;
@@ -659,6 +664,7 @@ public final class PlayerBridge {
     }
 
     public static void syncOpFromPumpkin(CraftHumanEntity human) {
+        FoliaTasks.requireMirrorAccess();
         if (human == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         net.minecraft.world.entity.player.Player handle = human.getHandle();
         if (handle == null) return;
@@ -821,6 +827,7 @@ public final class PlayerBridge {
     }
 
     public static void syncPlayerTimeWeatherFromPumpkin(CraftPlayer player) {
+        FoliaTasks.requireMirrorAccess();
         if (player == null || !NativeFastPathFfi.isInitialized() || SYNCING.get()) return;
         ServerPlayer sp = player.getHandle();
         if (sp == null) return;

@@ -4,7 +4,9 @@ import io.papermc.paper.plugin.configuration.PluginMeta;
 import io.papermc.paper.plugin.provider.PluginProvider;
 import io.papermc.paper.plugin.provider.configuration.PaperPluginMeta;
 import io.papermc.paper.plugin.provider.source.DirectoryProviderSource;
+import io.papermc.paper.plugin.provider.source.FileArrayProviderSource;
 import io.papermc.paper.plugin.provider.source.FileProviderSource;
+import io.papermc.paper.plugin.provider.source.PluginFlagProviderSource;
 import io.papermc.paper.plugin.provider.type.PluginFileType;
 import io.papermc.paper.plugin.provider.type.paper.PaperPluginParent;
 import io.papermc.paper.plugin.provider.type.spigot.SpigotPluginProvider;
@@ -13,18 +15,22 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.jar.JarFile;
 import java.util.logging.Logger;
 import net.bytebuddy.asm.Advice;
 import net.bytebuddy.matcher.ElementMatchers;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.InvalidPluginException;
+import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.JavaPluginLoader;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
@@ -42,20 +48,31 @@ public final class PluginCompatibilityFilter {
     private static final String SOURCE = "PluginCompatibilityFilter";
     private static final List<Class<?>> PROVIDERS = List.of(SpigotPluginProvider.class,
         PaperPluginParent.PaperBootstrapProvider.class, PaperPluginParent.PaperServerPluginProvider.class);
+    private static final List<Class<?>> FACTORIES = List.of(SpigotPluginProvider.FACTORY.getClass(), PaperPluginParent.FACTORY.getClass());
+    private static final List<Class<?>> BATCH_SOURCES = List.of(DirectoryProviderSource.class, FileArrayProviderSource.class,
+        PluginFlagProviderSource.class);
+    private static final ThreadLocal<Batch> BATCH = new ThreadLocal<>();
+    private static final Map<JarFile, List<Path>> DEPENDENCY_SOURCES = Collections.synchronizedMap(new WeakHashMap<>());
     private static volatile List<String> disabled;
 
     private PluginCompatibilityFilter() {}
 
     static void patch() {
-        BridgePatcher.register(DirectoryProviderSource.class, SOURCE, builder -> builder.visit(
-            Advice.to(DirectoryAdvice.class).on(ElementMatchers.named("registerProviders")
-                .and(ElementMatchers.takesArgument(1, List.class)))));
+        for (Class<?> source : BATCH_SOURCES) {
+            BridgePatcher.register(source, SOURCE, builder -> builder.visit(
+                Advice.to(DirectoryAdvice.class).on(ElementMatchers.named("registerProviders")
+                    .and(ElementMatchers.takesArgument(1, List.class)))));
+        }
         BridgePatcher.register(PluginFileType.class, SOURCE, builder -> builder.visit(
             Advice.to(RegistrationAdvice.class).on(ElementMatchers.named("register")
                 .and(ElementMatchers.takesArgument(1, JarFile.class)))));
         BridgePatcher.register(JavaPluginLoader.class, SOURCE, builder -> builder.visit(
             Advice.to(LegacyAdvice.class).on(ElementMatchers.named("loadPlugin")
                 .and(ElementMatchers.takesArguments(File.class)))));
+        for (Class<?> factory : FACTORIES) {
+            BridgePatcher.register(factory, SOURCE, builder -> builder.visit(Advice.to(FactoryAdvice.class)
+                .on(ElementMatchers.named("build").and(ElementMatchers.not(ElementMatchers.isBridge())))));
+        }
         for (Class<?> provider : PROVIDERS) {
             BridgePatcher.register(provider, SOURCE, builder -> builder.visit(Advice.to(InstanceAdvice.class)
                 .on(ElementMatchers.named("createInstance").and(ElementMatchers.not(ElementMatchers.isBridge())))));
@@ -64,11 +81,18 @@ public final class PluginCompatibilityFilter {
 
     static void initialize() {
         disabled = null;
-        for (Class<?> type : List.of(DirectoryProviderSource.class, PluginFileType.class, JavaPluginLoader.class)) {
-            requirePatch(type, SOURCE);
-        }
+        DEPENDENCY_SOURCES.clear();
+        for (Class<?> source : BATCH_SOURCES) requirePatch(source, SOURCE);
+        requirePatch(PluginFileType.class, SOURCE);
+        requirePatch(JavaPluginLoader.class, SOURCE);
+        for (Class<?> factory : FACTORIES) requirePatch(factory, SOURCE);
         for (Class<?> provider : PROVIDERS) requirePatch(provider, SOURCE);
         requirePatch(FileProviderSource.class, "EventBridge");
+        try {
+            requirePatch(Class.forName("io.papermc.paper.plugin.manager.PaperPluginInstanceManager"), "EventBridge");
+        } catch (ClassNotFoundException error) {
+            throw new IllegalStateException("Paper plugin manager unavailable", error);
+        }
         var config = NativeBridgeFfi.getPatchBukkitConfig(EmptyRequest.getDefaultInstance());
         if (config == null) throw new IllegalStateException("Java plugin policy unavailable");
         if (!config.getRequireFoliaSupport()) LOGGER.warning("Ignoring legacy require-folia-support = false");
@@ -96,6 +120,7 @@ public final class PluginCompatibilityFilter {
     }
 
     private static PluginMeta inspect(JarFile jar, List<String> disabledNames) throws Exception {
+        if (disabledNames == null) throw new InvalidPluginException("Java plugin policy unavailable");
         PluginFileType<?, ?> type = PluginFileType.guessType(jar);
         if (type == null) throw new InvalidPluginException("Missing plugin descriptor");
         String primary = type == PluginFileType.PAPER ? PluginFileType.PAPER_PLUGIN_YML : "plugin.yml";
@@ -150,7 +175,15 @@ public final class PluginCompatibilityFilter {
         }
     }
 
-    public static List<Path> admitted(List<Path> paths) {
+    public record Batch(Object handler, List<Path> paths, Set<String> server, Set<String> bootstrap) {}
+
+    public static Batch beginBatch(Object handler, List<Path> paths) {
+        Batch batch = inspectBatch(handler, paths);
+        BATCH.set(batch);
+        return batch;
+    }
+
+    private static Batch inspectBatch(Object handler, List<Path> paths) {
         Map<Path, PluginMeta> candidates = new LinkedHashMap<>();
         for (Path path : paths) {
             PluginMeta meta = inspect(path, disabled);
@@ -158,21 +191,34 @@ public final class PluginCompatibilityFilter {
         }
         // Paper may run loaders before resolving the dependency graph. Prune hard dependencies first.
         Set<String> available = new HashSet<>();
+        Set<String> bootstrap = new HashSet<>();
         do {
             available.clear();
+            bootstrap.clear();
             for (PluginMeta meta : candidates.values()) {
+                boolean boots = meta instanceof PaperPluginMeta paper && paper.getBootstrapper() != null;
                 available.add(meta.getName().toLowerCase(Locale.ROOT));
-                for (String alias : meta.getProvidedPlugins()) available.add(alias.toLowerCase(Locale.ROOT));
+                if (boots) bootstrap.add(meta.getName().toLowerCase(Locale.ROOT));
+                for (String alias : meta.getProvidedPlugins()) {
+                    available.add(alias.toLowerCase(Locale.ROOT));
+                    if (boots) bootstrap.add(alias.toLowerCase(Locale.ROOT));
+                }
             }
-        } while (candidates.values().removeIf(meta -> !dependenciesAvailable(meta, available)));
-        return List.copyOf(candidates.keySet());
+        } while (candidates.values().removeIf(meta -> !dependenciesAvailable(meta, available, bootstrap)));
+        return new Batch(handler, List.copyOf(candidates.keySet()), Set.copyOf(available), Set.copyOf(bootstrap));
     }
 
-    private static boolean dependenciesAvailable(PluginMeta meta, Set<String> available) {
-        Set<String> required = new HashSet<>(meta.getPluginDependencies());
-        if (meta instanceof PaperPluginMeta paper) {
-            paper.getBootstrapDependencies().forEach((name, dep) -> { if (dep.required()) required.add(name); });
+    private static boolean dependenciesAvailable(PluginMeta meta, Set<String> available, Set<String> bootstrap) {
+        if (meta instanceof PaperPluginMeta paper && paper.getBootstrapper() != null) {
+            for (var entry : paper.getBootstrapDependencies().entrySet()) {
+                if (entry.getValue().required() && !bootstrap.contains(entry.getKey().toLowerCase(Locale.ROOT))) {
+                    LOGGER.warning("Skipping " + meta.getName() + ": missing bootstrap dependency " + entry.getKey());
+                    return false;
+                }
+            }
         }
+        List<String> required = meta instanceof PaperPluginMeta paper ? paper.getServerDependencies().entrySet().stream()
+            .filter(entry -> entry.getValue().required()).map(Map.Entry::getKey).toList() : meta.getPluginDependencies();
         for (String name : required) {
             if (!available.contains(name.toLowerCase(Locale.ROOT)) && (Bukkit.getServer() == null
                 || Bukkit.getPluginManager().getPlugin(name) == null)) {
@@ -183,41 +229,90 @@ public final class PluginCompatibilityFilter {
         return true;
     }
 
-    public static void verify(JarFile jar, Path path, String expectedName) throws Exception {
+    private static boolean sameAdmission(PluginMeta first, PluginMeta second) {
+        if (second == null || first.getClass() != second.getClass() || !first.getName().equals(second.getName())
+            || !first.getMainClass().equals(second.getMainClass())
+            || !first.getProvidedPlugins().equals(second.getProvidedPlugins())
+            || !first.getPluginDependencies().equals(second.getPluginDependencies())) return false;
+        if (first instanceof PaperPluginMeta paper) {
+            PaperPluginMeta other = (PaperPluginMeta) second;
+            return Objects.equals(paper.getLoader(), other.getLoader())
+                && Objects.equals(paper.getBootstrapper(), other.getBootstrapper())
+                && paper.getServerDependencies().equals(other.getServerDependencies())
+                && paper.getBootstrapDependencies().equals(other.getBootstrapDependencies());
+        }
+        return Objects.equals(((PluginDescriptionFile) first).getPaperPluginLoader(),
+            ((PluginDescriptionFile) second).getPaperPluginLoader());
+    }
+
+    public static void verify(JarFile jar, Path path, PluginMeta expected, Object handler) throws Exception {
         PluginMeta meta = inspect(jar, disabled);
         PluginMeta current = inspect(path, disabled);
-        if (current == null || !meta.getName().equals(current.getName())
-            || !meta.getMainClass().equals(current.getMainClass()) || meta.getClass() != current.getClass()
-            || (expectedName != null && !expectedName.equals(meta.getName()))) {
+        if (!sameAdmission(meta, current) || (expected != null && !sameAdmission(meta, expected))) {
             throw new InvalidPluginException("Plugin changed during discovery: " + path);
         }
+        Batch batch = BATCH.get();
+        // Keep source paths, not discovery's names: a dependency may have changed since its loader ran.
+        List<Path> sources = handler != null ? batch != null && batch.handler() == handler ? batch.paths() : List.of(path)
+            : DEPENDENCY_SOURCES.getOrDefault(jar, List.of(path));
+        Batch currentBatch = inspectBatch(null, sources);
+        if (!dependenciesAvailable(meta, currentBatch.server(), currentBatch.bootstrap())) {
+            throw new InvalidPluginException("Missing required dependency: " + path);
+        }
+        DEPENDENCY_SOURCES.put(jar, sources);
+    }
+
+    public static Batch currentBatch() { return BATCH.get(); }
+    public static void restoreBatch(Batch batch) {
+        if (batch == null) BATCH.remove(); else BATCH.set(batch);
     }
 
     public static class DirectoryAdvice {
         @Advice.OnMethodEnter
-        public static void enter(@Advice.Argument(value = 1, readOnly = false) List<Path> paths) {
-            paths = PluginCompatibilityFilter.admitted(paths);
+        public static Batch enter(@Advice.Argument(0) Object handler, @Advice.Argument(value = 1, readOnly = false) List<Path> paths) {
+            Batch previous = PluginCompatibilityFilter.currentBatch();
+            paths = PluginCompatibilityFilter.beginBatch(handler, paths).paths();
+            return previous;
+        }
+
+        @Advice.OnMethodExit(onThrowable = Throwable.class)
+        public static void exit(@Advice.Enter Batch previous) {
+            PluginCompatibilityFilter.restoreBatch(previous);
         }
     }
 
     public static class RegistrationAdvice {
         @Advice.OnMethodEnter
-        public static void enter(@Advice.Argument(1) JarFile jar, @Advice.Argument(2) Path path) throws Exception {
-            PluginCompatibilityFilter.verify(jar, path, null);
+        public static void enter(@Advice.This PluginFileType<?, ?> type, @Advice.Argument(0) Object handler, @Advice.Argument(1) JarFile jar,
+                                 @Advice.Argument(2) Path path) throws Exception {
+            try {
+                if (PluginFileType.guessType(jar) != type) throw new InvalidPluginException("Non-authoritative plugin descriptor: " + path);
+                PluginCompatibilityFilter.verify(jar, path, null, handler);
+            } catch (Exception | LinkageError failure) {
+                jar.close();
+                throw failure;
+            }
+        }
+    }
+
+    public static class FactoryAdvice {
+        @Advice.OnMethodEnter
+        public static void enter(@Advice.Argument(0) JarFile jar, @Advice.Argument(1) PluginMeta meta,
+                                 @Advice.Argument(2) Path path) throws Exception {
+            PluginCompatibilityFilter.verify(jar, path, meta, null);
         }
     }
 
     public static class InstanceAdvice {
         @Advice.OnMethodEnter
         public static void enter(@Advice.This PluginProvider<?> provider) throws Exception {
-            PluginCompatibilityFilter.verify(provider.file(), provider.getSource(), provider.getMeta().getName());
+            PluginCompatibilityFilter.verify(provider.file(), provider.getSource(), provider.getMeta(), null);
         }
     }
 
-    public static void requireSingle(Path path, boolean legacy) throws InvalidPluginException {
+    public static void requireLegacy(Path path) throws InvalidPluginException {
         PluginMeta meta = inspect(path, disabled);
-        if (meta == null || (legacy && !(meta instanceof org.bukkit.plugin.PluginDescriptionFile))
-            || !dependenciesAvailable(meta, Set.of())) {
+        if (!(meta instanceof PluginDescriptionFile) || !dependenciesAvailable(meta, Set.of(), Set.of())) {
             throw new InvalidPluginException("Invalid plugin or missing required dependency: " + path);
         }
     }
@@ -225,7 +320,7 @@ public final class PluginCompatibilityFilter {
     public static class LegacyAdvice {
         @Advice.OnMethodEnter
         public static void enter(@Advice.Argument(0) File file) throws InvalidPluginException {
-            PluginCompatibilityFilter.requireSingle(file.toPath(), true);
+            PluginCompatibilityFilter.requireLegacy(file.toPath());
         }
     }
 }

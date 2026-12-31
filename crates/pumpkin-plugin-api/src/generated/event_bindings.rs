@@ -290,6 +290,11 @@ event_kinds! {
     }
     extensions {
         PlayerTeleportEvent => teleport_details, set_teleport_details, TeleportDetails;
+        PlayerTeleportEvent => teleport_destination, set_teleport_destination, TeleportDestination;
+        InventoryClickEvent => inventory_click_details, set_inventory_click_details, InventoryClickDetails;
+        BlockCanBuildEvent => block_can_build_details, set_block_can_build_details, BlockCanBuildDetails;
+        BlockPlaceEvent => block_place_details, set_block_place_details, BlockPlaceDetails;
         PacketSentEvent => packet_sent_order, set_packet_sent_order, PacketSentOrder;
+        InventoryDragEvent => inventory_drag_details, set_inventory_drag_details, InventoryDragDetails;
     }
 }

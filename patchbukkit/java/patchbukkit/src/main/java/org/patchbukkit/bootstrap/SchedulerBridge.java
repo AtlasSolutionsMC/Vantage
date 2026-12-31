@@ -160,7 +160,6 @@ public final class SchedulerBridge {
                 }
                 tickPaperSchedulers(server);
                 org.patchbukkit.network.VirtualChannelManager.getInstance().tickChannels();
-                org.patchbukkit.bootstrap.CommandBridge.checkAndSyncIfNeeded();
             }
         } catch (Throwable t) {
             LOGGER.log(Level.SEVERE, "Error in CraftScheduler heartbeat", t);
