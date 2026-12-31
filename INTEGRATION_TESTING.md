@@ -10,7 +10,7 @@ Minecraft has a built-in GameTest system. It places a test structure in the worl
 Block based tests use redstone and test blocks inside a saved structure. [This video on test blocks](https://www.youtube.com/watch?v=6elLSg0y7X4) shows the in-game controls.
 
 1. Join a Pumpkin server as an operator in Creative mode. Run `/test create pumpkin:redstone_example 5 4 5` to make a test area and a test instance block. Build the behavior you want to check inside the area.
-2. Get test blocks with `/give @s minecraft:test_block`. Place exactly one in **START** mode. It emits a one-tick redstone pulse when the test begins. Wire the expected outcome to a test block in **ACCEPT** mode and any incorrect outcome to one in **FAIL** mode. A **LOG** block can record a message when powered. Set each block's mode and optional message in its in-game screen. Include at least one ACCEPT block; the test times out if none receives power.
+2. Get test blocks with `/give @s minecraft:test_block`. Place exactly one in **START** mode. It powers its neighbors when the test begins and stays powered until reset. Wire the expected outcome to a test block in **ACCEPT** mode and any incorrect outcome to one in **FAIL** mode. A **LOG** block can record a message when powered. Set each block's mode and optional message in its in-game screen. Include at least one ACCEPT block; the test times out if none receives power.
 3. Use the test instance block's **Save** action. It writes `pumpkin:redstone_example` to `<world>/generated/pumpkin/structure/redstone_example.nbt`. Copy that file to `assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/structure/redstone_example.nbt`.
 4. Create `assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/redstone_example.json`:
 
