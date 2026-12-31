@@ -3358,6 +3358,8 @@ mod tests {
         navigation.move_to_coords(8.0, 64.0, 0.0, 1.0, &living);
         navigation.tick(&living);
         let before = navigation.get_path_mut().ok_or("missing initial route")?;
+        // A route can stop within reach of its target. Publish the actual last node.
+        let initial_end = before.get_end_node().ok_or("missing initial end")?.pos;
         before.set_next_node_index(3);
         navigation.move_to_coords(8.0, 64.0, 0.0, 2.0, &living);
         navigation.tick(&living);
@@ -3365,15 +3367,21 @@ mod tests {
         let reused_end = living.entity.active_path_end.load().map(|(end, _)| end);
         navigation.move_to_coords(0.0, 64.0, 8.0, 1.0, &living);
         navigation.tick(&living);
-        let target = navigation.get_path().map(Path::get_target);
+        let replacement = navigation.get_path().ok_or("missing replacement route")?;
+        let replacement_end = replacement
+            .get_end_node()
+            .ok_or("missing replacement end")?
+            .pos;
+        let target = replacement.get_target();
         world.level.shutdown().await;
         assert_eq!(reused_index, Some(3));
-        assert_eq!(reused_end, Some(BlockPos::new(8, 64, 0)));
+        assert_eq!(reused_end, Some(initial_end));
+        assert_ne!(initial_end, replacement_end);
         assert_eq!(
             living.entity.active_path_end.load().map(|(end, _)| end),
-            target
+            Some(replacement_end)
         );
-        assert_eq!(target, Some(BlockPos::new(0, 64, 8)));
+        assert_eq!(target, BlockPos::new(0, 64, 8));
         Ok(())
     }
 
