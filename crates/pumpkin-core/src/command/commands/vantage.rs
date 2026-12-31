@@ -34,9 +34,13 @@ impl CommandExecutor for Inspect {
             }
             Self::Worlds => {
                 let worlds = context.server().worlds.load_full();
+                source.send_message(TextComponent::text(format!(
+                    "{} scheduled function IDs across the server",
+                    context.server().scheduled_functions.get_event_ids().len()
+                )));
                 for world in worlds.iter() {
                     source.send_message(TextComponent::text(format!(
-                        "{} ({}): {} chunks, {} regions, {} entities, {} players, {} scheduled functions",
+                        "{} ({}): {} chunks, {} regions, {} entities, {} players, {} legacy scheduled function IDs",
                         world.get_world_name(),
                         world.dimension.minecraft_name,
                         world.level.loaded_chunk_count(),

@@ -558,7 +558,7 @@ async fn time_and_weather_commands_fail_during_world_unload() {
         "time add 1",
         "time pause",
         "time resume",
-        "time rate 1",
+        "time rate 2",
         "weather clear",
     ];
     for command in commands {

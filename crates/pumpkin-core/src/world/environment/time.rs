@@ -263,12 +263,26 @@ impl World {
         &self,
         change: impl FnOnce(&mut LevelTime) -> T,
     ) -> Result<T, String> {
-        self.update_clock_with(change, |clock| clock.send_time(self))
+        self.update_clock_with(|clock| (change(clock), true), |clock| clock.send_time(self))
+    }
+
+    /// Validate and mutate under the same lock. Rejected commands send no clock packet.
+    pub(crate) fn change_clock_if(
+        &self,
+        change: impl FnOnce(&mut LevelTime) -> bool,
+    ) -> Result<bool, String> {
+        self.update_clock_with(
+            |clock| {
+                let changed = change(clock);
+                (changed, changed)
+            },
+            |clock| clock.send_time(self),
+        )
     }
 
     fn update_clock_with<T>(
         &self,
-        change: impl FnOnce(&mut LevelTime) -> T,
+        change: impl FnOnce(&mut LevelTime) -> (T, bool),
         send: impl FnMut(&LevelTime),
     ) -> Result<T, String> {
         let (value, send_pending) = self.level.coordinate_world_sync(|| {
@@ -276,8 +290,11 @@ impl World {
                 .level_time
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let value = change(&mut clock);
-            (value, self.clock_packet_queue.enqueue([clock.clone()]))
+            let (value, changed) = change(&mut clock);
+            (
+                value,
+                changed && self.clock_packet_queue.enqueue([clock.clone()]),
+            )
         })?;
         if send_pending {
             self.clock_packet_queue.drain(send);
@@ -374,7 +391,7 @@ mod tests {
         let world = crate::entity::ai::test_support::world(&folder);
         let mut sent = Vec::new();
         world.update_clock_with(
-            |clock| clock.set_time(1000),
+            |clock| (clock.set_time(1000), true),
             |clock| {
                 if clock.time_of_day == 1000 {
                     world.set_time_of_day(2000).unwrap();

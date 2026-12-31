@@ -3139,6 +3139,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vanilla_time_commands_reject_unchanged_clocks() {
+        let server = disposable_server();
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
+        let run = |command: &str| {
+            server
+                .command_dispatcher
+                .load()
+                .execute_input(command, &source)
+                .ok()
+        };
+        assert_eq!(run("time set 49000"), Some(49000));
+        assert_eq!(run("time set 49000"), None);
+        assert_eq!(run("time query time"), Some(49000));
+        assert_eq!(run("time query day"), Some(1000));
+        assert_eq!(run("time query day repetition"), Some(2));
+        assert_eq!(run("time query moon"), Some(49000));
+        assert_eq!(run("time query early_game repetition"), Some(0));
+        assert_eq!(run("time query daytime"), None);
+        assert_eq!(run("time query gametime"), Some(0));
+        assert_eq!(run("time of minecraft:overworld query gametime"), None);
+        for command in ["time pause", "time resume", "time rate 2"] {
+            assert_eq!(run(command), Some(1), "{command}");
+            assert_eq!(run(command), None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_functions_share_one_queue_across_dimensions() {
+        use pumpkin_data::dimension::Dimension;
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let other = server
+            .try_create_world_with_seed("other".into(), Dimension::THE_NETHER, None)
+            .unwrap();
+        server
+            .datapack_manager
+            .functions
+            .write()
+            .unwrap()
+            .insert("test:shared".into(), vec!["say shared".into()].into());
+        let root = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
+        let remote = root.clone().with_world(other.clone());
+        {
+            let dispatcher = server.command_dispatcher.load();
+            dispatcher
+                .execute_input("schedule function test:shared 10t", &root)
+                .unwrap();
+            dispatcher
+                .execute_input("schedule function test:shared 20t replace", &remote)
+                .unwrap();
+            assert_eq!(
+                dispatcher
+                    .execute_input("schedule clear test:shared", &root)
+                    .ok(),
+                Some(1)
+            );
+            assert!(
+                dispatcher
+                    .execute_input("schedule clear test:shared", &remote)
+                    .is_err()
+            );
+            other.scheduled_functions.schedule(
+                "test:shared".into(),
+                15,
+                "test:shared".into(),
+                false,
+                false,
+            );
+            assert_eq!(
+                dispatcher
+                    .execute_input("schedule clear test:shared", &root)
+                    .ok(),
+                Some(1)
+            );
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_scheduled_events_and_random_stream() {
+        use pumpkin_util::identifier::Identifier;
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identifier::parse("minecraft:check").unwrap();
+        {
+            let server = test_server(dir.path()).await;
+            server.scheduled_functions.schedule(
+                "#test:tag".into(),
+                42,
+                "#test:tag".into(),
+                true,
+                false,
+            );
+            {
+                let mut sequences = server.random_sequences.lock().unwrap();
+                sequences.set_seed_defaults(-7, true, true);
+                let stream = sequences.get_or_create(&id, 4426);
+                for expected in [117_477, 528_501, 428_499] {
+                    assert_eq!(stream.random_between_inclusive(1, 1_000_000), expected);
+                }
+            }
+            server.shutdown().await;
+        }
+        let server = test_server(dir.path()).await;
+        assert_eq!(server.scheduled_functions.get_event_ids(), ["#test:tag"]);
+        assert_eq!(
+            server
+                .random_sequences
+                .lock()
+                .unwrap()
+                .get_or_create(&id, 4426)
+                .random_between_inclusive(1, 1_000_000),
+            620_454
+        );
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn next_tick_schedule_from_callback_waits_for_the_next_world_tick() {
         let server = disposable_server();
         {
@@ -3203,13 +3324,7 @@ mod tests {
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }
-        assert!(
-            source
-                .world()
-                .scheduled_functions
-                .get_event_ids()
-                .is_empty()
-        );
+        assert!(server.scheduled_functions.get_event_ids().is_empty());
         assert_eq!(
             run("execute unless data storage test:out started").ok(),
             Some(1)

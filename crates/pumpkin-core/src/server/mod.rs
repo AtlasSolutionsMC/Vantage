@@ -45,7 +45,7 @@ use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::{GeneratorInit, WorldGenerator};
 use pumpkin_world::level::{Level, LevelFolder};
 use pumpkin_world::world::WorldPortalExt;
-use pumpkin_world::world_info::data_files::read_world_gen_settings;
+use pumpkin_world::world_info::data_files::{read_world_gen_settings, write_saved_data};
 use tracing::{debug, error, info, warn};
 
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
@@ -219,6 +219,8 @@ pub struct Server {
         std::sync::Mutex<std::collections::HashMap<String, pumpkin_nbt::compound::NbtCompound>>,
     /// Global server stopwatches
     pub stopwatches: std::sync::Mutex<crate::world::stopwatches::Stopwatches>,
+    /// Vanilla stores one function timer queue for the entire save.
+    pub scheduled_functions: scheduler::ScheduledFunctionQueue,
     /// Global server random sequences
     pub random_sequences: std::sync::Mutex<crate::world::random_sequences::RandomSequences>,
     // Manages player advancement
@@ -495,8 +497,9 @@ impl Server {
             player_data_storage,
             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
+            scheduled_functions: scheduler::ScheduledFunctionQueue::load(&world_path)?,
             random_sequences: std::sync::Mutex::new(
-                crate::world::random_sequences::RandomSequences::new(),
+                crate::world::random_sequences::RandomSequences::load(&world_path)?,
             ),
             advancement_manager,
             white_list,
@@ -1153,8 +1156,20 @@ impl Server {
             level_data.day_time = time.time_of_day;
             level_data.time = time.world_age;
         }
+        let folder = self.basic_config.get_world_path();
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(&level_data, &folder)?;
+        self.scheduled_functions.save(&folder)?;
+        let sequences = self
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        write_saved_data(
+            &folder,
+            crate::world::random_sequences::RANDOM_SEQUENCES_FILE,
+            sequences,
+        )
     }
 
     // TODO: load off this thread into new state and swap it in at once, like vanilla
@@ -2372,11 +2387,14 @@ impl Server {
                 // Run callbacks after the clocks advance. A callback scheduling itself for
                 // 1t must see the new age, and must not be drained again on this turn.
                 for world in worlds.iter() {
-                    world.scheduled_functions.tick(
-                        &server,
-                        world,
-                        world.get_world_age().max(0) as u64,
-                    );
+                    let age = world.get_world_age();
+                    if world.dimension == Dimension::OVERWORLD
+                        && Arc::ptr_eq(&world.level_info, &server.level_info)
+                    {
+                        server.scheduled_functions.tick(&server, world, age);
+                    }
+                    // Finish pending callbacks from older Vantage dimension saves in their original world.
+                    world.scheduled_functions.tick(&server, world, age);
                 }
                 server.player_data_storage.tick(&server);
             })

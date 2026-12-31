@@ -2028,8 +2028,7 @@ mod tests {
         let source = Arc::new(CommandSource::dummy());
 
         for mode in ["result", "success"] {
-            let input =
-                format!("execute store {mode} score holder objective run time query daytime");
+            let input = format!("execute store {mode} score holder objective run time query day");
             let parsed = dispatcher.parse_input(&input, &source);
             assert!(parsed.errors.is_empty(), "{input}: {:?}", parsed.errors);
             assert_eq!(parsed.reader.remaining_length(), 0, "{input}");

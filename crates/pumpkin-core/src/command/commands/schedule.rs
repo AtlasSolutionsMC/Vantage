@@ -6,6 +6,7 @@ use pumpkin_util::text::TextComponent;
 use super::function::{FunctionSuggestionProvider, resolve_functions};
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::function::FunctionArgumentType;
+use crate::command::argument_types::identifier::IdentifierArgumentType;
 use crate::command::argument_types::time::TimeArgumentType;
 use crate::command::context::command_context::CommandContext;
 use crate::command::errors::command_syntax_error::CommandSyntaxError;
@@ -41,7 +42,14 @@ impl SuggestionProvider for ScheduleSuggestionProvider {
         context: &CommandContext,
         mut builder: SuggestionsBuilder,
     ) -> SuggestionProviderResult {
-        for id in context.world().scheduled_functions.get_event_ids() {
+        let server = context.server();
+        let mut ids = server.scheduled_functions.get_event_ids();
+        for world in server.worlds.load().iter() {
+            ids.extend(world.scheduled_functions.get_event_ids());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids.into_iter().filter(|id| !id.starts_with('#')) {
             builder = builder.filter_and_suggest_one(id);
         }
         builder.build()
@@ -60,7 +68,6 @@ fn execute_schedule(context: &CommandContext, replace: bool) -> Result<i32, Comm
     let tick_time = context
         .world()
         .get_world_age()
-        .max(0)
         .checked_add(i64::from(time))
         .ok_or_else(|| ERROR_SAME_TICK.create_without_context())?;
     let is_tag = function_name.starts_with('#');
@@ -72,9 +79,12 @@ fn execute_schedule(context: &CommandContext, replace: bool) -> Result<i32, Comm
         return Err(ERROR_MACRO.create_without_context());
     }
 
-    context.world().scheduled_functions.schedule(
+    if replace {
+        remove_legacy(context, function_name);
+    }
+    context.server().scheduled_functions.schedule(
         function_name.to_owned(),
-        tick_time.max(0) as u64,
+        tick_time,
         function_name.to_owned(),
         is_tag,
         replace,
@@ -121,12 +131,23 @@ impl CommandExecutor for ScheduleExecutor {
     }
 }
 
+fn remove_legacy(context: &CommandContext, id: &str) -> usize {
+    context
+        .server()
+        .worlds
+        .load()
+        .iter()
+        .map(|world| world.scheduled_functions.remove(id))
+        .sum()
+}
+
 struct ClearExecutor;
 
 impl CommandExecutor for ClearExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let function_name = FunctionArgumentType::get(context, "function")?;
-        let count = context.world().scheduled_functions.remove(function_name);
+        let function_name = IdentifierArgumentType::get(context, "function")?.to_string();
+        let count = context.server().scheduled_functions.remove(&function_name)
+            + remove_legacy(context, &function_name);
 
         if count == 0 {
             return Err(ERROR_CANT_REMOVE
@@ -177,7 +198,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             )
             .then(
                 literal("clear").then(
-                    argument("function", FunctionArgumentType)
+                    argument("function", IdentifierArgumentType)
                         .suggests(ScheduleSuggestionProvider)
                         .executes(ClearExecutor),
                 ),

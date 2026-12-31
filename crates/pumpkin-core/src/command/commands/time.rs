@@ -32,7 +32,6 @@ const DESCRIPTION: &str = "Query or modify the world time and clocks.";
 const PERMISSION: &str = "minecraft:command.time";
 
 const TIMELINE: &str = "minecraft:timeline";
-const DAY_TIMELINE: &str = "minecraft:day";
 const UNKNOWN_CLOCK: LiteralCommandErrorType =
     LiteralCommandErrorType::new("Unknown or unloaded world clock");
 const UNKNOWN_TIMELINE: LiteralCommandErrorType =
@@ -238,7 +237,6 @@ enum Action {
 enum QueryMode {
     Time,
     GameTime,
-    DayTime,
     Timeline(bool),
 }
 
@@ -318,16 +316,12 @@ impl CommandExecutor for QueryExecutor {
                 );
                 Ok(wrap_time(total_ticks))
             }
-            QueryMode::DayTime | QueryMode::Timeline(_) => {
+            QueryMode::Timeline(_) => {
                 const WRONG: CommandErrorType<2> = CommandErrorType::new(
                     java::COMMANDS_TIME_WRONG_TIMELINE_FOR_CLOCK,
                     java::COMMANDS_TIME_WRONG_TIMELINE_FOR_CLOCK,
                 );
-                let name = if matches!(self.mode, QueryMode::DayTime) {
-                    DAY_TIMELINE.to_owned()
-                } else {
-                    IdentifierArgumentType::get(context, "timeline")?.to_string()
-                };
+                let name = IdentifierArgumentType::get(context, "timeline")?.to_string();
                 let timeline = context
                     .server()
                     .datapack_manager
@@ -379,9 +373,25 @@ impl CommandExecutor for ActionExecutor {
             Action::Marker => set_marker(context, &clock, &world),
             Action::Set => {
                 let time_count = TimeArgumentType::get(context, "time")?;
-                world
-                    .set_time_of_day(time_count.into())
-                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?;
+                if !world
+                    .change_clock_if(|clock| {
+                        if clock.time_of_day == i64::from(time_count) {
+                            return false;
+                        }
+                        clock.set_time(time_count.into());
+                        true
+                    })
+                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?
+                {
+                    const ALREADY: CommandErrorType<2> = CommandErrorType::new(
+                        java::COMMANDS_TIME_SET_ALREADY_AT_TIME,
+                        java::COMMANDS_TIME_SET_ALREADY_AT_TIME,
+                    );
+                    return Err(ALREADY.create_without_context(
+                        TextComponent::text(clock_name),
+                        TextComponent::text(time_count.to_string()),
+                    ));
+                }
                 context.source.send_feedback(
                     pumpkin_macros::translate_cross!(
                         translation::java::COMMANDS_TIME_SET_ABSOLUTE,
@@ -412,39 +422,67 @@ impl CommandExecutor for ActionExecutor {
                 );
                 Ok(wrap_time(total_ticks))
             }
-            Action::Pause => {
-                world
-                    .update_clock(|clock| clock.set_paused(true))
-                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?;
-                context.source.send_feedback(
-                    pumpkin_macros::translate_cross!(
-                        translation::java::COMMANDS_TIME_PAUSE,
+            Action::Pause | Action::Resume => {
+                let paused = matches!(self.action, Action::Pause);
+                if !world
+                    .change_clock_if(|clock| {
+                        if clock.paused == paused {
+                            return false;
+                        }
+                        clock.set_paused(paused);
+                        true
+                    })
+                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?
+                {
+                    const PAUSED: CommandErrorType<1> = CommandErrorType::new(
+                        java::COMMANDS_TIME_PAUSE_ALREADY_PAUSED,
+                        java::COMMANDS_TIME_PAUSE_ALREADY_PAUSED,
+                    );
+                    const RUNNING: CommandErrorType<1> = CommandErrorType::new(
+                        java::COMMANDS_TIME_PAUSE_ALREADY_RUNNING,
+                        java::COMMANDS_TIME_PAUSE_ALREADY_RUNNING,
+                    );
+                    let error = if paused { &PAUSED } else { &RUNNING };
+                    return Err(error.create_without_context(TextComponent::text(clock_name)));
+                }
+                let (key, bedrock) = if paused {
+                    (
+                        java::COMMANDS_TIME_PAUSE,
                         translation::bedrock::COMMANDS_TIME_STOP,
-                        TextComponent::text(clock_name)
-                    ),
-                    true,
-                );
-                Ok(1)
-            }
-            Action::Resume => {
-                world
-                    .update_clock(|clock| clock.set_paused(false))
-                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?;
-                context.source.send_feedback(
-                    pumpkin_macros::translate_cross!(
-                        translation::java::COMMANDS_TIME_RESUME,
+                    )
+                } else {
+                    (
+                        java::COMMANDS_TIME_RESUME,
                         translation::bedrock::COMMANDS_TIME_SET,
-                        TextComponent::text(clock_name)
-                    ),
+                    )
+                };
+                context.source.send_feedback(
+                    TextComponent::translate_cross(key, bedrock, [TextComponent::text(clock_name)]),
                     true,
                 );
                 Ok(1)
             }
             Action::Rate => {
                 let rate = FloatArgumentType::get(context, "rate")?;
-                world
-                    .update_clock(|clock| clock.set_rate(rate))
-                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?;
+                if !world
+                    .change_clock_if(|clock| {
+                        if clock.rate == rate {
+                            return false;
+                        }
+                        clock.set_rate(rate);
+                        true
+                    })
+                    .map_err(|_| super::WORLD_UNLOADING.create_without_context())?
+                {
+                    const SAME: CommandErrorType<2> = CommandErrorType::new(
+                        java::COMMANDS_TIME_RATE_ALREADY_SAME,
+                        java::COMMANDS_TIME_RATE_ALREADY_SAME,
+                    );
+                    return Err(SAME.create_without_context(
+                        TextComponent::text(clock_name),
+                        TextComponent::text(rate.to_string()),
+                    ));
+                }
                 context.source.send_feedback(
                     pumpkin_macros::translate_cross!(
                         translation::java::COMMANDS_TIME_RATE,
@@ -461,7 +499,7 @@ impl CommandExecutor for ActionExecutor {
 }
 
 macro_rules! build_branches {
-    ($builder:expr) => {{
+    ($builder:expr, $query:expr) => {{
         let set_node = literal("set")
             .then(
                 argument("time", TimeArgumentType::new(0)).executes(ActionExecutor {
@@ -495,15 +533,9 @@ macro_rules! build_branches {
             }),
         );
 
-        let query_node = literal("query")
+        let query_node = $query
             .then(literal("time").executes(QueryExecutor {
                 mode: QueryMode::Time,
-            }))
-            .then(literal("gametime").executes(QueryExecutor {
-                mode: QueryMode::GameTime,
-            }))
-            .then(literal("daytime").executes(QueryExecutor {
-                mode: QueryMode::DayTime,
             }))
             .then(
                 argument(
@@ -536,13 +568,22 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         PermissionDefault::Op(PermissionLvl::Two),
     ));
 
-    let of_clock_node = literal("of").then(build_branches!(argument(
-        "clock",
-        RegistryIdArgumentType::resource(Identifier::vanilla_static("world_clock"))
-    )));
+    let of_clock_node = literal("of").then(build_branches!(
+        argument(
+            "clock",
+            RegistryIdArgumentType::resource(Identifier::vanilla_static("world_clock"))
+        ),
+        literal("query")
+    ));
 
-    let time_cmd =
-        build_branches!(command("time", DESCRIPTION).requires(PERMISSION)).then(of_clock_node);
+    let root_query = literal("query").then(literal("gametime").executes(QueryExecutor {
+        mode: QueryMode::GameTime,
+    }));
+    let time_cmd = build_branches!(
+        command("time", DESCRIPTION).requires(PERMISSION),
+        root_query
+    )
+    .then(of_clock_node);
 
     dispatcher.register(time_cmd);
 }
