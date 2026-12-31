@@ -203,8 +203,9 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum pumpkin-* > checksums.sha256
-          b2sum pumpkin-* > checksums.b2
+          cp ../start.sh ../start.bat .
+          sha256sum pumpkin-* start.sh start.bat > checksums.sha256
+          b2sum pumpkin-* start.sh start.bat > checksums.b2
           cat checksums.sha256 checksums.b2
 
       - name: Attest build provenance
@@ -230,6 +231,8 @@ jobs:
           name: Release ${{ steps.tag.outputs.tag_name }}
           files: |
             dist/pumpkin*
+            dist/start.sh
+            dist/start.bat
             dist/checksums.sha256
             dist/checksums.b2
             dist/checksums.*.sigstore.json

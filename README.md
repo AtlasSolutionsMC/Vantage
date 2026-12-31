@@ -66,6 +66,24 @@ Requires Rust (see [rust-toolchain.toml](rust-toolchain.toml)):
 cargo build --release
 ```
 
+## Starting Vantage
+
+Download the binary for your platform and its launcher into the same server directory.
+Rename the binary to `pumpkin` on Linux/macOS or `pumpkin.exe` on Windows.
+Run `chmod +x pumpkin start.sh && ./start.sh` or double-click `start.bat`.
+Both scripts run from their own directory and forward arguments such as `--init-settings`.
+For a service or hosting panel, you can also run the binary directly in the server directory.
+
+The interactive console uses `>`, Tab completion and the arrow keys. Red text marks
+the part the command parser could not read. Commands are saved in plaintext in
+`.console_history`. Prefix a command with a space to keep it out of history.
+Use `stop` to save and shut down.
+
+In `pumpkin.toml`, set `banner = false` under `[logging]` to hide the logo or
+`color = false` to disable colors. Set `use_tty = false` under `[commands]` for
+line input. Piped commands bypass history. Redirected output, `TERM=dumb` and
+a non-empty `NO_COLOR` suppress colors and the logo.
+
 ## Upstream Goals (from Pumpkin)
 
 - **Performance**: Leveraging multi-threading (`tokio` + `rayon`) for speed and efficiency.
