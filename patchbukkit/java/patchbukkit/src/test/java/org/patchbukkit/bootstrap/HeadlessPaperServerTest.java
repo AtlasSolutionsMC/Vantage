@@ -124,6 +124,7 @@ public class HeadlessPaperServerTest {
 
     @BeforeAll
     static void boot() throws Exception {
+        TestPluginConfiguration.install();
         Path pluginsDir = root.resolve("plugins");
         Files.createDirectories(pluginsDir);
 
