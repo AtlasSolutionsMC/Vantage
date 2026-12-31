@@ -150,7 +150,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           prerelease: true
-          files: dist/pumpkin*
+          files: |
+            dist/pumpkin*
+            start.sh
+            start.bat
           tag_name: nightly
           name: Nightly Build
           body_path: dist/RELEASE.md

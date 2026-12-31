@@ -89,6 +89,7 @@ pub struct ReadlineLogWrapper {
 }
 
 pub struct ConsoleWriter {
+    pub(crate) color: bool,
     printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>,
     buffer: Vec<u8>,
 }
@@ -98,6 +99,7 @@ impl ConsoleWriter {
     pub fn new(printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>) -> Self {
         Self {
             printer,
+            color: true,
             buffer: Vec::new(),
         }
     }
@@ -105,6 +107,13 @@ impl ConsoleWriter {
 
 impl Write for ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // tracing writes a complete event, including any embedded OSC links, in one call.
+        if !self.color && buf.contains(&0x1b) {
+            let text = String::from_utf8_lossy(buf);
+            let clean = crate::console_format::strip_terminal_codes(&text);
+            self.write_all(clean.as_bytes())?;
+            return Ok(buf.len());
+        }
         if let Some(ref mut printer) = self.printer {
             self.buffer.extend_from_slice(buf);
             while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -260,7 +269,11 @@ impl GzipRollingLogger {
         data.file.flush()?;
         drop(std::mem::replace(
             &mut data.file,
-            BufWriter::new(File::create("/dev/null")?),
+            BufWriter::new(File::create(if cfg!(windows) {
+                "NUL"
+            } else {
+                "/dev/null"
+            })?),
         ));
 
         let mut file = File::open(&latest_path)?;
@@ -281,23 +294,7 @@ impl GzipRollingLogger {
 /// Removes ANSI colour codes and control characters so a message cannot corrupt the log file or
 /// start a record of its own.
 fn sanitize_log_message(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut it = s.chars();
-
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            for c_seq in it.by_ref() {
-                if c_seq.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else if c.is_control() {
-            result.push(' ');
-        } else {
-            result.push(c);
-        }
-    }
-    result
+    crate::console_format::strip_terminal_codes(s).replace(char::is_control, " ")
 }
 
 impl<S> Layer<S> for GzipRollingLogger
@@ -408,13 +405,35 @@ impl PumpkinCommandCompleter {
 impl Helper for PumpkinCommandCompleter {}
 impl Highlighter for PumpkinCommandCompleter {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        line.find(' ').map_or_else(
-            || Cow::Owned(format!("\x1b[1;36m{line}\x1b[0m")),
-            |first_space| {
-                let (cmd, args) = line.split_at(first_space);
-                Cow::Owned(format!("\x1b[1;36m{cmd}\x1b[0m{args}"))
-            },
-        )
+        let Some(server) = self.server.try_read().ok().and_then(|s| s.clone()) else {
+            return Cow::Borrowed(line);
+        };
+        let trimmed = line.trim_start();
+        let cmd = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        if cmd.is_empty() {
+            return Cow::Borrowed(line);
+        }
+        let dispatcher = server.command_dispatcher.load();
+        let source = CommandSender::Console.into_source(&server);
+        let parsed = dispatcher.parse_input(cmd, &source);
+        let offset = line.len() - cmd.len();
+        let end = offset + parsed.reader.cursor();
+        let Some((valid, invalid)) = line.split_at_checked(end) else {
+            return Cow::Borrowed(line);
+        };
+        let name_end = offset + cmd.find(' ').unwrap_or(cmd.len());
+        let (name, args) = valid.split_at(name_end.min(end));
+        let mut text = format!("\x1b[1;36m{name}\x1b[0m{args}");
+        if !invalid.is_empty() {
+            text.push_str("\x1b[31m");
+            text.push_str(invalid);
+            text.push_str("\x1b[0m");
+        }
+        Cow::Owned(text)
+    }
+
+    fn highlight_char(&self, _: &str, _: usize, _: rustyline::highlight::CmdKind) -> bool {
+        true
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
@@ -456,6 +475,8 @@ impl Completer for PumpkinCommandCompleter {
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
         let cmd_to_cursor = &line[..pos];
+        let cmd_to_cursor = cmd_to_cursor.trim_start();
+        let leading = pos - cmd_to_cursor.len();
         let has_slash = cmd_to_cursor.starts_with('/');
         let cmd = if has_slash {
             &cmd_to_cursor[1..]
@@ -489,7 +510,7 @@ impl Completer for PumpkinCommandCompleter {
         }
 
         // Not sure if this is necessary, but I guess we better be safe than sorry.
-        if let Some(cursor) = pos.checked_sub(usize::from(has_slash)) {
+        if let Some(cursor) = cmd_to_cursor.len().checked_sub(usize::from(has_slash)) {
             let mut reader = StringReader::new(cmd);
             if reader.peek() == Some('/') {
                 reader.skip();
@@ -504,7 +525,7 @@ impl Completer for PumpkinCommandCompleter {
                     .into_iter()
                     .map(|s| s.text.cached_text().clone())
                     .collect();
-                return Ok((start + usize::from(has_slash), suggestions));
+                return Ok((leading + start + usize::from(has_slash), suggestions));
             }
         }
 

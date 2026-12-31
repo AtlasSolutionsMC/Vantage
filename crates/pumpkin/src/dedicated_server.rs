@@ -18,8 +18,8 @@ use tracing::{debug, info, warn};
 use crate::banner;
 
 pub const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEVELOPMENT_NOTICE: &str = "Pumpkin is currently under heavy development!";
-pub const ISSUES_URL: &str = "https://github.com/Pumpkin-MC/Pumpkin/issues";
+pub const DEVELOPMENT_NOTICE: &str = "Vantage is under active development.";
+pub const ISSUES_URL: &str = "https://github.com/AtlasSolutionsMC/Vantage/issues";
 pub const DISCORD_URL: &str = "https://discord.gg/wT8XjrjKkf";
 pub const DONATE_URL: &str = "https://pumpkinmc.org/donate/";
 
@@ -83,13 +83,14 @@ pub async fn run(options: DedicatedServerOptions) {
     info!(
         "{}",
         TextComponent::text(format!(
-            "Starting {} {} Java Minecraft (Protocol {}) | {} Bedrock (Protocol {})",
-            TextComponent::text("Pumpkin")
+            "Starting {} {} for Minecraft {} (Protocol {}) | {} Bedrock (Protocol {})",
+            TextComponent::text("Vantage")
                 .color_named(NamedColor::Gold)
                 .to_pretty_console(),
             TextComponent::text(CARGO_PKG_VERSION.to_string())
                 .color_named(NamedColor::Green)
                 .to_pretty_console(),
+            CURRENT_MC_VERSION,
             TextComponent::text(CURRENT_MC_VERSION.protocol_version().to_string())
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console(),
@@ -116,7 +117,7 @@ pub async fn run(options: DedicatedServerOptions) {
     );
     if cfg!(debug_assertions) {
         warn!(
-            "Pumpkin is running an unoptimized debug build. Do not use this build for performance testing; run `cargo run --release` or use a release binary."
+            "Vantage is running an unoptimized debug build. Do not use this build for performance testing; run `cargo run --release` or use a release binary."
         );
     }
     if !banner_shown {
@@ -208,12 +209,6 @@ pub async fn run(options: DedicatedServerOptions) {
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
-    info!(
-        "Started server; took {}",
-        TextComponent::text(format!("{}ms", time_elapsed.as_millis()))
-            .color_named(NamedColor::Gold)
-            .to_pretty_console()
-    );
     let advanced_config = &pumpkin_server.server.advanced_config;
     info!(
         "Server is now running. Connect using port: {}{}{}",
@@ -253,6 +248,10 @@ pub async fn run(options: DedicatedServerOptions) {
         }
     );
 
+    info!(
+        "Done ({:.3}s)! For help, type \"help\"",
+        time_elapsed.as_secs_f64()
+    );
     pumpkin_server.start().await;
 
     info!(
@@ -302,7 +301,7 @@ fn print_support_links_and_warning() {
             .to_pretty_console()
     );
     info!(
-        "Join our {} for community support: {}",
+        "Pumpkin community {}: {}",
         TextComponent::text("Discord")
             .color_named(NamedColor::DarkBlue)
             .to_pretty_console(),
@@ -311,7 +310,7 @@ fn print_support_links_and_warning() {
             .to_pretty_console()
     );
     info!(
-        "Consider {} to {}",
+        "Consider {} to upstream Pumpkin at {}",
         TextComponent::text("Donating")
             .color_named(NamedColor::DarkPurple)
             .to_pretty_console(),

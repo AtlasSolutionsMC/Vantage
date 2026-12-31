@@ -7,6 +7,7 @@
 #[macro_use]
 extern crate pumpkin_macros;
 
+mod console_format;
 use crate::crash::CrashReport;
 use crate::data::VanillaData;
 use crate::logging::{
@@ -125,12 +126,23 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
             }
         };
 
-        let (logger, rl): (
+        let terminal = std::io::stdout().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        let color = terminal
+            && advanced_config.logging.color
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        let (mut logger, rl): (
             ConsoleWriter,
             Option<Editor<PumpkinCommandCompleter, FileHistory>>,
-        ) = if advanced_config.commands.use_tty && stdin().is_terminal() {
+        ) = if advanced_config.commands.use_tty && terminal && stdin().is_terminal() {
             let rl_config = Config::builder()
-                .auto_add_history(true)
+                .auto_add_history(false)
+                .history_ignore_space(true)
+                .color_mode(if color {
+                    rustyline::ColorMode::Enabled
+                } else {
+                    rustyline::ColorMode::Disabled
+                })
                 .completion_type(rustyline::CompletionType::List)
                 .edit_mode(rustyline::EditMode::Emacs)
                 .build();
@@ -156,52 +168,35 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
             (ConsoleWriter::new(None), None)
         };
 
+        logger.color = color;
         let console_filter = filter_fn(|metadata| metadata.target() != FILE_ONLY_TARGET);
+        let settings = &advanced_config.logging;
+        let timer = settings.timestamp.then(|| {
+            let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+            let format = time::format_description::parse_owned::<1>(&settings.timestamp_format)
+                .unwrap_or_else(|_| {
+                    time::macros::format_description!("[hour]:[minute]:[second]").into()
+                });
+            fmt::time::OffsetTime::new(offset, format)
+        });
         let fmt_layer = fmt::layer()
+            .event_format(console_format::ConsoleFormat {
+                timer,
+                threads: settings.threads,
+                thread_ids: settings.thread_ids,
+                target: settings.target,
+            })
             .with_writer(std::sync::Mutex::new(logger))
-            .with_ansi(advanced_config.logging.color)
-            .with_ansi_sanitization(false)
-            .with_target(advanced_config.logging.target)
-            .with_thread_names(advanced_config.logging.threads)
-            .with_thread_ids(advanced_config.logging.thread_ids);
-
-        if advanced_config.logging.timestamp {
-            let local_offset =
-                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-            let format_str: &'static str = Box::leak(
-                advanced_config
-                    .logging
-                    .timestamp_format
-                    .clone()
-                    .into_boxed_str(),
-            );
-            let timer_format = time::format_description::parse(format_str).unwrap_or_else(|_| {
-                time::macros::format_description!("[hour]:[minute]:[second]").to_vec()
-            });
-            let fmt_layer =
-                fmt_layer.with_timer(fmt::time::OffsetTime::new(local_offset, timer_format));
-            let registry = tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt_layer.with_filter(console_filter));
-            if let Some(file_logger) = file_logger {
-                registry.with(file_logger).init();
-            } else {
-                registry.init();
-            }
-        } else {
-            let fmt_layer = fmt_layer.without_time();
-            let registry = tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt_layer.with_filter(console_filter));
-            if let Some(file_logger) = file_logger {
-                registry.with(file_logger).init();
-            } else {
-                registry.init();
-            }
-        }
+            .with_ansi(color)
+            .with_ansi_sanitization(false);
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(fmt_layer.with_filter(console_filter))
+            .with(file_logger)
+            .init();
 
         let logging_config = LoggingConfig {
-            color: advanced_config.logging.color,
+            color,
             threads: advanced_config.logging.threads,
             thread_ids: advanced_config.logging.thread_ids,
             target: advanced_config.logging.target,
@@ -523,9 +518,7 @@ impl PumpkinServer {
                 setup_console(rl, self.server.clone());
             } else {
                 if self.server.advanced_config.commands.use_tty {
-                    warn!(
-                        "The input is not a TTY; falling back to simple logger and ignoring `use_tty` setting"
-                    );
+                    debug!("Reading console commands from standard input");
                 }
                 setup_stdin_console(&self.server);
             }
@@ -824,16 +817,32 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
     }
 
     std::thread::spawn(move || {
+        const HISTORY: &str = ".console_history";
+        if let Err(err) = rl.load_history(HISTORY)
+            && !matches!(&err, ReadlineError::Io(e) if e.kind() == ErrorKind::NotFound)
+        {
+            warn!("Could not load console history: {err}");
+        }
         while !SHOULD_STOP.load(Ordering::Relaxed) {
-            let readline = rl.readline("$ ");
+            let readline = rl.readline("> ");
             match readline {
                 Ok(line) => {
                     // Vanilla ignores an empty console line instead of answering with an unknown-command error.
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let _ = rl.add_history_entry(line.clone());
-                    if tx.blocking_send(line).is_err() {
+                    // Persist here, before dispatch, so even "stop" is remembered.
+                    // Plugin permission prompts share the editor but never enter this path.
+                    if let Err(err) = rl.add_history_entry(line.as_str()).and_then(|added| {
+                        if added {
+                            rl.append_history(HISTORY)
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        warn!("Could not save console history: {err}");
+                    }
+                    if tx.blocking_send(line.trim_start().to_owned()).is_err() {
                         break;
                     }
 

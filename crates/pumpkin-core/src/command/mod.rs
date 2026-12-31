@@ -153,8 +153,18 @@ impl CommandSender {
 
     pub fn send_message(&self, text: TextComponent) {
         match self {
-            #[allow(clippy::print_stdout)]
-            Self::Console => println!("{}", text.to_pretty_console()),
+            Self::Console => {
+                let message = text.to_pretty_console();
+                if tracing::enabled!(tracing::Level::INFO) {
+                    tracing::info!("{message}");
+                } else {
+                    // Console operators still need replies when INFO logs are filtered.
+                    #[allow(clippy::print_stdout)]
+                    {
+                        println!("{}", crate::console_format::strip_terminal_codes(&message));
+                    }
+                }
+            }
             Self::Player(c) => c.send_system_message(&text),
             Self::CommandBlock(block_entity, world, open) => {
                 if !open.load(Ordering::Acquire) {
