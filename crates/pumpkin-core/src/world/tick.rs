@@ -55,7 +55,7 @@ use pumpkin_world::level::{RandomTickSample, TickData};
 use pumpkin_world::region::{DeferredRegions, RegionTickTime};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
-use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::debug;
 
 /// A plugin can start another batch while handling a scheduled update.
