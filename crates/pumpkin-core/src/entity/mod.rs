@@ -666,6 +666,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// The team on the server's scoreboard, ignoring any scoreboard a plugin gave the player.
     fn get_shared_team(&self) -> Option<crate::world::scoreboard::Team> {
         let world = self.get_entity().world.load();
+        if !world.scoreboard_has_teams.load(Ordering::Acquire) {
+            return None;
+        }
         let scoreboard = world
             .scoreboard
             .lock()
@@ -690,6 +693,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn get_shared_team_name(&self) -> Option<String> {
         let world = self.get_entity().world.load();
+        if !world.scoreboard_has_teams.load(Ordering::Acquire) {
+            return None;
+        }
         let scoreboard = world
             .scoreboard
             .lock()
@@ -746,19 +752,13 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     fn on_lightning_strike(
         &self,
         caller: &dyn EntityBase,
-        lightning: &lightning::LightningBoltEntity,
+        _lightning: &lightning::LightningBoltEntity,
     ) {
-        // Vanilla `Entity.thunderHit` hits entities with 5 damage and sets them on fire for 8 seconds.
-        self.set_on_fire_for(8.0);
-        let cause = lightning.get_cause();
-        self.damage_with_context(
-            caller,
-            5.0,
-            DamageType::LIGHTNING_BOLT,
-            None,
-            Some(lightning),
-            cause.as_deref().map(|p| p as &dyn EntityBase),
-        );
+        if self.get_entity().fire_ticks.fetch_add(1, Relaxed) == -1 {
+            self.set_on_fire_for(8.0);
+        }
+        // Channeling credits the player for advancements, not for the damage.
+        caller.damage(caller, 5.0, DamageType::LIGHTNING_BOLT);
     }
 
     /// Leashed by four points when the holder supports it (horses, sniffers).
@@ -831,7 +831,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn is_visible_and_vulnerable(&self) -> bool {
         self.get_living_entity()
-            .is_some_and(|living| !living.entity.invulnerable.load(Ordering::Relaxed))
+            .is_some_and(|living| !living.entity.is_invulnerable())
             && self.can_be_seen_by_anyone()
     }
 
@@ -1871,6 +1871,8 @@ pub enum LeashTick {
     CloseRange(Arc<dyn EntityBase>),
 }
 
+pub(crate) type ActivePathEnd = Arc<AtomicCell<Option<(BlockPos, u32)>>>;
+
 /// Represents a non-living Entity (e.g. Item, Egg, Snowball...)
 #[repr(C)]
 pub struct Entity {
@@ -1949,6 +1951,7 @@ pub struct Entity {
     pub scale: AtomicCell<f32>,
     /// Whether this entity is invulnerable to all damage
     pub invulnerable: AtomicBool,
+    invulnerable_time: AtomicI32,
     /// List of damage types this entity is immune to
     pub damage_immunities: std::sync::Mutex<Vec<DamageType>>,
     // Whether the entity is immune to fire (to disable visual fire and fire damage)
@@ -1996,6 +1999,8 @@ pub struct Entity {
 
     pub current_biome: ArcSwap<&'static Biome>,
     pub last_biome_update_pos: AtomicCell<BlockPos>,
+    /// Active navigation path endpoint and node count, for sound `send_block_updated` reach bounds.
+    pub(crate) active_path_end: ActivePathEnd,
 
     pub portal_cooldown: AtomicU32,
 
@@ -2164,6 +2169,16 @@ impl EntityBoundingBox {
 
     /// Publishes bounds and their spatial index membership together.
     pub fn store(&self, bounds: BoundingBox) {
+        let prev = self.value.load();
+        if prev.min.x.to_bits() == bounds.min.x.to_bits()
+            && prev.min.y.to_bits() == bounds.min.y.to_bits()
+            && prev.min.z.to_bits() == bounds.min.z.to_bits()
+            && prev.max.x.to_bits() == bounds.max.x.to_bits()
+            && prev.max.y.to_bits() == bounds.max.y.to_bits()
+            && prev.max.z.to_bits() == bounds.max.z.to_bits()
+        {
+            return;
+        }
         let index = self
             .index
             .read()
@@ -2356,9 +2371,11 @@ impl Entity {
             bounding_box,
             entity_dimension: AtomicCell::new(bounding_box_size),
             default_dimensions: AtomicCell::new(None),
+            active_path_end: Arc::new(AtomicCell::new(None)),
             behavior: None,
             scale: AtomicCell::new(1.0),
             invulnerable: AtomicBool::new(false),
+            invulnerable_time: AtomicI32::new(0),
             damage_immunities: std::sync::Mutex::new(Vec::new()),
             data: AtomicI32::new(0),
             flags: std::sync::atomic::AtomicI8::new(0),
@@ -2887,6 +2904,11 @@ impl Entity {
         let pos = self.pos.load();
         if pos != new_position {
             self.pos.store(new_position);
+            if let Some((end, nodes)) = self.active_path_end.load() {
+                let reach = World::navigation_path_reach(end, new_position, nodes);
+                self.world.load().record_navigation_path_reach(reach);
+            }
+
             let bounds = self.current_bounding_box(new_position, &self.entity_dimension.load());
             let new_block_pos = BlockPos::floored_v(new_position);
             if new_block_pos == old_block_pos {
@@ -4772,14 +4794,16 @@ impl Entity {
     }
 
     /// Removes the `Entity` from their current `World`
-    pub(crate) fn kill_and_emit_event(&self, caller: &dyn EntityBase) {
-        if self
+    pub(crate) fn kill_and_emit_event(&self, caller: &dyn EntityBase) -> bool {
+        if !self
             .world
             .load()
             .remove_entity_with_reason(caller, RemovalReason::Killed)
         {
-            self.emit_own_game_event(caller, GameEvent::EntityDie);
+            return false;
         }
+        self.emit_own_game_event(caller, GameEvent::EntityDie);
+        true
     }
 
     pub fn remove(&self) {
@@ -5553,6 +5577,10 @@ impl Entity {
         self.entity_type.fire_immune || self.fire_immune.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn is_invulnerable(&self) -> bool {
+        self.invulnerable.load(Relaxed) || self.invulnerable_time.load(Relaxed) > 0
+    }
+
     /// Vanilla `Entity.isInvulnerableToBase`. Driven by the damage type tags, so datapacks
     /// decide what bypasses invulnerability or counts as fire and fall damage.
     /// `cause` is the attacker (vanilla `DamageSource.getEntity`).
@@ -5567,7 +5595,7 @@ impl Entity {
             .is_some_and(Player::is_creative);
 
         self.removed.load(Ordering::SeqCst)
-            || (self.invulnerable.load(Ordering::Relaxed) && !bypasses && !creative_cause)
+            || (self.is_invulnerable() && !bypasses && !creative_cause)
             || (damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_FIRE) && self.is_fire_immune())
             || (damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_FALL)
                 && self
@@ -6877,18 +6905,18 @@ impl Entity {
     }
 
     pub(crate) fn try_spawn_at_location(&self, stack: ItemStack) -> bool {
-        self.spawn_at_location_with_lifetime(stack, Vector3::default(), false)
+        self.spawn_at_location_with(stack, Vector3::default(), |_| {})
     }
 
     pub fn spawn_at_location_with_offset(&self, stack: ItemStack, offset: Vector3<f64>) {
-        self.spawn_at_location_with_lifetime(stack, offset, false);
+        self.spawn_at_location_with(stack, offset, |_| {});
     }
 
-    fn spawn_at_location_with_lifetime(
+    fn spawn_at_location_with(
         &self,
         stack: ItemStack,
         offset: Vector3<f64>,
-        extended: bool,
+        configure: impl FnOnce(&ItemEntity),
     ) -> bool {
         if stack.is_empty() || stack.is_broken() {
             return false;
@@ -6900,9 +6928,7 @@ impl Entity {
             return false;
         }
         let item_entity = ItemEntity::new(entity, stack);
-        if extended {
-            item_entity.set_extended_lifetime();
-        }
+        configure(&item_entity);
         world.spawn_entity(Arc::new(item_entity))
     }
 
@@ -7695,6 +7721,10 @@ impl Entity {
         nbt.put_short("Fire", self.fire_ticks.load(Relaxed) as i16);
         nbt.put_bool("OnGround", self.on_ground.load(Relaxed));
         nbt.put_bool("Invulnerable", self.invulnerable.load(Relaxed));
+        let invulnerable_time = self.invulnerable_time.load(Relaxed);
+        if invulnerable_time > 0 {
+            nbt.put_int("invulnerable_time", invulnerable_time);
+        }
         nbt.put_int("PortalCooldown", self.portal_cooldown.load(Relaxed) as i32);
         if let Some(custom_name) = &**self.custom_name.load() {
             let mut tag = custom_name
@@ -7827,6 +7857,10 @@ impl Entity {
         }
         self.invulnerable
             .store(nbt.get_bool("Invulnerable").unwrap_or(false), Relaxed);
+        self.invulnerable_time.store(
+            nbt.get_numeric_int("invulnerable_time").unwrap_or(0),
+            Relaxed,
+        );
         self.portal_cooldown
             .store(nbt.get_int("PortalCooldown").unwrap_or(0) as u32, Relaxed);
         if let Some(name) = nbt.get("CustomName") {
@@ -7909,6 +7943,13 @@ impl Entity {
 }
 
 impl Entity {
+    pub(crate) fn common_tick(&self) {
+        if self.invulnerable_time.load(Relaxed) > 0 {
+            self.invulnerable_time.fetch_sub(1, Relaxed);
+        }
+        self.tick_count.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn base_tick(&self, caller: &dyn EntityBase) {
         // Recomputed during movement/block-collision handling in the same tick.
         let was_in_powder_snow = self.is_in_powder_snow.load(Ordering::Relaxed);

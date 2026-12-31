@@ -856,7 +856,7 @@ pub fn write_scheduled_events_stub(
     level_folder: &Path,
     data_version: i32,
 ) -> Result<(), WorldInfoError> {
-    // Until events can be loaded, do not shadow imported events with an empty root file.
+    // A metadata-only save must not shadow imported events with an empty root file.
     if find_overworld_data_file(level_folder, "scheduled_events.dat").is_some() {
         return Ok(());
     }
@@ -876,11 +876,11 @@ pub fn write_random_sequences_stub(
     level_folder: &Path,
     data_version: i32,
 ) -> Result<(), WorldInfoError> {
-    let dir = ensure_minecraft_data_dir(level_folder)?;
-    let path = dir.join("random_sequences.dat");
-    if path.exists() {
+    if find_overworld_data_file(level_folder, "random_sequences.dat").is_some() {
         return Ok(());
     }
+    let dir = ensure_minecraft_data_dir(level_folder)?;
+    let path = dir.join("random_sequences.dat");
 
     let mut inner = NbtCompound::new();
     inner.put_int("salt", 0);
@@ -1021,7 +1021,21 @@ pub fn read_saved_data(
     dimension_folder: &Path,
     name: &str,
 ) -> Result<Option<NbtCompound>, WorldInfoError> {
-    let path = minecraft_data_dir(dimension_folder).join(name);
+    read_saved_data_file(&minecraft_data_dir(dimension_folder).join(name))
+}
+
+/// Reads server-wide data, falling back to the overworld directory of imported Paper worlds.
+pub fn read_overworld_saved_data(
+    level_folder: &Path,
+    name: &str,
+) -> Result<Option<NbtCompound>, WorldInfoError> {
+    let Some(path) = find_overworld_data_file(level_folder, name) else {
+        return Ok(None);
+    };
+    read_saved_data_file(&path)
+}
+
+fn read_saved_data_file(path: &Path) -> Result<Option<NbtCompound>, WorldInfoError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

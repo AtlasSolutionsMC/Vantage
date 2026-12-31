@@ -202,7 +202,7 @@ impl Mob for GhastEntity {
         cause: Option<&dyn EntityBase>,
     ) -> bool {
         let entity = self.get_entity();
-        (entity.invulnerable.load(Ordering::Relaxed)
+        (entity.is_invulnerable()
             && !damage_type.has_tag(&tag::DamageType::MINECRAFT_BYPASSES_INVULNERABILITY))
             || (!is_reflected_fireball(source, cause)
                 && entity.is_invulnerable_to(damage_type, cause))

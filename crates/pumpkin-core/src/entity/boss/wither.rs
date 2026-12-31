@@ -665,10 +665,10 @@ impl Mob for WitherEntity {
 
     fn pre_drop_death_loot(&self) {
         if Mob::should_drop_loot(self) {
-            self.get_entity().spawn_at_location_with_lifetime(
+            self.get_entity().spawn_at_location_with(
                 ItemStack::new(1, &Item::NETHER_STAR),
                 Vector3::default(),
-                true,
+                |item| item.set_extended_lifetime(),
             );
         }
     }

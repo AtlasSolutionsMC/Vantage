@@ -422,18 +422,18 @@ mod tests {
         sender.close_command_block_output();
         sender.send_message(TextComponent::text("late"));
         assert!(entity.get_last_output().is_none());
-        assert!(run("/time query daytime"));
+        assert!(run("/time query day"));
         assert_eq!(entity.success_count.load(Ordering::Relaxed), 1);
         assert!(entity.get_last_output().is_none());
         assert!(run("no_such_command"));
         assert_eq!(entity.success_count.load(Ordering::Relaxed), 0);
         assert!(entity.get_last_output().is_some());
         entity.track_output.store(false, Ordering::Relaxed);
-        assert!(run("time query daytime"));
+        assert!(run("time query day"));
         assert_eq!(entity.success_count.load(Ordering::Relaxed), 1);
         assert!(entity.get_last_output().is_none());
         assert!(world.set_game_rule(&GameRule::CommandBlocksWork, GameRuleValue::Bool(false)));
-        assert!(run("time query daytime"));
+        assert!(run("time query day"));
         assert_eq!(entity.success_count.load(Ordering::Relaxed), 0);
         Ok(())
     }
