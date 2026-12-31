@@ -1024,7 +1024,7 @@ fn spawn_category_for_position_with(
                     if is_valid_for_mob {
                         group_data =
                             finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
-                        if spawn_natural_creature(world, spawn_state, &entity, *chunk_pos) {
+                        if spawn_natural_creature(world, spawn_state, &entity, chunk_pos) {
                             cluster_size += 1;
                             group_size += 1;
                             let max_group_size_reached = entity

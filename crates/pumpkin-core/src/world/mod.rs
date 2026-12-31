@@ -1666,7 +1666,10 @@ impl World {
     /// Releases the ownership cycles between a closed world and its entities.
     /// Call only after the final save and unload callbacks have completed.
     pub(crate) fn release_entity_registries(&self) {
-        let entities = self.entities.swap(Arc::new(Vec::new()));
+        // Ticks have stopped. Release both the live slots and the spatial index.
+        let entities = self.entities.load_full();
+        self.entities.store(Arc::new(Vec::new()));
+        self.entities.sync_index(&self.entity_index);
         for entity in entities.iter() {
             let base = entity.get_entity();
             if base
