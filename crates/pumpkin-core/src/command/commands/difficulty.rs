@@ -18,7 +18,7 @@ struct DifficultyQueryExecutor;
 
 impl CommandExecutor for DifficultyQueryExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let difficulty = context.server().get_difficulty();
+        let difficulty = context.world().level_info.load().difficulty;
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -45,7 +45,7 @@ impl CommandExecutor for DifficultySetExecutor {
         let server = context.server();
 
         {
-            let level_info = server.level_info.load();
+            let level_info = context.world().level_info.load();
 
             if level_info.difficulty == difficulty {
                 return Err(
@@ -57,9 +57,7 @@ impl CommandExecutor for DifficultySetExecutor {
             }
         }
 
-        server.set_difficulty(difficulty, true);
-
-        let effective = server.get_difficulty();
+        let effective = server.set_world_difficulty(context.world(), difficulty);
 
         context.source.send_feedback(
             TextComponent::translate_cross(

@@ -1098,6 +1098,9 @@ impl World {
     // Sending ticket changes can block on the chunk loader. Only the dragon
     // fight needs to change blocks and entities across regions.
     async fn finish_world_tick(self: &Arc<Self>) -> Result<(), super::region::RegionAccessError> {
+        if !self.players.load().is_empty() {
+            self.run_simulation(|world| world.sync_waypoints()).await?;
+        }
         if self.dragon_fight.is_some() {
             let idle = self
                 .run_simulation(|world| {

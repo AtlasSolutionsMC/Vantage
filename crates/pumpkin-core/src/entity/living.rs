@@ -100,6 +100,7 @@ pub struct LivingEntity {
     pub last_damage_taken: AtomicCell<f32>,
     /// The current health level of the entity.
     pub health: AtomicCell<f32>,
+    pub(crate) waypoint_icon: std::sync::Mutex<crate::world::waypoints::Icon>,
     /// The current absorption (yellow hearts) on the entity.
     pub absorption: AtomicCell<f32>,
     pub item_use_time: AtomicI32,
@@ -569,6 +570,7 @@ impl LivingEntity {
                 std::sync::RwLock::new(m)
             },
             health: AtomicCell::new(max_health), // Initial health value from attributes
+            waypoint_icon: std::sync::Mutex::default(),
             entity,
             hurt_cooldown: AtomicI32::new(0),
             arrow_count: AtomicI32::new(0),
@@ -2423,33 +2425,29 @@ impl LivingEntity {
     }
 
     pub fn swing_hand(&self) {
-        let world = self.entity.world.load();
-        let entity_id = self.entity_id();
-
-        let je_packet =
-            pumpkin_protocol::java::client::play::CSwingArm::new(entity_id.into(), false);
-        let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
-            action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
-            target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
-            data: 0.0,
-            swing_source: None,
-            hand: 0,
-        };
-
-        world.broadcast_editioned(&je_packet, &be_packet);
+        self.swing_animation(false, Default::default());
     }
 
     pub fn swing_off_hand(&self) {
+        self.swing_animation(true, Default::default());
+    }
+
+    pub(crate) fn swing_animation(
+        &self,
+        off_hand: bool,
+        animation: pumpkin_data::data_component_impl::SwingAnimationImpl,
+    ) {
         let world = self.entity.world.load();
         let entity_id = self.entity_id();
 
-        let je_packet = CSwingArm::new(entity_id.into(), true);
+        let mut je_packet = CSwingArm::new(entity_id.into(), off_hand);
+        je_packet.animation = animation;
         let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
             action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
             target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
             data: 0.0,
             swing_source: None,
-            hand: 1,
+            hand: off_hand.into(),
         };
 
         world.broadcast_editioned(&je_packet, &be_packet);
@@ -4521,6 +4519,10 @@ impl LivingEntity {
 
 impl LivingEntity {
     pub fn write_living_nbt(&self, nbt: &mut NbtCompound) {
+        self.waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(nbt);
         // Avoid persisting a lethal fall distance when the entity is dead to prevent death loops
         if self.dead.load(Relaxed) {
             nbt.put_double("fall_distance", 0.0);
@@ -4655,6 +4657,11 @@ impl LivingEntity {
     }
 
     pub fn read_living_nbt_non_mut(&self, nbt: &NbtCompound) {
+        *self
+            .waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::world::waypoints::Icon::read(nbt);
         // A dead entity must not restore a lethal fall distance that re-kills it on spawn.
         if self.dead.load(Relaxed) {
             self.entity.fall_distance.store(0.0);

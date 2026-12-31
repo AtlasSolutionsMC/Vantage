@@ -22,9 +22,10 @@ use crate::{
 
 const DESCRIPTION: &str = "Gets the version of this server including any plugins in use";
 pub(super) const PERMISSION: &str = "pumpkin:command.version";
+const VANILLA_PERMISSION: &str = "minecraft:command.version";
 const PLUGIN: &str = "plugin";
 
-struct Version;
+pub(super) struct Version;
 struct VanillaVersion;
 
 impl CommandExecutor for VanillaVersion {
@@ -183,9 +184,14 @@ impl SuggestionProvider for Version {
 }
 
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
+    registry.register_permission_or_panic(Permission::new(
+        VANILLA_PERMISSION,
+        "Shows Minecraft version information",
+        PermissionDefault::Op(pumpkin_util::PermissionLvl::Two),
+    ));
     dispatcher.register(
         command("minecraft:version", "Shows Minecraft version information")
-            .requires(PERMISSION)
+            .requires(VANILLA_PERMISSION)
             .executes(VanillaVersion),
     );
     registry.register_permission_or_panic(Permission::new(

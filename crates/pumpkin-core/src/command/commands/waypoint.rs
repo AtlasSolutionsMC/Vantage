@@ -1,9 +1,9 @@
+use crate::command::errors::error_types::CommandErrorType;
 use pumpkin_data::translation;
-use pumpkin_protocol::java::client::play::{CWaypoint, WaypointIcon};
 use pumpkin_util::PermissionLvl;
-use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
+use pumpkin_util::text::click::ClickEvent;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::entity::EntityArgumentType;
@@ -16,6 +16,10 @@ use crate::command::node::{CommandExecutor, CommandExecutorResult};
 
 const DESCRIPTION: &str = "List or modify waypoints.";
 const PERMISSION: &str = "minecraft:command.waypoint";
+const INVALID: CommandErrorType<0> = CommandErrorType::new(
+    translation::java::ARGUMENT_WAYPOINT_INVALID,
+    translation::java::ARGUMENT_WAYPOINT_INVALID,
+);
 
 struct ListExecutor;
 
@@ -23,6 +27,42 @@ impl CommandExecutor for ListExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let world = context.source.world();
         let dimension = world.dimension.minecraft_name.to_string();
+        let names: Vec<_> = world
+            .transmitters()
+            .into_iter()
+            .filter(|(entity, _)| {
+                entity
+                    .get_player()
+                    .is_none_or(|p| context.source.can_list_player(p))
+            })
+            .map(|(entity, _)| {
+                let pos = entity.get_entity().block_pos.load();
+                entity
+                    .get_display_name()
+                    .click_event(ClickEvent::SuggestCommand {
+                        command: format!(
+                            "/execute in {dimension} run tp @s {} {} {}",
+                            pos.0.x, pos.0.y, pos.0.z
+                        )
+                        .into(),
+                    })
+            })
+            .collect();
+        if !names.is_empty() {
+            let count = names.len();
+            context.source.send_feedback(
+                TextComponent::translate(
+                    translation::java::COMMANDS_WAYPOINT_LIST_SUCCESS,
+                    [
+                        TextComponent::text(count.to_string()),
+                        TextComponent::text(dimension),
+                        TextComponent::join_with_comma(names),
+                    ],
+                ),
+                false,
+            );
+            return Ok(count as i32);
+        }
 
         context.source.send_feedback(
             pumpkin_macros::translate_cross!(
@@ -47,14 +87,9 @@ struct ColorExecutor(ColorAction);
 impl CommandExecutor for ColorExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let waypoint_entity = EntityArgumentType::get_entity(context, "waypoint")?;
-        let entity = waypoint_entity.get_entity();
-        let pos = entity.pos.load();
-        let block_pos = BlockPos::new(
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        );
-        let uuid = entity.entity_uuid;
+        let living = waypoint_entity
+            .get_living_entity()
+            .ok_or_else(|| INVALID.create_without_context())?;
 
         let color_val = match self.0 {
             ColorAction::Named => {
@@ -66,20 +101,14 @@ impl CommandExecutor for ColorExecutor {
                 let rgb = HexColorArgumentType::get(context, "color")?;
                 i32::from_be_bytes([0, rgb.red, rgb.green, rgb.blue])
             }
-            ColorAction::Reset => 0xFFFFFF,
+            ColorAction::Reset => 0,
         };
 
-        if let Some(player) = context.source.as_player() {
-            let packet = CWaypoint::update_position(
-                uuid,
-                Some(WaypointIcon {
-                    style: None,
-                    color: color_val,
-                }),
-                block_pos,
-            );
-            player.try_send_client_packet(&packet);
-        }
+        living
+            .waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .color = (!matches!(self.0, ColorAction::Reset)).then_some(color_val);
 
         match self.0 {
             ColorAction::Named => {
@@ -90,7 +119,7 @@ impl CommandExecutor for ColorExecutor {
                         translation::java::COMMANDS_WAYPOINT_MODIFY_COLOR,
                         TextComponent::text(color.name()).color_named(color)
                     ),
-                    true,
+                    false,
                 );
             }
             ColorAction::Hex => {
@@ -102,7 +131,7 @@ impl CommandExecutor for ColorExecutor {
                         translation::java::COMMANDS_WAYPOINT_MODIFY_COLOR,
                         TextComponent::text(hex_str)
                     ),
-                    true,
+                    false,
                 );
             }
             ColorAction::Reset => {
@@ -111,7 +140,7 @@ impl CommandExecutor for ColorExecutor {
                         translation::java::COMMANDS_WAYPOINT_MODIFY_COLOR_RESET,
                         translation::java::COMMANDS_WAYPOINT_MODIFY_COLOR_RESET
                     ),
-                    true,
+                    false,
                 );
             }
         }
@@ -130,14 +159,9 @@ struct StyleExecutor(StyleAction);
 impl CommandExecutor for StyleExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let waypoint_entity = EntityArgumentType::get_entity(context, "waypoint")?;
-        let entity = waypoint_entity.get_entity();
-        let pos = entity.pos.load();
-        let block_pos = BlockPos::new(
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        );
-        let uuid = entity.entity_uuid;
+        let living = waypoint_entity
+            .get_living_entity()
+            .ok_or_else(|| INVALID.create_without_context())?;
 
         let style_owned = match self.0 {
             StyleAction::Set => {
@@ -147,24 +171,18 @@ impl CommandExecutor for StyleExecutor {
             StyleAction::Reset => None,
         };
 
-        if let Some(player) = context.source.as_player() {
-            let packet = CWaypoint::update_position(
-                uuid,
-                Some(WaypointIcon {
-                    style: style_owned.as_deref(),
-                    color: 0xFFFFFF,
-                }),
-                block_pos,
-            );
-            player.try_send_client_packet(&packet);
-        }
+        living
+            .waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .style = style_owned.map(Into::into);
 
         context.source.send_feedback(
             pumpkin_macros::translate_cross!(
                 translation::java::COMMANDS_WAYPOINT_MODIFY_STYLE,
                 translation::java::COMMANDS_WAYPOINT_MODIFY_STYLE
             ),
-            true,
+            false,
         );
 
         Ok(0)

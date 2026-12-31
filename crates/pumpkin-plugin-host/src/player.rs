@@ -1908,7 +1908,7 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
     ) {
-        let level_info = world_ref.level_info.load();
+        let level_info = world_ref.save_info.load();
         let yaw = yaw.unwrap_or(level_info.spawn_yaw);
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);

@@ -1377,7 +1377,7 @@ impl WorldHandle {
 
     /// Sets the shared spawn location for this world.
     pub fn set_spawn_location(&self, location: WorldSpawnLocation) {
-        let current_info = self.0.level_info.load();
+        let current_info = self.0.save_info.load();
         let mut new_info = (**current_info).clone();
         new_info.spawn_dimension = self.0.dimension.minecraft_name.to_string();
         new_info.spawn_x = location.pos.x;
@@ -1385,7 +1385,7 @@ impl WorldHandle {
         new_info.spawn_z = location.pos.z;
         new_info.spawn_yaw = location.yaw;
         new_info.spawn_pitch = location.pitch;
-        self.0.level_info.store(Arc::new(new_info));
+        self.0.save_info.store(Arc::new(new_info));
     }
 
     /// Gets the highest non-air block Y coordinate at the specified X and Z.

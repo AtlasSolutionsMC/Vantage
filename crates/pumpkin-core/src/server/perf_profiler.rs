@@ -1,25 +1,30 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// How long a `/perf` profiling run lasts unless it is stopped early.
 pub const PERF_PROFILE_DURATION: Duration = Duration::from_secs(10);
 
 struct PerfSession {
+    samples: Vec<i64>,
     started_at: Instant,
     started_tick: i32,
     generation: u64,
 }
 
 /// Measurements collected by a completed `/perf` profiling run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerfProfileResult {
+    pub samples: Vec<i64>,
     pub duration: Duration,
     pub ticks: u32,
 }
 
 impl PerfProfileResult {
     #[must_use]
-    pub fn ticks_per_second(self) -> f64 {
+    pub fn ticks_per_second(&self) -> f64 {
         let seconds = self.duration.as_secs_f64();
         if seconds == 0.0 {
             return 0.0;
@@ -52,9 +57,26 @@ struct PerfState {
 #[derive(Default)]
 pub struct PerfProfiler {
     state: Mutex<PerfState>,
+    active: AtomicBool,
 }
 
 impl PerfProfiler {
+    pub(super) fn record(&self, nanos: i64) {
+        // Bound the recording even during a tick sprint.
+        const MAX_SAMPLES: usize = 65_536;
+        if self.active.load(Ordering::Relaxed)
+            && let Some(session) = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session
+                .as_mut()
+            && session.samples.len() < MAX_SAMPLES
+        {
+            session.samples.push(nanos);
+        }
+    }
+
     /// Starts a profiling run, returning its generation token.
     pub fn start(&self, current_tick: i32) -> Result<u64, StartPerfError> {
         let mut state = self
@@ -69,11 +91,13 @@ impl PerfProfiler {
         let generation = state.next_generation;
         state.next_generation = state.next_generation.wrapping_add(1);
         state.session = Some(PerfSession {
+            samples: Vec::new(),
             started_at: Instant::now(),
             started_tick: current_tick,
             generation,
         });
 
+        self.active.store(true, Ordering::Relaxed);
         Ok(generation)
     }
 
@@ -85,7 +109,8 @@ impl PerfProfiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let session = state.session.take().ok_or(StopPerfError::NotRunning)?;
-        Ok(Self::finish(&session, current_tick))
+        self.active.store(false, Ordering::Relaxed);
+        Ok(Self::finish(session, current_tick))
     }
 
     /// Stops the profiling run identified by `generation` if it is still the
@@ -107,14 +132,16 @@ impl PerfProfiler {
             .is_some_and(|session| session.generation == generation)
         {
             let session = state.session.take()?;
-            return Some(Self::finish(&session, current_tick));
+            self.active.store(false, Ordering::Relaxed);
+            return Some(Self::finish(session, current_tick));
         }
 
         None
     }
 
-    fn finish(session: &PerfSession, current_tick: i32) -> PerfProfileResult {
+    fn finish(session: PerfSession, current_tick: i32) -> PerfProfileResult {
         PerfProfileResult {
+            samples: session.samples,
             duration: session.started_at.elapsed(),
             ticks: current_tick
                 .wrapping_sub(session.started_tick)

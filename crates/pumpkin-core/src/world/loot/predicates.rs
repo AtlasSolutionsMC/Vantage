@@ -585,7 +585,7 @@ pub(super) fn matches_tool(predicate: &Value, params: &LootContextParameters<'_>
     item_matches(tool, predicate)
 }
 
-pub(super) fn item_matches(tool: &ItemStack, predicate: &Value) -> bool {
+pub(crate) fn item_matches(tool: &ItemStack, predicate: &Value) -> bool {
     let Some(predicate) = predicate.as_object() else {
         return false;
     };

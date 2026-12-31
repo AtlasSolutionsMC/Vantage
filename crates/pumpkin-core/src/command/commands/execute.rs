@@ -13,6 +13,9 @@
     clippy::struct_excessive_bools
 )]
 
+use super::bossbar::{BossbarIdArgumentType, ERROR_UNKNOWN_BOSSBAR};
+use super::data::{DataAccessor, TARGET_KINDS, TargetKind, make_target_arg};
+use super::{function, item, loot_argument};
 use crate::command::argument_builder::{
     ArgumentBuilder, LiteralArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
 };
@@ -23,10 +26,13 @@ use crate::command::argument_types::coordinates::block_pos::BlockPosArgumentType
 use crate::command::argument_types::coordinates::rotation::RotationArgumentType;
 use crate::command::argument_types::coordinates::swizzle::SwizzleArgumentType;
 use crate::command::argument_types::coordinates::vec3::Vec3ArgumentType;
+use crate::command::argument_types::core::double::DoubleArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
 use crate::command::argument_types::entity_anchor::{EntityAnchorArgumentType, EntityAnchorExt};
+use crate::command::argument_types::function::FunctionArgumentType;
 use crate::command::argument_types::identifier::IdentifierArgumentType;
+use crate::command::argument_types::item_predicate::ItemPredicateArgumentType;
 use crate::command::argument_types::nbt_path::{NbtPath, NbtPathArgumentType};
 use crate::command::argument_types::objective::{ObjectiveArgumentType, read_only_score_error};
 use crate::command::argument_types::range::{FloatRangeArgumentType, IntRangeArgumentType};
@@ -36,9 +42,6 @@ use crate::command::argument_types::resource_key::{
 };
 use crate::command::argument_types::resource_or_tag::{ResourceOrTag, ResourceOrTagArgument};
 use crate::command::argument_types::score_holder::{ResolvedScoreHolder, ScoreHolderArgumentType};
-use crate::command::commands::data::{
-    BlockDataAccessor, DataAccessor, EntityDataAccessor, StorageDataAccessor,
-};
 use crate::command::context::command_context::CommandContext;
 use crate::command::context::command_source::{
     ResultValueTaker, ReturnValue, ReturnValueCallable, ReturnValueCallback,
@@ -51,6 +54,7 @@ use crate::command::node::tree::Tree;
 use crate::command::node::{
     CommandExecutor, CommandExecutorResult, RedirectModifier, RedirectModifierResult, Redirection,
 };
+use crate::data::datapack::DatapackManager;
 use crate::entity::EntityBase;
 use crate::entity::mob::spawn::{EntitySpawnReason, finalize_spawn};
 use crate::entity::r#type::from_type;
@@ -545,6 +549,10 @@ fn store_score(context: &CommandContext, store_result: bool) -> RedirectModifier
         objective,
         store_result,
     });
+    with_store(context, callback)
+}
+
+fn with_store(context: &CommandContext, callback: ReturnValueCallback) -> RedirectModifierResult {
     let source = context
         .source
         .as_ref()
@@ -553,13 +561,136 @@ fn store_score(context: &CommandContext, store_result: bool) -> RedirectModifier
     Ok(vec![Arc::new(source)])
 }
 
-fn score_store(store_result: bool) -> LiteralArgumentBuilder {
-    literal("score").then(argument("targets", ScoreHolderArgumentType::Multiple).then(
+struct StoreData {
+    target: Box<dyn DataAccessor>,
+    path: NbtPath,
+    scale: f64,
+    convert: fn(f64) -> NbtTag,
+    store_result: bool,
+}
+
+impl ReturnValueCallable for StoreData {
+    fn call(&self, result: ReturnValue) -> Result<(), CommandSyntaxError> {
+        // The command may itself have changed the target. A failed write does not
+        // replace its result or prevent later store callbacks from running.
+        if let Ok(data) = self.target.get_data() {
+            let mut root = NbtTag::Compound(data);
+            let value = f64::from(stored_amount(result, self.store_result)) * self.scale;
+            if self.path.set(&mut root, (self.convert)(value)).is_ok()
+                && let NbtTag::Compound(compound) = root
+            {
+                let _ = self.target.set_data(&compound);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct StoreBossbar {
+    server: Arc<crate::server::Server>,
+    name: String,
+    uuid: Uuid,
+    maximum: bool,
+    store_result: bool,
+}
+
+impl ReturnValueCallable for StoreBossbar {
+    fn call(&self, result: ReturnValue) -> Result<(), CommandSyntaxError> {
+        let mut bars = self
+            .server
+            .bossbars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if bars
+            .custom_bossbars
+            .get(&self.name)
+            .is_some_and(|bar| bar.bossbar_data.uuid == self.uuid)
+        {
+            let value = stored_amount(result, self.store_result);
+            let _ = if self.maximum {
+                bars.update_max(&self.server, self.name.clone(), value)
+            } else {
+                bars.update_value(&self.server, self.name.clone(), value)
+            };
+        }
+        Ok(())
+    }
+}
+
+fn store_targets(mode: &'static str, store_result: bool) -> LiteralArgumentBuilder {
+    // Java narrows byte and short via int, including truncation toward zero.
+    type Conversion = fn(f64) -> NbtTag;
+    const TYPES: [(&str, Conversion); 6] = [
+        ("byte", |v| NbtTag::Byte(v as i32 as i8)),
+        ("short", |v| NbtTag::Short(v as i32 as i16)),
+        ("int", |v| NbtTag::Int(v as i32)),
+        ("long", |v| NbtTag::Long(v as i64)),
+        ("float", |v| NbtTag::Float(v as f32)),
+        ("double", NbtTag::Double),
+    ];
+
+    let score = literal("score").then(argument("targets", ScoreHolderArgumentType::Multiple).then(
         argument("objective", ObjectiveArgumentType).redirect_with_modifier(
             Redirection::Root,
             RedirectModifier::Custom(Arc::new(move |context| store_score(context, store_result))),
         ),
-    ))
+    ));
+    let mut bar = argument("id", BossbarIdArgumentType);
+    for (field, maximum) in [("value", false), ("max", true)] {
+        bar = bar.then(literal(field).redirect_with_modifier(
+            Redirection::Root,
+            RedirectModifier::Custom(Arc::new(move |context| {
+                let name = BossbarIdArgumentType::get(context, "id")?;
+                let server = context.server();
+                let uuid = server
+                    .bossbars
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .custom_bossbars
+                    .get(&name)
+                    .map(|bar| bar.bossbar_data.uuid)
+                    .ok_or_else(|| {
+                        ERROR_UNKNOWN_BOSSBAR
+                            .create_without_context(TextComponent::text(name.clone()))
+                    })?;
+                with_store(
+                    context,
+                    Arc::new(StoreBossbar {
+                        server: server.clone(),
+                        name,
+                        uuid,
+                        maximum,
+                        store_result,
+                    }),
+                )
+            })),
+        ));
+    }
+    let mut result = literal(mode).then(score).then(literal("bossbar").then(bar));
+    for (kind, name) in TARGET_KINDS {
+        let mut path = argument("path", NbtPathArgumentType);
+        for (ty, convert) in TYPES {
+            path = path.then(literal(ty).then(
+                argument("scale", DoubleArgumentType::any()).redirect_with_modifier(
+                    Redirection::Root,
+                    RedirectModifier::Custom(Arc::new(move |context| {
+                        with_store(
+                            context,
+                            Arc::new(StoreData {
+                                target: kind.access(context, "target")?,
+                                path: context.get_argument::<NbtPath>("path")?.clone(),
+                                scale: DoubleArgumentType::get(context, "scale")?,
+                                convert,
+                                store_result,
+                            }),
+                        )
+                    })),
+                ),
+            ));
+        }
+        result = result.then(literal(name).then(make_target_arg(kind, "target").then(path)));
+    }
+    result
 }
 
 struct ConditionalExecutor(fn(&CommandContext) -> RedirectModifierResult);
@@ -590,34 +721,41 @@ struct NumericConditionalExecutor {
 
 impl CommandExecutor for NumericConditionalExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let count = (self.count)(context)?;
-        match (self.expected, count) {
-            (true, Some(count)) => {
-                context.source.send_feedback(
-                    TextComponent::translate_cross(
-                        translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS_COUNT,
-                        translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS_COUNT,
-                        [TextComponent::text(count.to_string())],
-                    ),
-                    false,
-                );
-                Ok(count)
-            }
-            (false, None) => {
-                context.source.send_feedback(
-                    TextComponent::translate_cross(
-                        translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS,
-                        translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS,
-                        [],
-                    ),
-                    false,
-                );
-                Ok(1)
-            }
-            (false, Some(count)) => Err(ERROR_CONDITIONAL_FAILED_COUNT
-                .create_without_context(TextComponent::text(count.to_string()))),
-            (true, None) => Err(ERROR_CONDITIONAL_FAILED.create_without_context()),
+        numeric_result(context, self.expected, (self.count)(context)?)
+    }
+}
+
+fn numeric_result(
+    context: &CommandContext,
+    expected: bool,
+    count: Option<i32>,
+) -> CommandExecutorResult {
+    match (expected, count) {
+        (true, Some(count)) => {
+            context.source.send_feedback(
+                TextComponent::translate_cross(
+                    translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS_COUNT,
+                    translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS_COUNT,
+                    [TextComponent::text(count.to_string())],
+                ),
+                false,
+            );
+            Ok(count)
         }
+        (false, None) => {
+            context.source.send_feedback(
+                TextComponent::translate_cross(
+                    translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS,
+                    translation::java::COMMANDS_EXECUTE_CONDITIONAL_PASS,
+                    [],
+                ),
+                false,
+            );
+            Ok(1)
+        }
+        (false, Some(count)) => Err(ERROR_CONDITIONAL_FAILED_COUNT
+            .create_without_context(TextComponent::text(count.to_string()))),
+        (true, None) => Err(ERROR_CONDITIONAL_FAILED.create_without_context()),
     }
 }
 
@@ -930,91 +1068,146 @@ fn execute_unless_blocks_masked_modifier(
     }
 }
 
-fn check_data_matches(
+fn count_data(
     context: &CommandContext,
-    is_block: bool,
-    is_entity: bool,
-) -> Result<bool, CommandSyntaxError> {
+    kind: TargetKind,
+) -> Result<Option<i32>, CommandSyntaxError> {
     let path = context.get_argument::<NbtPath>("path")?;
-    let tags = if is_block {
-        let pos = BlockPosArgumentType::get_block_pos(context, "pos")?;
-        let world = context.source.world().clone();
-        let accessor = BlockDataAccessor::new(pos, world)?;
-        let data = accessor.get_data()?;
-        path.get(&NbtTag::Compound(data))?
-    } else if is_entity {
-        let entity = EntityArgumentType::get_entity(context, "target")?;
-        let accessor = EntityDataAccessor::new(entity);
-        let data = accessor.get_data()?;
-        path.get(&NbtTag::Compound(data))?
-    } else {
-        let id = context.get_argument::<Identifier>("id")?;
-        let server = context.server().clone();
-        let accessor = StorageDataAccessor::new(id.to_string(), server);
-        let data = accessor.get_data()?;
-        path.get(&NbtTag::Compound(data))?
-    };
-    Ok(!tags.is_empty())
+    let data = kind.access(context, "target")?.get_data()?;
+    let count = path.count_matching(&NbtTag::Compound(data));
+    Ok((count != 0).then_some(count as i32))
 }
 
-fn execute_if_data_block_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if check_data_matches(context, true, false)? {
-        Ok(vec![context.source.clone()])
-    } else {
-        Ok(vec![])
+struct DataCondition {
+    expected: bool,
+    kind: TargetKind,
+}
+
+impl CommandExecutor for DataCondition {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        numeric_result(context, self.expected, count_data(context, self.kind)?)
     }
 }
 
-fn execute_if_data_entity_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if check_data_matches(context, false, true)? {
-        Ok(vec![context.source.clone()])
-    } else {
-        Ok(vec![])
+fn data_condition(expected: bool) -> LiteralArgumentBuilder {
+    let mut data = literal("data");
+    for (kind, name) in TARGET_KINDS {
+        let path = argument("path", NbtPathArgumentType)
+            .fork(
+                Redirection::Root,
+                RedirectModifier::Custom(Arc::new(move |context| {
+                    Ok(if count_data(context, kind)?.is_some() == expected {
+                        vec![context.source.clone()]
+                    } else {
+                        Vec::new()
+                    })
+                })),
+            )
+            .executes(DataCondition { expected, kind });
+        data = data.then(literal(name).then(make_target_arg(kind, "target").then(path)));
+    }
+    data
+}
+
+#[derive(Clone, Copy)]
+struct InventoryCondition {
+    kind: item::Kind,
+    items: bool,
+    expected: bool,
+}
+
+impl CommandExecutor for InventoryCondition {
+    fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+        numeric_result(
+            context,
+            self.expected,
+            item::count(context, self.kind, self.items)?,
+        )
     }
 }
 
-fn execute_if_data_storage_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if check_data_matches(context, false, false)? {
-        Ok(vec![context.source.clone()])
-    } else {
-        Ok(vec![])
+fn inventory_condition(expected: bool, items: bool) -> LiteralArgumentBuilder {
+    let mut branch = literal(if items { "items" } else { "slots" });
+    for kind in item::Kind::ALL {
+        let check = |node: RequiredArgumentBuilder| {
+            node.fork(
+                Redirection::Root,
+                RedirectModifier::Custom(Arc::new(move |context| {
+                    Ok(
+                        if item::count(context, kind, items)?.is_some() == expected {
+                            vec![context.source.clone()]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                })),
+            )
+            .executes(InventoryCondition {
+                kind,
+                items,
+                expected,
+            })
+        };
+        let slots = item::slots("slots");
+        let node = if items {
+            slots.then(check(argument("item_predicate", ItemPredicateArgumentType)))
+        } else {
+            check(slots)
+        };
+        branch = branch.then(kind.node("source", node));
     }
+    branch
 }
 
-fn execute_unless_data_block_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if !check_data_matches(context, true, false)? {
-        Ok(vec![context.source.clone()])
+fn predicate_modifier<const EXPECTED: bool>(context: &CommandContext) -> RedirectModifierResult {
+    Ok(if loot_argument::test(context)? == EXPECTED {
+        vec![context.source.clone()]
     } else {
-        Ok(vec![])
-    }
+        Vec::new()
+    })
 }
 
-fn execute_unless_data_entity_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if !check_data_matches(context, false, true)? {
-        Ok(vec![context.source.clone()])
-    } else {
-        Ok(vec![])
-    }
-}
-
-fn execute_unless_data_storage_modifier(
-    context: &CommandContext,
-) -> crate::command::node::RedirectModifierResult {
-    if !check_data_matches(context, false, false)? {
-        Ok(vec![context.source.clone()])
-    } else {
-        Ok(vec![])
-    }
+fn extra_conditions<const EXPECTED: bool>(node: LiteralArgumentBuilder) -> LiteralArgumentBuilder {
+    node.then(inventory_condition(EXPECTED, true))
+        .then(inventory_condition(EXPECTED, false))
+        .then(literal("predicate").then(add_conditional(
+            argument("predicate", loot_argument::LootArgument::Predicate),
+            predicate_modifier::<EXPECTED>,
+        )))
+        .then(
+            literal("function").then(
+                argument("name", FunctionArgumentType)
+                    .suggests(function::FunctionSuggestionProvider)
+                    .fork(
+                        Redirection::Root,
+                        RedirectModifier::Custom(Arc::new(|context| {
+                            let name = FunctionArgumentType::get(context, "name")?;
+                            let functions = function::resolve_functions(context, name)?;
+                            if functions.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            let mut result = None;
+                            // The first explicit return in a tag ends its isolated call. Falling through returns zero.
+                            DatapackManager::run_functions(
+                                context.server(),
+                                &context.source,
+                                &functions,
+                                None,
+                                |_, value| {
+                                    result = Some(value.result_value());
+                                    true
+                                },
+                            )
+                            .map_err(|err| function::function_error(name, err))?;
+                            Ok(if (result.unwrap_or(0) != 0) == EXPECTED {
+                                vec![context.source.clone()]
+                            } else {
+                                Vec::new()
+                            })
+                        })),
+                    ),
+            ),
+        )
 }
 
 fn check_stopwatch_matches(context: &CommandContext) -> Result<bool, CommandSyntaxError> {
@@ -1204,7 +1397,14 @@ fn execute_on_controller_modifier(
 fn execute_on_origin_modifier(
     context: &CommandContext,
 ) -> crate::command::node::RedirectModifierResult {
-    execute_on_owner_modifier(context)
+    Ok(context
+        .source
+        .entity
+        .as_ref()
+        .and_then(|e| e.get_owner_entity())
+        .map(|origin| Arc::new(context.source.as_ref().clone().with_entity(origin)))
+        .into_iter()
+        .collect())
 }
 
 fn execute_on_passengers_modifier(
@@ -1376,7 +1576,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 )),
         )
         .then(
-            literal("if")
+            extra_conditions::<true>(literal("if"))
                 .then(
                     literal("entity").then(
                         argument("entities", EntityArgumentType::Entities)
@@ -1520,57 +1720,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                         ),
                     ),
                 )
-                .then(
-                    literal("data")
-                        .then(
-                            literal("block").then(
-                                argument("pos", BlockPosArgumentType).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_if_data_block_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_if_data_block_modifier,
-                                        )),
-                                ),
-                            ),
-                        )
-                        .then(
-                            literal("entity").then(
-                                argument("target", EntityArgumentType::Entity).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_if_data_entity_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_if_data_entity_modifier,
-                                        )),
-                                ),
-                            ),
-                        )
-                        .then(
-                            literal("storage").then(
-                                argument("id", IdentifierArgumentType).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_if_data_storage_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_if_data_storage_modifier,
-                                        )),
-                                ),
-                            ),
-                        ),
-                )
+                .then(data_condition(true))
                 .then(
                     literal("stopwatch").then(
                         argument("id", IdentifierArgumentType).then(
@@ -1587,7 +1737,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                 ),
         )
         .then(
-            literal("unless")
+            extra_conditions::<false>(literal("unless"))
                 .then(
                     literal("entity").then(
                         argument("entities", EntityArgumentType::Entities)
@@ -1737,57 +1887,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                         ),
                     ),
                 )
-                .then(
-                    literal("data")
-                        .then(
-                            literal("block").then(
-                                argument("pos", BlockPosArgumentType).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_unless_data_block_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_unless_data_block_modifier,
-                                        )),
-                                ),
-                            ),
-                        )
-                        .then(
-                            literal("entity").then(
-                                argument("target", EntityArgumentType::Entity).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_unless_data_entity_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_unless_data_entity_modifier,
-                                        )),
-                                ),
-                            ),
-                        )
-                        .then(
-                            literal("storage").then(
-                                argument("id", IdentifierArgumentType).then(
-                                    argument("path", NbtPathArgumentType)
-                                        .fork(
-                                            Redirection::Root,
-                                            RedirectModifier::Custom(Arc::new(
-                                                execute_unless_data_storage_modifier,
-                                            )),
-                                        )
-                                        .executes(ConditionalExecutor(
-                                            execute_unless_data_storage_modifier,
-                                        )),
-                                ),
-                            ),
-                        ),
-                )
+                .then(data_condition(false))
                 .then(
                     literal("stopwatch").then(
                         argument("id", IdentifierArgumentType).then(
@@ -1805,8 +1905,8 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         )
         .then(
             literal("store")
-                .then(literal("result").then(score_store(true)))
-                .then(literal("success").then(score_store(false))),
+                .then(store_targets("result", true))
+                .then(store_targets("success", false)),
         );
 
     let execute_node_id = dispatcher.register(builder);
@@ -1878,6 +1978,45 @@ mod tests {
             assert_eq!(stored_amount(result, true), expected_result);
             assert_eq!(stored_amount(result, false), expected_success);
         }
+    }
+
+    #[tokio::test]
+    async fn store_preserves_data_and_counts_matches_across_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let source = crate::command::CommandSender::Console
+            .into_source(&server)
+            .with_silent();
+        let dispatcher = server.command_dispatcher.load();
+        let run = |line: &str| dispatcher.execute_input(line, &source).ok();
+        assert_eq!(
+            run("data merge storage test:in {a:{keep:7},list:[{id:1},{id:2}],text:'a😀b'}"),
+            Some(1)
+        );
+        assert_eq!(run("data merge storage test:in {a:{added:1}}"), Some(1));
+        assert_eq!(run("data get storage test:in a.keep"), Some(7));
+        assert_eq!(run("data get storage test:in text"), Some(4));
+        assert_eq!(
+            run("data modify storage test:in list[] merge value {flag:5}"),
+            Some(2)
+        );
+        assert_eq!(run("data get storage test:in list[1].id"), Some(2));
+        assert_eq!(run("execute if data storage test:in list[].flag"), Some(2));
+        assert_eq!(run("scoreboard objectives add check dummy"), Some(1));
+        assert!(run("execute unless data storage test:in miss store result score count check store success storage test:in ok byte 1 run data get storage test:in list").is_some());
+        assert_eq!(run("scoreboard players get count check"), Some(2));
+        assert_eq!(run("data get storage test:in ok"), Some(1));
+        assert_eq!(
+            run(
+                "execute store result storage test:in a.n int -2.5 run scoreboard players get count check"
+            ),
+            Some(2)
+        );
+        assert_eq!(run("data get storage test:in a.n"), Some(-5));
+        assert_eq!(run("data get storage test:in a.keep"), Some(7));
+        server.shutdown().await;
+        Ok(())
     }
 
     #[test]

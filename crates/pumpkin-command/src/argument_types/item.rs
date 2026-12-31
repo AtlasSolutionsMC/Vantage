@@ -85,7 +85,9 @@ fn read_components(reader: &mut StringReader) -> Result<ComponentPatch, CommandS
     Ok(patch)
 }
 
-fn read_component_type(reader: &mut StringReader) -> Result<DataComponent, CommandSyntaxError> {
+pub(super) fn read_component_type(
+    reader: &mut StringReader,
+) -> Result<DataComponent, CommandSyntaxError> {
     if !reader.can_read_char() {
         return Err(ERROR_EXPECTED_COMPONENT.create(reader));
     }

@@ -254,7 +254,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
         DESCRIPTION,
-        PermissionDefault::Allow,
+        PermissionDefault::Op(PermissionLvl::Two),
     ));
 
     for (node, description) in [

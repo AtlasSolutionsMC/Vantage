@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use pumpkin_data::game_rules::{GameRule, GameRuleRegistry, GameRuleValue};
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
@@ -10,18 +8,22 @@ use crate::command::argument_builder::{ArgumentBuilder, argument, command, liter
 use crate::command::argument_types::core::bool::BoolArgumentType;
 use crate::command::argument_types::core::integer::IntegerArgumentType;
 use crate::command::context::command_context::CommandContext;
+use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use pumpkin_data::translation::java::COMMANDS_GAMERULE_NOT_SET;
 
 const DESCRIPTION: &str = "Sets or queries a game rule value.";
 const PERMISSION: &str = "minecraft:command.gamerule";
+const NOT_SET: CommandErrorType<2> =
+    CommandErrorType::new(COMMANDS_GAMERULE_NOT_SET, COMMANDS_GAMERULE_NOT_SET);
 
 struct QueryExecutor(GameRule);
 
 impl CommandExecutor for QueryExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let key = TextComponent::text(self.0.to_string());
-        let level_info = context.server().level_info.load();
+        let level_info = context.world().level_info.load();
         let game_rule = level_info.game_rules.get(&self.0);
         let game_rule_i32_value = match game_rule {
             GameRuleValue::Int(value) => (*value).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
@@ -50,14 +52,18 @@ impl CommandExecutor for SetIntExecutor {
         let key = TextComponent::text(self.0.to_string());
         let arg_value = IntegerArgumentType::get(context, "value")? as i64;
 
-        let current_info = context.server().level_info.load();
-        let mut new_info = (**current_info).clone();
-
-        if let GameRuleValue::Int(raw_value) = new_info.game_rules.get_mut(&self.0) {
-            *raw_value = arg_value;
+        if matches!(context.world().get_game_rule(&self.0), GameRuleValue::Int(old) if old == arg_value)
+        {
+            return Err(
+                NOT_SET.create_without_context(key, TextComponent::text(arg_value.to_string()))
+            );
         }
-
-        context.server().level_info.store(Arc::new(new_info));
+        if !context
+            .world()
+            .set_game_rule(&self.0, GameRuleValue::Int(arg_value))
+        {
+            return Err(super::WORLD_UNLOADING.create_without_context());
+        }
 
         let value_component = TextComponent::text(arg_value.to_string());
         context.source.send_feedback(
@@ -80,22 +86,23 @@ impl CommandExecutor for SetBoolExecutor {
         let key = TextComponent::text(self.0.to_string());
         let arg_value = BoolArgumentType::get(context, "value")?;
 
-        let current_info = context.server().level_info.load();
-        let mut new_info = (**current_info).clone();
-
-        if let GameRuleValue::Bool(raw_value) = new_info.game_rules.get_mut(&self.0) {
-            *raw_value = arg_value;
+        if matches!(context.world().get_game_rule(&self.0), GameRuleValue::Bool(old) if old == arg_value)
+        {
+            return Err(
+                NOT_SET.create_without_context(key, TextComponent::text(arg_value.to_string()))
+            );
+        }
+        if !context
+            .world()
+            .set_game_rule(&self.0, GameRuleValue::Bool(arg_value))
+        {
+            return Err(super::WORLD_UNLOADING.create_without_context());
         }
 
-        context.server().level_info.store(Arc::new(new_info));
-
         if self.0 == GameRule::SpectatorsGenerateChunks {
-            let server = context.server();
-            for world in server.worlds.load().iter() {
-                for player in world.players.load().iter() {
-                    if player.is_spectator() {
-                        player.update_chunk_tickets_for_gamemode();
-                    }
+            for player in context.world().players.load_full().iter() {
+                if player.is_spectator() {
+                    player.update_chunk_tickets_for_gamemode();
                 }
             }
         }
@@ -131,8 +138,8 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             // Vanilla only registers the rules this world's features enable.
             let rule_literal = literal(name)
                 .requires(move |source: &CommandSource| {
-                    source.server.as_ref().is_none_or(|server| {
-                        server.level_info.load().is_game_rule_enabled(&enabled_rule)
+                    source.world.as_ref().is_none_or(|world| {
+                        world.level_info.load().is_game_rule_enabled(&enabled_rule)
                     })
                 })
                 .executes(QueryExecutor(rule.clone()));

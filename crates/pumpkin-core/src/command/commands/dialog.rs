@@ -44,9 +44,7 @@ impl CommandExecutor for DialogClearExecutor {
     }
 }
 
-static REGISTRY_ERROR: LiteralCommandErrorType = LiteralCommandErrorType::new(
-    "Registry-defined dialogs are not yet supported. Please specify the dialog inline using SNBT.",
-);
+static REGISTRY_ERROR: LiteralCommandErrorType = LiteralCommandErrorType::new("Unknown dialog");
 
 struct DialogShowExecutor;
 
@@ -55,27 +53,32 @@ impl CommandExecutor for DialogShowExecutor {
         let targets = EntityArgumentType::get_players(context, ARG_TARGETS)?;
         let dialog_arg = DialogArgumentType::get(context, ARG_DIALOG)?;
 
-        match dialog_arg {
-            DialogArg::Nbt(compound) => {
-                let count = targets.len();
-                let dialog_nbt = DialogNBT::from_nbt(compound);
-                let packet = CPlayShowDialog::new(IdOr::Value(dialog_nbt));
+        let dialog = match dialog_arg {
+            DialogArg::Nbt(compound) => IdOr::Value(DialogNBT::from_nbt(compound)),
+            DialogArg::Id(id) => IdOr::Id(
+                context
+                    .server()
+                    .datapack_manager
+                    .get_dynamic_registry_raw_id("minecraft:dialog", &id.to_string())
+                    .and_then(|raw| u16::try_from(raw).ok())
+                    .ok_or_else(|| REGISTRY_ERROR.create_without_context())?,
+            ),
+        };
+        let count = targets.len();
+        let packet = CPlayShowDialog::new(dialog);
 
-                for player in &targets {
-                    player.try_send_client_packet(&packet);
-                }
-
-                let msg = if count == 1 {
-                    TextComponent::text(format!("Showed dialog to {}", targets[0].gameprofile.name))
-                } else {
-                    TextComponent::text(format!("Showed dialog to {count} players"))
-                };
-                context.source.send_feedback(msg, true);
-
-                Ok(count as i32)
-            }
-            DialogArg::Id(_id) => Err(REGISTRY_ERROR.create_without_context()),
+        for player in &targets {
+            player.try_send_client_packet(&packet);
         }
+
+        let msg = if count == 1 {
+            TextComponent::text(format!("Showed dialog to {}", targets[0].gameprofile.name))
+        } else {
+            TextComponent::text(format!("Showed dialog to {count} players"))
+        };
+        context.source.send_feedback(msg, true);
+
+        Ok(count as i32)
     }
 }
 

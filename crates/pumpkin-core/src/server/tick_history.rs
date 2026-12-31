@@ -32,7 +32,19 @@ struct RegionSamples {
 #[derive(Default)]
 struct RegionTimer {
     work_nanos: AtomicU64,
-    intervals: Mutex<VecDeque<Interval>>,
+    history: Mutex<RegionHistory>,
+}
+
+#[derive(Default)]
+struct RegionHistory {
+    intervals: VecDeque<Interval>,
+    totals: TickTotals,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct TickTotals {
+    pub ticks: u64,
+    pub busy: Duration,
 }
 
 struct Interval {
@@ -52,14 +64,20 @@ impl RegionTimer {
     // Count a tick only when the region is eligible again. Late phases contribute
     // to their original tick and skipped deadlines lower the measured rate.
     fn advance(&self, now: Instant) {
-        let mut samples = self
-            .intervals
+        let mut history = self
+            .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let busy = self.work_nanos.swap(0, Ordering::Relaxed);
+        let busy = Duration::from_nanos(self.work_nanos.swap(0, Ordering::Relaxed));
+        let RegionHistory {
+            intervals: samples,
+            totals,
+        } = &mut *history;
         if let Some(last) = samples.back_mut() {
+            totals.ticks += 1;
+            totals.busy += busy;
             last.ticks += 1;
-            last.busy += Duration::from_nanos(busy);
+            last.busy += busy;
             if now.duration_since(last.start) < Duration::from_secs(1) {
                 return;
             }
@@ -78,15 +96,15 @@ impl RegionTimer {
     }
 
     fn reports(&self, now: Instant) -> [Option<RegionReport>; 2] {
-        let samples = self
-            .intervals
+        let history = self
+            .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         [15, 60].map(|seconds| {
             let mut ticks = 0;
             let mut busy = Duration::ZERO;
             let mut elapsed = Duration::ZERO;
-            for sample in samples.iter().rev() {
+            for sample in history.intervals.iter().rev() {
                 let age = now.duration_since(sample.start);
                 if age > Duration::from_secs(seconds) {
                     break;
@@ -163,11 +181,24 @@ impl RegionTimings {
             .get(&route)
             .map_or([None; 2], |timer| timer.reports(now))
     }
+
+    pub(crate) fn totals(&self, route: RegionRoute) -> Option<TickTotals> {
+        let snapshot = self.snapshot.load();
+        let timer = snapshot.routes.get(&route)?;
+        Some(
+            timer
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .totals,
+        )
+    }
 }
 
 #[derive(Default)]
 pub struct TickHistory {
     buckets: VecDeque<Sample>,
+    pub(crate) totals: TickTotals,
 }
 
 #[derive(Clone, Copy)]
@@ -182,6 +213,8 @@ struct Sample {
 
 impl TickHistory {
     pub(super) fn record(&mut self, start: i64, duration: i64) {
+        self.totals.ticks += 1;
+        self.totals.busy += Duration::from_nanos(duration.max(0) as u64);
         if self
             .buckets
             .back()

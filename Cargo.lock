@@ -3230,6 +3230,7 @@ dependencies = [
  "webrtc",
  "x25519-dalek",
  "xxhash-rust",
+ "zip",
 ]
 
 [[package]]

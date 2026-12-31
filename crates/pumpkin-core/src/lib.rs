@@ -599,6 +599,7 @@ impl PumpkinServer {
             .player_data_storage
             .save_all_players(&self.server)
         {
+            self.server.cancel_restart_on_save_error();
             error!("Error saving all players during shutdown: {e}");
         }
 
@@ -608,6 +609,7 @@ impl PumpkinServer {
             .save_all_players(&self.server.get_all_players())
             .await
         {
+            self.server.cancel_restart_on_save_error();
             error!("Error saving all players advancements during shutdown: {e}");
         }
 

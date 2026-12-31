@@ -2740,6 +2740,10 @@ pub trait Mob: EntityBase + Send + Sync {
         None
     }
 
+    fn inventory_slot(&self, _slot: usize) -> Option<ItemStack> {
+        None
+    }
+
     fn set_inventory_slot(&self, _slot: usize, _stack: ItemStack) -> bool {
         false
     }

@@ -211,6 +211,7 @@ pub(crate) use players::player_touch::pickup_area;
 mod player_tick;
 pub(crate) use player_tick::PacketRegions;
 pub mod scoreboard;
+pub(crate) mod waypoints;
 
 pub use environment::time::calculate_celestial_angle;
 pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, weather};
@@ -516,7 +517,12 @@ pub struct World {
     pub uuid: Uuid,
     /// The underlying level, responsible for chunk management and terrain generation.
     pub level: Arc<Level>,
+    /// Spawn, seed and pack metadata shared by the dimensions of one save.
+    pub save_info: Arc<ArcSwap<LevelData>>,
+    dimension_settings_writable: bool,
+    /// Gameplay settings for this dimension.
     pub level_info: Arc<ArcSwap<LevelData>>,
+    pub scheduled_functions: crate::server::scheduler::ScheduledFunctionQueue,
     pub(crate) metadata_save: Arc<std::sync::Mutex<()>>,
     /// Players in this world. Use [`Self::get_player_by_uuid`] to look up one player.
     pub players: ArcSwap<Vec<Arc<Player>>>,
@@ -762,6 +768,15 @@ impl World {
         });
 
         let dimension_folder = &folder.dim_folder;
+        let save_info = level_info;
+        let mut settings =
+            (dimension != Dimension::OVERWORLD).then(|| (**save_info.load()).clone());
+        let scheduled_functions =
+            info::load_dimension_settings(dimension_folder, settings.as_mut());
+        let level_info = settings.map_or_else(
+            || save_info.clone(),
+            |info| Arc::new(ArcSwap::from_pointee(info)),
+        );
         let dragon_fight = dragon_fight::DragonFight::for_dimension(&level, &dimension);
         let forced_chunks: FxHashSet<_> =
             read_forced_chunks(dimension_folder).into_iter().collect();
@@ -780,7 +795,10 @@ impl World {
             uuid: Uuid::new_v4(),
             entity_index: Arc::new(EntityIndex::new(level.regions().clone())),
             level,
+            save_info,
+            dimension_settings_writable: scheduled_functions.is_some(),
             level_info,
+            scheduled_functions: scheduled_functions.unwrap_or_default(),
             metadata_save: Arc::default(),
             players: ArcSwap::new(Arc::new(Vec::new())),
             players_in_credits: ArcSwap::new(Arc::new(Vec::new())),
@@ -1535,9 +1553,9 @@ impl World {
     }
 
     async fn save_for_shutdown(&self) -> Result<(), String> {
-        self.save_forced_chunks().await;
+        let tickets = self.save_forced_chunks().await;
         // A disabled fight has no state to flush. Preserve its unreadable file on unload.
-        self.write_dimension_data(true).await
+        tickets.and(self.write_dimension_data(true).await)
     }
 
     pub(crate) async fn close_storage(&self) -> Result<(), String> {
@@ -1556,11 +1574,9 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .save_all();
-        if let Err(e) = save_result {
-            error!("Failed to save POI: {e}");
-        }
-
-        self.level.close_storage().await
+        save_result
+            .map_err(|err| format!("Failed to save POI: {err}"))
+            .and(self.level.close_storage().await)
     }
 
     /// Vanilla `ServerLevel.isAllowedToEnterPortal`.
@@ -3047,7 +3063,7 @@ impl World {
         static DATA_DRIVEN_BLOCKS: std::sync::OnceLock<Vec<BlockProperty>> =
             std::sync::OnceLock::new();
 
-        let level_info = server.level_info.load();
+        let level_info = self.save_info.load();
         let (rain_level, lightning_level) = {
             let weather = self
                 .weather
@@ -3096,7 +3112,7 @@ impl World {
                 .gamemode
                 .into(),
             hardcore: base_config.hardcore,
-            difficulty: VarInt(level_info.difficulty as i32),
+            difficulty: VarInt(self.level_info.load().difficulty as i32),
             spawn_position: BlockPos::new(
                 level_info.spawn_x,
                 level_info.spawn_y,
@@ -3633,7 +3649,7 @@ impl World {
 
             (position, yaw, pitch)
         } else {
-            let info = &self.level_info.load();
+            let info = &self.save_info.load();
             let spawn_position = Vector2::new(info.spawn_x, info.spawn_z);
             let chunk_pos = Vector2::new(info.spawn_x >> 4, info.spawn_z >> 4);
             tokio::select! {
@@ -3794,7 +3810,7 @@ impl World {
         server.initialize_scoreboard(player);
 
         let (spawn_block_pos, yaw, pitch, spawn_dimension) = {
-            let level_info_lock = self.level_info.load();
+            let level_info_lock = self.save_info.load();
             (
                 BlockPos::new(
                     level_info_lock.spawn_x,
@@ -3936,6 +3952,7 @@ impl World {
     }
 
     pub fn send_world_info(&self, player: &Arc<Player>) {
+        player.send_difficulty_update();
         if let ClientPlatform::Java(client) = player.client.as_ref() {
             self.worldborder
                 .lock()
@@ -4039,7 +4056,7 @@ impl World {
 
         // Copy spawn info from default world level_info to avoid holding lock across await
         let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch) = {
-            let info = default_world.level_info.load();
+            let info = default_world.save_info.load();
             (
                 info.spawn_x,
                 info.spawn_y,
@@ -7959,22 +7976,19 @@ impl World {
         }
     }
 
-    async fn save_forced_chunks(&self) {
+    async fn save_forced_chunks(&self) -> Result<(), String> {
         let forced_chunks = self
             .forced_chunks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let folder = self.level.level_folder.dim_folder.clone();
-        match tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             pumpkin_world::world_info::data_files::write_forced_chunks(&folder, forced_chunks)
         })
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("Failed to save forced chunks: {error}"),
-            Err(error) => warn!("Failed to save forced chunks: {error}"),
-        }
+        .map_err(|err| format!("Failed to join forced chunk save task: {err}"))?
+        .map_err(|err| format!("Failed to save forced chunks: {err}"))
     }
 
     async fn snapshot_entities(
@@ -8105,9 +8119,23 @@ impl World {
         };
         let snapshot = self.snapshot_dragon_fight(save_all_entities).await;
         let folder = self.level.level_folder.dim_folder.clone();
+        let settings =
+            (!Arc::ptr_eq(&self.level_info, &self.save_info)).then(|| self.level_info.load_full());
+        let events = self
+            .dimension_settings_writable
+            .then(|| self.scheduled_functions.pack());
         tokio::task::spawn_blocking(move || {
             let raids = pumpkin_world::world_info::data_files::write_raids(&folder, &raids_data)
                 .map_err(|err| format!("Failed to save raids: {err}"));
+            let settings = events.map_or_else(
+                || {
+                    Err(
+                        "Dimension settings disabled because the save could not be loaded"
+                            .to_owned(),
+                    )
+                },
+                |events| info::save_dimension_settings(&folder, settings.as_deref(), events),
+            );
             if let Some(data) = snapshot? {
                 pumpkin_world::world_info::data_files::write_saved_data(
                     &folder,
@@ -8116,15 +8144,15 @@ impl World {
                 )
                 .map_err(|err| format!("Failed to save dragon fight: {err}"))?;
             }
-            raids
+            raids.and(settings)
         })
         .await
         .map_err(|err| format!("Dimension save task failed: {err}"))?
     }
 
     pub async fn save(&self) -> Result<(), String> {
-        self.save_forced_chunks().await;
-        let result = self.save_dimension_data(true).await;
+        let tickets = self.save_forced_chunks().await;
+        let result = tickets.and(self.save_dimension_data(true).await);
 
         let chunks: Vec<Vector2<i32>> = self
             .block_entities
@@ -8469,6 +8497,9 @@ impl ChunkSaveHook for World {
 
     fn before_world_save(&self) {
         if let Err(error) = self.save_scoreboard() {
+            if let Some(server) = self.server.upgrade() {
+                server.cancel_restart_on_save_error();
+            }
             warn!("Failed to save scoreboard: {error}");
         }
     }

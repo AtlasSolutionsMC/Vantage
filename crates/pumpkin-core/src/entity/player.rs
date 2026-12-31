@@ -863,6 +863,8 @@ pub struct Player {
     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
+    pub(crate) tracked_waypoints:
+        Mutex<std::collections::HashMap<Uuid, crate::world::waypoints::Tracked>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pub recipe_book: Mutex<recipe_book::PlayerRecipeBook>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
@@ -1232,6 +1234,7 @@ impl Player {
             compass_target: AtomicCell::new(None),
             respawn_location: AtomicCell::new(None),
             hidden_players: Mutex::new(std::collections::HashSet::new()),
+            tracked_waypoints: Mutex::default(),
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
@@ -1774,6 +1777,7 @@ impl Player {
     pub(crate) async fn save_on_disconnect(self: &Arc<Self>, server: &Arc<Server>) {
         let pending = std::mem::take(&mut *self.pending_kills.write().await);
         if let Err(error) = self.save_with_kills(server, pending).await {
+            server.cancel_restart_on_save_error();
             tracing::error!("Failed to save player on disconnect: {error}");
         }
     }
@@ -5756,7 +5760,7 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
     ) {
-        let level_info = new_world.level_info.load();
+        let level_info = new_world.save_info.load();
         let yaw = yaw.unwrap_or(level_info.spawn_yaw);
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);

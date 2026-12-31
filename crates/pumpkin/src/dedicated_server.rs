@@ -197,6 +197,13 @@ pub async fn run(options: DedicatedServerOptions) {
         tracing::error!("{error}");
         exit(1);
     });
+    let executable = std::env::current_exe().ok();
+    if executable.is_some() {
+        pumpkin_server
+            .server
+            .restart_requested
+            .get_or_init(Default::default);
+    }
     let plugin_wait_time = pumpkin_server.init_plugins().await;
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
@@ -255,7 +262,30 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
 
-    exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
+    let code = SERVER_EXIT_CODE.load(Ordering::Acquire);
+    if code == 0
+        && pumpkin_server
+            .server
+            .restart_requested
+            .get()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        && let Some(executable) = executable
+    {
+        // Release listener sockets and world handles before starting the replacement.
+        drop(pumpkin_server);
+        let mut command = std::process::Command::new(executable);
+        command.args(std::env::args_os().skip(1));
+        #[cfg(unix)]
+        let error = std::os::unix::process::CommandExt::exec(&mut command);
+        #[cfg(not(unix))]
+        let error = match command.spawn() {
+            Ok(_) => exit(0),
+            Err(error) => error,
+        };
+        tracing::error!("Failed to restart Vantage: {error}");
+        exit(1);
+    }
+    exit(code);
 }
 
 fn print_support_links_and_warning() {

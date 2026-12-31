@@ -12,7 +12,9 @@ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry
 use pumpkin_util::text::TextComponent;
 use rand::RngExt;
 
-use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+use crate::command::argument_builder::{
+    ArgumentBuilder, LiteralArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
+};
 use crate::command::argument_types::FromStringReader;
 use crate::command::argument_types::argument_type::{ArgumentType, JavaClientArgumentType};
 use crate::command::argument_types::client_parsed::ClientParsed;
@@ -163,7 +165,7 @@ fn build_context<'a>(
             depth: Cell::new(0),
         }),
         TargetType::Block => {
-            let pos = BlockPosArgumentType::get_block_pos(context, ARG_POS)?;
+            let pos = BlockPosArgumentType::get_loaded_block_pos(context, ARG_POS)?;
             Ok(ComputeContext {
                 source: context.source.as_ref(),
                 target_type: TargetType::Block,
@@ -1157,35 +1159,93 @@ impl SuggestionProvider for ContextFloatProviderSuggestionProvider {
     }
 }
 
-fn add_provider_nodes<B: ArgumentBuilder>(builder: B, target_type: TargetType) -> B {
+#[derive(Clone, Copy)]
+pub(super) enum NumberType {
+    Integer,
+    Float,
+}
+
+impl NumberType {
+    pub(super) fn tag(
+        self,
+        context: &CommandContext,
+        target: TargetType,
+    ) -> Result<NbtTag, CommandSyntaxError> {
+        let ctx = build_context(context, target)?;
+        Ok(match self {
+            Self::Integer => NbtTag::Int(
+                evaluate_int(ProviderArgumentType::get(context, ARG_INT_PROVIDER)?, &ctx)?.0 as i32,
+            ),
+            Self::Float => NbtTag::Float(
+                evaluate_float(
+                    ProviderArgumentType::get(context, ARG_FLOAT_PROVIDER)?,
+                    &ctx,
+                )?
+                .0 as f32,
+            ),
+        })
+    }
+
+    fn argument(self, target: TargetType) -> RequiredArgumentBuilder {
+        let context = target.context_key_set();
+        match self {
+            Self::Integer => argument(
+                ARG_INT_PROVIDER,
+                ClientParsed::new(
+                    ProviderArgumentType,
+                    JavaClientArgumentType::ContextIntProvider { context },
+                ),
+            )
+            .suggests(ContextIntProviderSuggestionProvider),
+            Self::Float => argument(
+                ARG_FLOAT_PROVIDER,
+                ClientParsed::new(
+                    ProviderArgumentType,
+                    JavaClientArgumentType::ContextFloatProvider { context },
+                ),
+            )
+            .suggests(ContextFloatProviderSuggestionProvider),
+        }
+    }
+}
+
+pub(super) fn contexts<B: ArgumentBuilder>(
+    builder: B,
+    provider: impl Fn(TargetType, NumberType, RequiredArgumentBuilder) -> RequiredArgumentBuilder,
+) -> B {
+    let nodes = |target| -> [LiteralArgumentBuilder; 2] {
+        [
+            ("integer", NumberType::Integer),
+            ("float", NumberType::Float),
+        ]
+        .map(|(name, ty)| literal(name).then(provider(target, ty, ty.argument(target))))
+    };
+    let [int, float] = nodes(TargetType::Default);
+    let [bi, bf] = nodes(TargetType::Block);
+    let [ei, ef] = nodes(TargetType::Entity);
     builder
+        .then(literal("default").then(int).then(float))
+        .then(literal("block").then(argument(ARG_POS, BlockPosArgumentType).then(bi).then(bf)))
         .then(
-            literal("integer").then(
-                argument(
-                    ARG_INT_PROVIDER,
-                    ClientParsed::new(
-                        ProviderArgumentType,
-                        JavaClientArgumentType::ContextIntProvider {
-                            context: target_type.context_key_set(),
-                        },
-                    ),
-                )
-                .suggests(ContextIntProviderSuggestionProvider)
-                .executes(ComputeIntegerExecutor { target_type }),
+            literal("entity").then(
+                argument(ARG_TARGET, EntityArgumentType::Entity)
+                    .then(ei)
+                    .then(ef),
             ),
         )
-        .then(
-            literal("float").then(
-                argument(
-                    ARG_FLOAT_PROVIDER,
-                    ClientParsed::new(
-                        ProviderArgumentType,
-                        JavaClientArgumentType::ContextFloatProvider {
-                            context: target_type.context_key_set(),
-                        },
-                    ),
-                )
-                .suggests(ContextFloatProviderSuggestionProvider)
+}
+
+pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
+    registry.register_permission_or_panic(Permission::new(
+        PERMISSION,
+        DESCRIPTION,
+        PermissionDefault::Op(PermissionLvl::Two),
+    ));
+    dispatcher.register(contexts(
+        command("compute", DESCRIPTION).requires(PERMISSION),
+        |target_type, ty, node| match ty {
+            NumberType::Integer => node.executes(ComputeIntegerExecutor { target_type }),
+            NumberType::Float => node
                 .executes(ComputeFloatExecutor {
                     target_type,
                     has_scale: false,
@@ -1207,33 +1267,8 @@ fn add_provider_nodes<B: ArgumentBuilder>(builder: B, target_type: TargetType) -
                         has_scale: true,
                     }),
                 ),
-            ),
-        )
-}
-
-pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
-    registry.register_permission_or_panic(Permission::new(
-        PERMISSION,
-        DESCRIPTION,
-        PermissionDefault::Op(PermissionLvl::Two),
+        },
     ));
-
-    let default_node = add_provider_nodes(literal("default"), TargetType::Default);
-    let block_arg = add_provider_nodes(argument(ARG_POS, BlockPosArgumentType), TargetType::Block);
-    let block_node = literal("block").then(block_arg);
-    let entity_arg = add_provider_nodes(
-        argument(ARG_TARGET, EntityArgumentType::Entity),
-        TargetType::Entity,
-    );
-    let entity_node = literal("entity").then(entity_arg);
-
-    dispatcher.register(
-        command("compute", DESCRIPTION)
-            .requires(PERMISSION)
-            .then(default_node)
-            .then(block_node)
-            .then(entity_node),
-    );
 }
 
 #[cfg(test)]

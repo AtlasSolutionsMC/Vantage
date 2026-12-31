@@ -548,6 +548,10 @@ impl Mob for PiglinEntity {
         }
     }
 
+    fn inventory_slot(&self, slot: usize) -> Option<ItemStack> {
+        self.get_slot(slot)
+    }
+
     fn set_inventory_slot(&self, slot: usize, stack: ItemStack) -> bool {
         self.set_slot(slot, stack)
     }

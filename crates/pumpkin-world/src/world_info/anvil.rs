@@ -331,6 +331,17 @@ fn level_data_to_nbt(info: &LevelData, data: &mut NbtCompound) {
     data.put_list("enabled_features", strings_to_nbt(&info.enabled_features));
     data.put_int("DataVersion", info.data_version);
 
+    put_difficulty(info, data);
+    data.put_long("LastPlayed", info.last_played);
+    data.put_string("LevelName", info.level_name.clone());
+
+    put_spawn(info, data);
+    put_version(info, data);
+    data.put_long("Time", info.time);
+    put_world_gen_settings_seed(data, info.world_gen_settings.seed);
+}
+
+fn put_difficulty(info: &LevelData, data: &mut NbtCompound) {
     // 26.2 difficulty_settings
     let mut diff_comp = data
         .get_compound("difficulty_settings")
@@ -349,10 +360,9 @@ fn level_data_to_nbt(info: &LevelData, data: &mut NbtCompound) {
 
     data.put_byte("Difficulty", info.difficulty as i8);
     data.put_bool("DifficultyLocked", info.difficulty_locked);
-    data.put_long("LastPlayed", info.last_played);
-    data.put_string("LevelName", info.level_name.clone());
+}
 
-    put_spawn(info, data);
+fn put_version(info: &LevelData, data: &mut NbtCompound) {
     data.put_compound("Version", world_version_to_nbt(&info.world_version));
     let mut history: Vec<_> = data
         .get_list("version_history")
@@ -367,8 +377,6 @@ fn level_data_to_nbt(info: &LevelData, data: &mut NbtCompound) {
     }
     data.put_list("version_history", history);
     data.put_int("version", info.level_version);
-    data.put_long("Time", info.time);
-    put_world_gen_settings_seed(data, info.world_gen_settings.seed);
 }
 
 fn put_spawn(info: &LevelData, data: &mut NbtCompound) {
@@ -571,6 +579,7 @@ impl AnvilLevelInfo {
                 level_data_to_nbt(info, data);
             } else {
                 put_spawn(info, data);
+                put_difficulty(info, data);
                 data.put_long("Time", info.time);
             }
         })?;
@@ -599,17 +608,22 @@ impl WorldInfoWriter for AnvilLevelInfo {
 
         // ── Write data/minecraft/*.dat files ─────────────────────────────────
 
-        // game_rules.dat
-        if let Err(e) = write_game_rules(level_folder, info, data_version) {
-            error!("Failed to write game_rules.dat: {e}");
-        }
-
-        // world_gen_settings.dat
-        if let Err(e) =
-            write_world_gen_settings(level_folder, &info.world_gen_settings, data_version)
-        {
-            error!("Failed to write world_gen_settings.dat: {e}");
-        }
+        // Try every independent file, but report a partial save to /save-all and /restart.
+        let mut first_error = None;
+        let mut record = |name: &str, result: Result<(), WorldInfoError>| {
+            if let Err(err) = result {
+                error!("Failed to write {name}: {err}");
+                first_error.get_or_insert(err);
+            }
+        };
+        record(
+            "game_rules.dat",
+            write_game_rules(level_folder, info, data_version),
+        );
+        record(
+            "world_gen_settings.dat",
+            write_world_gen_settings(level_folder, &info.world_gen_settings, data_version),
+        );
 
         // world_clocks.dat – persist the overworld day_time; preserve other
         let mut clocks = read_world_clocks(level_folder);
@@ -622,48 +636,44 @@ impl WorldInfoWriter for AnvilLevelInfo {
                 total_ticks: info.day_time,
             });
 
-        if let Err(e) = write_world_clocks(level_folder, &clocks) {
-            error!("Failed to write world_clocks.dat: {e}");
-        }
+        record(
+            "world_clocks.dat",
+            write_world_clocks(level_folder, &clocks),
+        );
 
         // weather.dat
         let mut weather = read_weather(level_folder);
         weather.clear_weather_time = info.clear_weather_time;
         weather.data_version = data_version;
-        if let Err(e) = write_weather(level_folder, &weather) {
-            error!("Failed to write weather.dat: {e}");
-        }
+        record("weather.dat", write_weather(level_folder, &weather));
 
         // wandering_trader.dat
         let mut wandering_trader = read_wandering_trader(level_folder);
         wandering_trader.spawn_delay = info.wandering_trader_spawn_delay;
         wandering_trader.spawn_chance = info.wandering_trader_spawn_chance;
         wandering_trader.data_version = data_version;
-        if let Err(e) = write_wandering_trader(level_folder, &wandering_trader) {
-            error!("Failed to write wandering_trader.dat: {e}");
-        }
+        record(
+            "wandering_trader.dat",
+            write_wandering_trader(level_folder, &wandering_trader),
+        );
+        record(
+            "custom_boss_events.dat",
+            write_custom_boss_events_stub(level_folder, data_version),
+        );
+        record(
+            "scheduled_events.dat",
+            write_scheduled_events_stub(level_folder, data_version),
+        );
+        record(
+            "random_sequences.dat",
+            write_random_sequences_stub(level_folder, data_version),
+        );
+        record(
+            "stopwatches.dat",
+            write_stopwatches_stub(level_folder, data_version),
+        );
 
-        // custom_boss_events.dat
-        if let Err(e) = write_custom_boss_events_stub(level_folder, data_version) {
-            error!("Failed to write custom_boss_events.dat: {e}");
-        }
-
-        // scheduled_events.dat
-        if let Err(e) = write_scheduled_events_stub(level_folder, data_version) {
-            error!("Failed to write scheduled_events.dat: {e}");
-        }
-
-        // random_sequences.dat
-        if let Err(e) = write_random_sequences_stub(level_folder, data_version) {
-            error!("Failed to write random_sequences.dat: {e}");
-        }
-
-        // stopwatches.dat
-        if let Err(e) = write_stopwatches_stub(level_folder, data_version) {
-            error!("Failed to write stopwatches.dat: {e}");
-        }
-
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -933,6 +943,18 @@ mod test {
         let error = AnvilLevelInfo.read_world_info(temp_dir.path()).unwrap_err();
 
         assert!(matches!(error, WorldInfoError::InfoNotFound));
+    }
+
+    #[test]
+    fn partial_metadata_save_reports_failure_and_still_writes_other_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = TempDir::new()?;
+        let data = minecraft_data_dir(folder.path());
+        fs::create_dir_all(data.join("game_rules.dat"))?;
+        let result = AnvilLevelInfo.write_world_info(&LevelData::default(Seed(42)), folder.path());
+        assert!(matches!(result, Err(WorldInfoError::IoError(_))));
+        assert!(data.join("world_clocks.dat").is_file());
+        Ok(())
     }
 
     #[test]

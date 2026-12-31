@@ -23,7 +23,7 @@ pub fn load_test_functions<S: std::hash::BuildHasher>(
     functions.len() - before
 }
 
-const MAX_COMMAND_LENGTH: usize = 2_000_000;
+pub(super) const MAX_COMMAND_LENGTH: usize = 2_000_000;
 
 fn parse_function_content(content: &str) -> Result<Vec<String>, String> {
     let mut commands = Vec::new();
@@ -65,6 +65,9 @@ fn parse_function_content(content: &str) -> Result<Vec<String>, String> {
             // command. Skipping comments earlier would split these cases incorrectly.
             if command.is_empty() || command.starts_with('#') {
                 continue;
+            }
+            if let Some(template) = command.strip_prefix('$') {
+                super::function_macros::validate(template).map_err(str::to_owned)?;
             }
             commands.push(command);
         }
@@ -136,6 +139,14 @@ fn load_functions_recursive<S: std::hash::BuildHasher>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_macros_reject_the_whole_function() {
+        for invalid in ["$say nothing", "$say $(arg", "$say $(bad-name)"] {
+            assert!(super::parse_function_content(&format!("say before\n{invalid}")).is_err());
+        }
+        assert!(super::parse_function_content("$say $(arg_1) $(arg_1)\nsay $literal").is_ok());
+    }
+
     #[test]
     fn parse_mcfunction_content() {
         let content = "# This is a comment\nsay Hello world\n/give @p diamond 1\n\n# Another comment\ngive @p stick 5\n";

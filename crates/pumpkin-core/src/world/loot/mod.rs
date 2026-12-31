@@ -15,7 +15,9 @@ pub use pumpkin_util::loot_table::{
 use pumpkin_util::random::{RandomImpl, xoroshiro128::Xoroshiro};
 
 mod generation;
+pub(crate) use generation::modify_item;
 mod predicates;
+pub(crate) use predicates::item_matches;
 
 #[derive(Default, Clone)]
 pub struct LootContextParameters<'a> {
@@ -137,7 +139,7 @@ fn weather_matches(
     })
 }
 
-fn check_dynamic_condition(
+pub(crate) fn check_dynamic_condition(
     cond: &DynamicLootCondition,
     has_silk_touch: bool,
     has_shears: bool,

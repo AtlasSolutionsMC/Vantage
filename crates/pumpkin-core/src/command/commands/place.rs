@@ -12,10 +12,17 @@ use pumpkin_util::text::TextComponent;
 use pumpkin_world::generation::proto_chunk::ProtoChunk;
 use pumpkin_world::world::{BlockAccessor, WorldPortalExt};
 
+use crate::block::entities::structure_block::{
+    StructurePlacementSettings, mirror_from_name, place_structure_template_in_world,
+    rotation_from_name,
+};
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::argument_type::JavaClientArgumentType;
+use crate::command::argument_types::client_parsed::ClientParsed;
 use crate::command::argument_types::coordinates::block_pos::BlockPosArgumentType;
+use crate::command::argument_types::coordinates::block_pos::NOT_LOADED_ERROR_TYPE;
 use crate::command::argument_types::core::integer::IntegerArgumentType;
+use crate::command::argument_types::core::{float::FloatArgumentType, string::StringArgumentType};
 use crate::command::argument_types::identifier::IdentifierArgumentType;
 use crate::command::argument_types::registry_id::RegistryIdArgumentType;
 use crate::command::argument_types::template::TemplateNameArgumentType;
@@ -128,21 +135,17 @@ impl WorldPortalExt for CommandBlockRegistry {
     }
 }
 
-struct PlaceTemplateExecutor;
+struct PlaceTemplateExecutor(bool);
 
 impl CommandExecutor for PlaceTemplateExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let template_name = context.get_argument::<String>("template")?.clone();
 
-        let block_pos = BlockPosArgumentType::get_block_pos(context, "pos").unwrap_or_else(|_| {
-            let p = context.source.position;
-            BlockPos::new(p.x as i32, p.y as i32, p.z as i32)
-        });
-
-        let template_name = template_name
-            .strip_prefix("minecraft:")
-            .unwrap_or(&template_name)
-            .to_string();
+        let block_pos = if context.arguments.contains_key("pos") {
+            BlockPosArgumentType::get_loaded_block_pos(context, "pos")?
+        } else {
+            BlockPos::floored_v(context.source.position)
+        };
         let Some(template) =
             pumpkin_world::generation::structure::template::get_template(&template_name)
         else {
@@ -151,24 +154,46 @@ impl CommandExecutor for PlaceTemplateExecutor {
             );
         };
 
-        let mut placer = WorldBlockPlacer::new(context.world());
-        pumpkin_world::generation::structure::template::place_template(
-            &mut placer,
-            &template,
-            block_pos.0,
-            (0, 0),
-            Rotation::None,
-            false,
-            false,
-            &[],
-            None,
+        const FAILED: CommandErrorType<0> = CommandErrorType::new(
+            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
+            translation::java::COMMANDS_PLACE_TEMPLATE_FAILED,
         );
-
-        placer.finalize();
-        context
-            .world()
-            .queue_block_updates(&placer.changed_positions);
-        context.world().flush_block_updates();
+        let mut settings = StructurePlacementSettings {
+            strict: self.0,
+            ..Default::default()
+        };
+        if context.arguments.contains_key("rotation") {
+            let value = StringArgumentType::get(context, "rotation")?;
+            settings.rotation = rotation_from_name(value);
+            if settings.rotation == Rotation::None && value != "none" {
+                return Err(FAILED.create_without_context());
+            }
+        }
+        if context.arguments.contains_key("mirror") {
+            let value = StringArgumentType::get(context, "mirror")?;
+            settings.mirror = mirror_from_name(value);
+            if settings.mirror == Mirror::None && value != "none" {
+                return Err(FAILED.create_without_context());
+            }
+        }
+        if context.arguments.contains_key("integrity") {
+            settings.integrity = FloatArgumentType::get(context, "integrity")?;
+        }
+        if context.arguments.contains_key("seed") {
+            settings.seed = i64::from(IntegerArgumentType::get(context, "seed")?);
+        }
+        let pos = block_pos.0;
+        if !context.world().has_chunks_at(
+            pos.x,
+            pos.z,
+            pos.x.saturating_add(template.size.x),
+            pos.z.saturating_add(template.size.z),
+        ) {
+            return Err(NOT_LOADED_ERROR_TYPE.create_without_context());
+        }
+        if !place_structure_template_in_world(context.world(), &template, block_pos, &settings) {
+            return Err(FAILED.create_without_context());
+        }
 
         context.source.send_feedback(
             pumpkin_macros::translate_cross!(
@@ -721,9 +746,43 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             .then(
                 literal("template").then(
                     argument("template", TemplateNameArgumentType)
-                        .executes(PlaceTemplateExecutor)
+                        .executes(PlaceTemplateExecutor(false))
                         .then(
-                            argument("pos", BlockPosArgumentType).executes(PlaceTemplateExecutor),
+                            argument("pos", BlockPosArgumentType)
+                                .executes(PlaceTemplateExecutor(false))
+                                .then(
+                                    argument(
+                                        "rotation",
+                                        ClientParsed::new(
+                                            StringArgumentType::SingleWord,
+                                            JavaClientArgumentType::TemplateRotation,
+                                        ),
+                                    )
+                                    .executes(PlaceTemplateExecutor(false))
+                                    .then(
+                                        argument(
+                                            "mirror",
+                                            ClientParsed::new(
+                                                StringArgumentType::SingleWord,
+                                                JavaClientArgumentType::TemplateMirror,
+                                            ),
+                                        )
+                                        .executes(PlaceTemplateExecutor(false))
+                                        .then(
+                                            argument("integrity", FloatArgumentType::new(0.0, 1.0))
+                                                .executes(PlaceTemplateExecutor(false))
+                                                .then(
+                                                    argument("seed", IntegerArgumentType::any())
+                                                        .executes(PlaceTemplateExecutor(false))
+                                                        .then(
+                                                            literal("strict").executes(
+                                                                PlaceTemplateExecutor(true),
+                                                            ),
+                                                        ),
+                                                ),
+                                        ),
+                                    ),
+                                ),
                         ),
                 ),
             )
