@@ -732,7 +732,8 @@ fn should_generate_frequency(
 ) -> bool {
     match method {
         FrequencyReductionMethod::Default => {
-            let region_seed = get_large_feature_with_salt(seed, chunk_x, chunk_z, salt as i32);
+            // Unlike the legacy reducers, Java passes the salt as the first coordinate.
+            let region_seed = get_large_feature_with_salt(seed, salt as i32, chunk_x, chunk_z);
             let mut random = LegacyRand::from_seed(region_seed);
             random.next_f32() < frequency
         }
@@ -914,6 +915,17 @@ mod tests {
         let (x, z) = get_start_chunk_random_spread(&random, 123, 1, 1, 14357620);
         assert_eq!(x, 5);
         assert_eq!(z, 4);
+    }
+
+    #[test]
+    fn default_frequency_uses_the_placement_salt_before_the_chunk_coordinates() {
+        // Java 26.4.1, AbstractSpreadingStructurePlacement.applyAdditionalChunkRestrictions.
+        assert!(apply_frequency_reduction(
+            None, 4426, -20, -20, 1_234_567, 0.5
+        ));
+        assert!(!apply_frequency_reduction(
+            None, 4426, -19, -18, 1_234_567, 0.5
+        ));
     }
 
     #[test]

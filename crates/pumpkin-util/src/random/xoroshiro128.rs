@@ -62,7 +62,8 @@ impl Xoroshiro {
     ///
     /// # Returns
     /// A new `Xoroshiro` instance.
-    const fn new(lo: u64, hi: u64) -> Self {
+    #[must_use]
+    pub const fn new(lo: u64, hi: u64) -> Self {
         let (lo, hi) = if (lo | hi) == 0 {
             (0x9E3779B97F4A7C15, 0x6A09E667F3BCC909)
         } else {
@@ -73,6 +74,12 @@ impl Xoroshiro {
             hi,
             internal_next_gaussian: None,
         }
+    }
+
+    /// The two state words saved by Minecraft's random sequence codec.
+    #[must_use]
+    pub const fn state(&self) -> [u64; 2] {
+        [self.lo, self.hi]
     }
 
     /// Mixes a 64-bit seed into two 64-bit state words.

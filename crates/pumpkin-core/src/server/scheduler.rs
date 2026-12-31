@@ -1,20 +1,69 @@
-use crate::server::Server;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+use pumpkin_util::identifier::Identifier;
+use pumpkin_world::world_info::{
+    WorldInfoError,
+    data_files::{read_overworld_saved_data, write_saved_data},
+};
+
+use crate::command::CommandSender;
+use crate::server::Server;
+
+const SCHEDULED_EVENTS_FILE: &str = "scheduled_events.dat";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledFunctionEvent {
     pub id: String,
-    pub trigger_tick: u64,
+    pub trigger_tick: i64,
     pub function_name: String,
     pub is_tag: bool,
 }
 
+impl ScheduledFunctionEvent {
+    fn from_nbt(tag: &NbtTag) -> Option<Self> {
+        let event = tag.extract_compound()?;
+        let callback = event.get_compound("callback")?;
+        let is_tag = match callback.get_string("type")? {
+            "minecraft:function" | "function" => false,
+            "minecraft:function_tag" | "function_tag" => true,
+            _ => return None,
+        };
+        let function_name = Identifier::parse(callback.get_string("id")?)
+            .ok()?
+            .to_string();
+        Some(Self {
+            id: event.get_string("id")?.to_owned(),
+            trigger_tick: event.get_numeric_long("trigger_time")?,
+            function_name,
+            is_tag,
+        })
+    }
+
+    fn to_nbt(&self) -> NbtTag {
+        let mut callback = NbtCompound::new();
+        let kind = if self.is_tag {
+            "minecraft:function_tag"
+        } else {
+            "minecraft:function"
+        };
+        callback.put_string("type", kind.to_owned());
+        callback.put_string("id", self.function_name.clone());
+        let mut event = NbtCompound::new();
+        event.put_string("id", self.id.clone());
+        event.put_long("trigger_time", self.trigger_tick);
+        event.put_compound("callback", callback);
+        NbtTag::Compound(event)
+    }
+}
+
+type Events = BTreeMap<i64, VecDeque<ScheduledFunctionEvent>>;
+
 #[derive(Default)]
 pub struct ScheduledFunctionQueue {
-    // A tick preserves insertion order and contains at most one event per ID.
-    queue: Mutex<BTreeMap<u64, VecDeque<ScheduledFunctionEvent>>>,
+    queue: Mutex<Events>,
 }
 
 impl ScheduledFunctionQueue {
@@ -25,10 +74,43 @@ impl ScheduledFunctionQueue {
         }
     }
 
+    pub(super) fn load(folder: &Path) -> Result<Self, WorldInfoError> {
+        let queue = Self::new();
+        if let Some(data) = read_overworld_saved_data(folder, SCHEDULED_EVENTS_FILE)? {
+            let invalid =
+                || WorldInfoError::DeserializationError("Invalid scheduled_events.dat".into());
+            for tag in data.get_list("events").ok_or_else(invalid)? {
+                let event = ScheduledFunctionEvent::from_nbt(tag).ok_or_else(invalid)?;
+                queue.schedule(
+                    event.id,
+                    event.trigger_tick,
+                    event.function_name,
+                    event.is_tag,
+                    false,
+                );
+            }
+        }
+        Ok(queue)
+    }
+
+    pub(super) fn save(&self, folder: &Path) -> Result<(), WorldInfoError> {
+        let events = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flatten()
+            .map(ScheduledFunctionEvent::to_nbt)
+            .collect();
+        let mut data = NbtCompound::new();
+        data.put_list("events", events);
+        write_saved_data(folder, SCHEDULED_EVENTS_FILE, data)
+    }
+
     pub fn schedule(
         &self,
         id: String,
-        trigger_tick: u64,
+        trigger_tick: i64,
         function_name: String,
         is_tag: bool,
         replace: bool,
@@ -41,26 +123,17 @@ impl ScheduledFunctionQueue {
             Self::remove_id(&mut queue, &id);
         }
         let events = queue.entry(trigger_tick).or_default();
-        if events.iter().any(|event| event.id == id) {
-            return;
+        if !events.iter().any(|event| event.id == id) {
+            events.push_back(ScheduledFunctionEvent {
+                id,
+                trigger_tick,
+                function_name,
+                is_tag,
+            });
         }
-        events.push_back(ScheduledFunctionEvent {
-            id,
-            trigger_tick,
-            function_name,
-            is_tag,
-        });
     }
 
-    pub fn remove(&self, id: &str) -> usize {
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::remove_id(&mut queue, id)
-    }
-
-    fn remove_id(queue: &mut BTreeMap<u64, VecDeque<ScheduledFunctionEvent>>, id: &str) -> usize {
+    fn remove_id(queue: &mut Events, id: &str) -> usize {
         let mut count = 0;
         queue.retain(|_, events| {
             let before = events.len();
@@ -71,42 +144,60 @@ impl ScheduledFunctionQueue {
         count
     }
 
-    #[must_use]
-    pub fn get_event_ids(&self) -> Vec<String> {
-        let queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ids: Vec<String> = queue.values().flatten().map(|e| e.id.clone()).collect();
-        drop(queue);
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
-    fn pop_due(&self, current_tick: u64) -> Option<ScheduledFunctionEvent> {
+    pub fn remove(&self, id: &str) -> usize {
         let mut queue = self
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut entry = queue.first_entry()?;
-        if *entry.key() > current_tick {
+        Self::remove_id(&mut queue, id)
+    }
+
+    #[must_use]
+    pub fn get_event_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .flatten()
+            .map(|event| event.id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn pop_due(&self, current_tick: i64) -> Option<ScheduledFunctionEvent> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut first = queue.first_entry()?;
+        if *first.key() > current_tick {
             return None;
         }
-        let event = entry.get_mut().pop_front();
-        if entry.get().is_empty() {
-            entry.remove();
+        let event = first.get_mut().pop_front();
+        if first.get().is_empty() {
+            first.remove();
         }
         event
     }
 
-    pub fn tick(&self, server: &Arc<Server>, current_tick: u64) {
-        // A callback can cancel or replace the next event at this very tick.
+    pub fn tick(&self, server: &Arc<Server>, current_tick: i64) {
+        // A callback can cancel another event due on the same tick.
         while let Some(event) = self.pop_due(current_tick) {
-            let _ = crate::data::datapack::DatapackManager::execute_function_from_console(
-                server,
-                &event.function_name,
-            );
+            let source = CommandSender::Console
+                .into_source(server)
+                .with_output(CommandSender::Dummy)
+                .with_silent();
+            let name = if event.is_tag {
+                format!("#{}", event.function_name)
+            } else {
+                event.function_name
+            };
+            let _ = server
+                .datapack_manager
+                .execute_function(server, &source, &name);
         }
     }
 }
@@ -116,21 +207,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn append_deduplicates_only_identical_times_and_replace_preserves_other_ids() {
+    fn reloading_keeps_fifo_order_and_cancellation_between_callbacks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
         let queue = ScheduledFunctionQueue::new();
-        let add = |name: &str, time, replace| {
-            queue.schedule(name.into(), time, name.into(), false, replace)
-        };
-        add("first", 2, false);
-        add("second", 2, false);
-        add("first", 2, false);
-        add("first", 3, false);
-        assert_eq!(queue.remove("first"), 2);
-        add("first", 1, false);
-        add("first", 2, true);
-        assert!(queue.pop_due(1).is_none());
-        assert_eq!(queue.pop_due(2).unwrap().id, "second");
-        assert_eq!(queue.remove("first"), 1);
-        assert!(queue.pop_due(2).is_none());
+        for id in ["#test:first", "test:second", "test:third", "#test:first"] {
+            queue.schedule(
+                id.into(),
+                12,
+                id.trim_start_matches('#').into(),
+                id.starts_with('#'),
+                false,
+            );
+        }
+        queue.schedule("test:second".into(), 18, "test:second".into(), false, false);
+        queue.save(dir.path())?;
+        let loaded = ScheduledFunctionQueue::load(dir.path())?;
+        assert!(loaded.pop_due(11).is_none());
+        let first = loaded.pop_due(12).ok_or("no first event")?;
+        assert!(first.is_tag);
+        assert_eq!(first.function_name, "test:first");
+        assert_eq!(loaded.remove("test:second"), 2);
+        assert_eq!(loaded.pop_due(12).ok_or("no third event")?.id, "test:third");
+        assert!(loaded.pop_due(18).is_none());
+        Ok(())
     }
 }

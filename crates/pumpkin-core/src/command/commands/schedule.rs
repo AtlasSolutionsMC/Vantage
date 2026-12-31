@@ -76,7 +76,7 @@ fn execute_schedule(context: &CommandContext, replace: bool) -> Result<i32, Comm
 
     server.scheduled_functions.schedule(
         function_name.to_owned(),
-        tick_time.max(0) as u64,
+        tick_time.max(0),
         function_name.to_owned(),
         is_tag,
         replace,

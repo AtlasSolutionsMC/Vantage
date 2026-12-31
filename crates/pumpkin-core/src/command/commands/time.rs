@@ -1,11 +1,16 @@
+use crate::command::errors::{
+    command_syntax_error::CommandSyntaxError, error_types::CommandErrorType,
+};
+use crate::world::World;
 use pumpkin_data::translation;
+use pumpkin_nbt::{Nbt, compound::NbtCompound, deserializer::NbtReadHelperJava};
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
+use std::sync::Arc;
 
 use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
 use crate::command::argument_types::core::float::FloatArgumentType;
-use crate::command::argument_types::identifier::IdentifierArgumentType;
 use crate::command::argument_types::registry_id::RegistryIdArgumentType;
 use crate::command::argument_types::time::TimeArgumentType;
 use crate::command::context::command_context::CommandContext;
@@ -16,8 +21,61 @@ use pumpkin_util::identifier::Identifier;
 const DESCRIPTION: &str = "Query or modify the world time and clocks.";
 const PERMISSION: &str = "minecraft:command.time";
 
-const DEFAULT_CLOCK: &str = "minecraft:overworld";
-const DAY_TIMELINE: &str = "minecraft:day";
+fn entry(context: &CommandContext, registry: &str, name: &str) -> Option<NbtCompound> {
+    let bytes = context
+        .server()
+        .datapack_manager
+        .get_dynamic_registry_entry_data(registry, name)?;
+    let mut cursor = std::io::Cursor::new(bytes.as_ref());
+    let mut reader = NbtReadHelperJava::new(&mut cursor);
+    Some(Nbt::read_unnamed(&mut reader).ok()?.root_tag)
+}
+
+fn unknown_resource(id: &str, registry: &'static str) -> CommandSyntaxError {
+    const KEY: &str = translation::java::ARGUMENT_RESOURCE_NOT_FOUND;
+    const { CommandErrorType::<2>::new(KEY, KEY) }.create_without_context(
+        TextComponent::text(id.to_owned()),
+        TextComponent::text(registry),
+    )
+}
+
+fn resolve_clock(
+    context: &CommandContext,
+    explicit: bool,
+) -> Result<(String, Arc<World>), CommandSyntaxError> {
+    let current = context.source.world();
+    let default = |world: &World| {
+        let data = entry(
+            context,
+            "minecraft:dimension_type",
+            world.dimension.minecraft_name,
+        )?;
+        Identifier::parse(data.get_string("default_clock")?)
+            .ok()
+            .map(|id| id.to_string())
+    };
+    if !explicit {
+        const KEY: &str = translation::java::COMMANDS_TIME_NO_DEFAULT_CLOCK;
+        let name = default(current).ok_or_else(|| {
+            const { CommandErrorType::<1>::new(KEY, KEY) }
+                .create_without_context(TextComponent::text(current.dimension.minecraft_name))
+        })?;
+        return Ok((name, current.clone()));
+    }
+    let id = RegistryIdArgumentType::get(context, "clock")?.to_string();
+    if default(current).as_ref() == Some(&id) {
+        return Ok((id, current.clone()));
+    }
+    let owner = context
+        .server()
+        .worlds
+        .load()
+        .iter()
+        .find(|world| default(world).as_ref() == Some(&id))
+        .cloned()
+        .ok_or_else(|| unknown_resource(&id, "minecraft:world_clock"))?;
+    Ok((id, owner))
+}
 
 #[derive(Clone, Copy)]
 enum PresetTime {
@@ -51,8 +109,7 @@ enum Action {
 enum QueryMode {
     Time,
     GameTime,
-    DayTime,
-    Day,
+    Timeline { repetition: bool },
 }
 
 const fn wrap_time(ticks: i64) -> i32 {
@@ -62,8 +119,9 @@ const fn wrap_time(ticks: i64) -> i32 {
 /// The Java 26.3 client no longer has `commands.time.query`, so Java gets the text vanilla
 /// prints for `/time query minecraft:day` (and `... repetitions`). Bedrock keeps its own
 /// one-argument keys.
-fn day_timeline_feedback(
+fn timeline_feedback(
     context: &CommandContext,
+    timeline: String,
     java_key: &'static str,
     bedrock_key: &'static str,
     value: i64,
@@ -81,7 +139,7 @@ fn day_timeline_feedback(
         TextComponent::translate_cross(
             java_key,
             bedrock_key,
-            [TextComponent::text(DAY_TIMELINE), value],
+            [TextComponent::text(timeline), value],
         )
     }
 }
@@ -93,14 +151,19 @@ struct QueryExecutor {
 
 impl CommandExecutor for QueryExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let clock_name = if self.has_clock {
-            IdentifierArgumentType::get(context, "clock")
-                .map_or_else(|_| DEFAULT_CLOCK.to_string(), |id| id.to_string())
-        } else {
-            DEFAULT_CLOCK.to_string()
-        };
-
-        let world = context.source.world();
+        if matches!(self.mode, QueryMode::GameTime) {
+            let game_time = context.source.world().get_world_age();
+            context.source.send_feedback(
+                pumpkin_macros::translate_cross!(
+                    translation::java::COMMANDS_TIME_QUERY_GAMETIME,
+                    translation::bedrock::COMMANDS_TIME_QUERY_GAMETIME,
+                    TextComponent::text(game_time.to_string())
+                ),
+                false,
+            );
+            return Ok(wrap_time(game_time));
+        }
+        let (clock_name, world) = resolve_clock(context, self.has_clock)?;
         let level_time = world
             .level_time
             .lock()
@@ -108,18 +171,7 @@ impl CommandExecutor for QueryExecutor {
             .clone();
 
         match self.mode {
-            QueryMode::GameTime => {
-                let game_time = level_time.query_gametime();
-                context.source.send_feedback(
-                    pumpkin_macros::translate_cross!(
-                        translation::java::COMMANDS_TIME_QUERY_GAMETIME,
-                        translation::bedrock::COMMANDS_TIME_QUERY_GAMETIME,
-                        TextComponent::text(game_time.to_string())
-                    ),
-                    false,
-                );
-                Ok(wrap_time(game_time))
-            }
+            QueryMode::GameTime => unreachable!(),
             QueryMode::Time => {
                 let total_ticks = level_time.time_of_day;
                 context.source.send_feedback(
@@ -133,31 +185,42 @@ impl CommandExecutor for QueryExecutor {
                 );
                 Ok(wrap_time(total_ticks))
             }
-            QueryMode::DayTime => {
-                let curr_time = level_time.query_daytime();
-                context.source.send_feedback(
-                    day_timeline_feedback(
-                        context,
-                        translation::java::COMMANDS_TIME_QUERY_TIMELINE,
-                        translation::bedrock::COMMANDS_TIME_QUERY_DAYTIME,
-                        curr_time,
-                    ),
-                    false,
-                );
-                Ok(wrap_time(curr_time))
-            }
-            QueryMode::Day => {
-                let curr_time = level_time.query_day();
-                context.source.send_feedback(
-                    day_timeline_feedback(
-                        context,
+            QueryMode::Timeline { repetition } => {
+                let name = RegistryIdArgumentType::get(context, "timeline")?.to_string();
+                let data = entry(context, "minecraft:timeline", &name)
+                    .ok_or_else(|| unknown_resource(&name, "minecraft:timeline"))?;
+                if data
+                    .get_string("clock")
+                    .and_then(|s| Identifier::parse(s).ok())
+                    .is_none_or(|clock| clock.to_string() != clock_name)
+                {
+                    const KEY: &str = translation::java::COMMANDS_TIME_WRONG_TIMELINE_FOR_CLOCK;
+                    return Err(const { CommandErrorType::<2>::new(KEY, KEY) }
+                        .create_without_context(
+                            TextComponent::text(name),
+                            TextComponent::text(clock_name),
+                        ));
+                }
+                let ticks = level_time.time_of_day;
+                let period = data.get_numeric_long("period_ticks").filter(|p| *p > 0);
+                let (value, java, bedrock) = if repetition {
+                    (
+                        period.map_or(0, |p| i64::from((ticks / p) as i32)),
                         translation::java::COMMANDS_TIME_QUERY_TIMELINE_REPETITIONS,
                         translation::bedrock::COMMANDS_TIME_QUERY_DAY,
-                        curr_time,
-                    ),
+                    )
+                } else {
+                    (
+                        period.map_or(ticks, |p| ticks % p),
+                        translation::java::COMMANDS_TIME_QUERY_TIMELINE,
+                        translation::bedrock::COMMANDS_TIME_QUERY_DAYTIME,
+                    )
+                };
+                context.source.send_feedback(
+                    timeline_feedback(context, name, java, bedrock, value),
                     false,
                 );
-                Ok(curr_time as i32)
+                Ok(wrap_time(value))
             }
         }
     }
@@ -171,14 +234,7 @@ struct ActionExecutor {
 impl CommandExecutor for ActionExecutor {
     #[allow(clippy::too_many_lines)]
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let clock_name = if self.has_clock {
-            IdentifierArgumentType::get(context, "clock")
-                .map_or_else(|_| DEFAULT_CLOCK.to_string(), |id| id.to_string())
-        } else {
-            DEFAULT_CLOCK.to_string()
-        };
-
-        let world = context.source.world();
+        let (clock_name, world) = resolve_clock(context, self.has_clock)?;
 
         match self.action {
             Action::Set(preset) => {
@@ -322,18 +378,28 @@ macro_rules! build_branches {
                 mode: QueryMode::Time,
                 has_clock: $has_clock,
             }))
-            .then(literal("gametime").executes(QueryExecutor {
+            .then(
+                argument(
+                    "timeline",
+                    RegistryIdArgumentType::resource(Identifier::vanilla_static("timeline")),
+                )
+                .executes(QueryExecutor {
+                    mode: QueryMode::Timeline { repetition: false },
+                    has_clock: $has_clock,
+                })
+                .then(literal("repetition").executes(QueryExecutor {
+                    mode: QueryMode::Timeline { repetition: true },
+                    has_clock: $has_clock,
+                })),
+            );
+        let query_node = if $has_clock {
+            query_node
+        } else {
+            query_node.then(literal("gametime").executes(QueryExecutor {
                 mode: QueryMode::GameTime,
-                has_clock: $has_clock,
+                has_clock: false,
             }))
-            .then(literal("daytime").executes(QueryExecutor {
-                mode: QueryMode::DayTime,
-                has_clock: $has_clock,
-            }))
-            .then(literal("day").executes(QueryExecutor {
-                mode: QueryMode::Day,
-                has_clock: $has_clock,
-            }));
+        };
 
         $builder
             .then(set_node)
@@ -364,4 +430,45 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         .then(of_clock_node);
 
     dispatcher.register(time_cmd);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::command::CommandSender;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeline_queries_return_ticks_or_completed_periods()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let source = CommandSender::Console.into_source(&server).with_silent();
+        let dispatcher = server.command_dispatcher.load();
+        for (command, expected) in [
+            ("time set 49000", 49000),
+            ("time query day", 1000),
+            ("time query day repetition", 2),
+            ("time of minecraft:overworld query minecraft:day", 1000),
+            ("time query moon", 49000),
+            ("time query early_game repetition", 0),
+            ("time query villager_schedule repetition", 2),
+        ] {
+            assert_eq!(
+                dispatcher.execute_input(command, &source).unwrap(),
+                expected,
+                "{command}"
+            );
+        }
+        assert!(
+            dispatcher
+                .execute_input("time query missing", &source)
+                .is_err()
+        );
+        assert!(
+            dispatcher
+                .execute_input("time of missing set 1", &source)
+                .is_err()
+        );
+        server.shutdown().await;
+        Ok(())
+    }
 }

@@ -1107,7 +1107,7 @@ impl Mob for SulfurCubeEntity {
     }
 
     fn is_invulnerable_to_piercing_weapon(&self) -> bool {
-        self.get_entity().invulnerable.load(Ordering::Relaxed) && !self.is_primed()
+        self.get_entity().is_invulnerable() && !self.is_primed()
     }
 
     fn spawn_as_baby(&self) -> bool {

@@ -523,11 +523,20 @@ pub struct PathNavigation {
     path_finder: Option<PathFinder>,
     update_pathfinder_max_visited_nodes: bool,
     pub is_idle: AtomicBool,
+    active_path_end: Option<crate::entity::ActivePathEnd>,
     /// Callbacks invoked during path preparation and completion. Vanilla calls `onPathfindingStart`
     /// and `onPathfindingDone` directly on `Mob` from node evaluator `prepare`/`done`, but Pumpkin's
     /// evaluators lack a mob back-reference so hooks are stored on navigation instead.
     pub on_pathfinding_start: Option<fn(&LivingEntity, &mut Self)>,
     pub on_pathfinding_done: Option<fn(&LivingEntity, &mut Self)>,
+}
+
+impl Drop for PathNavigation {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.active_path_end {
+            slot.store(None);
+        }
+    }
 }
 
 impl Default for PathNavigation {
@@ -581,6 +590,7 @@ impl PathNavigation {
             path_finder: None,
             update_pathfinder_max_visited_nodes: false,
             is_idle: AtomicBool::new(true),
+            active_path_end: None,
             on_pathfinding_start: None,
             on_pathfinding_done: None,
         }
@@ -605,6 +615,45 @@ impl PathNavigation {
         self.current_goal = None;
         self.has_pending_path = false;
         self.path = None;
+        if let Some(slot) = &self.active_path_end {
+            slot.store(None);
+        }
+    }
+
+    /// Returns whether a collision change could have escaped the old search radius.
+    fn publish_path(&mut self, entity: &LivingEntity) -> bool {
+        let Some((path, end)) = self
+            .path
+            .as_ref()
+            .filter(|p| !p.is_done())
+            .and_then(|path| Some((path, path.get_end_node()?)))
+        else {
+            entity.entity.active_path_end.store(None);
+            return false;
+        };
+        let slot = &entity.entity.active_path_end;
+        if self
+            .active_path_end
+            .as_ref()
+            .is_none_or(|old| !std::sync::Arc::ptr_eq(old, slot))
+        {
+            self.active_path_end = Some(slot.clone());
+        }
+        let nodes = path.get_node_count() as u32;
+        slot.store(Some((end.pos, nodes)));
+        let world = entity.entity.world.load();
+        world.record_navigation_path_reach(World::navigation_path_reach(
+            end.pos,
+            entity.entity.pos.load(),
+            nodes,
+        ));
+        // Pair with send_block_updated's increment. Either it sees the published
+        // radius or we see its sequence and request a fresh search.
+        let sequence = world
+            .navigation_change_sequence
+            .fetch_add(0, Ordering::AcqRel);
+        path.world_change
+            .is_some_and(|seen| seen != (world.uuid, sequence))
     }
 
     fn install_path(&mut self, mut path: Path, entity: &LivingEntity) {
@@ -633,6 +682,7 @@ impl PathNavigation {
         self.current_goal = None;
         let Some(new_path) = path else {
             self.path = None;
+            entity.entity.active_path_end.store(None);
             self.is_idle.store(true, Ordering::Relaxed);
             return false;
         };
@@ -648,14 +698,14 @@ impl PathNavigation {
                 )
             }));
         }
-        if self.path.as_ref().is_none_or(Path::is_done) {
-            self.is_idle.store(true, Ordering::Relaxed);
-            return false;
-        }
-        if trim {
+        if trim && self.path.as_ref().is_some_and(|path| !path.is_done()) {
             self.trim_path(entity);
         }
+        if self.publish_path(entity) && changed {
+            self.recompute_path(entity);
+        }
         if self.path.as_ref().is_none_or(Path::is_done) {
+            entity.entity.active_path_end.store(None);
             self.is_idle.store(true, Ordering::Relaxed);
             return false;
         }
@@ -683,7 +733,11 @@ impl PathNavigation {
     }
 
     fn target(&self, entity: &LivingEntity) -> Option<NavigationTarget> {
-        let path = self.path.as_ref().filter(|path| !path.is_done())?;
+        let path = self.path.as_ref()?;
+        if path.is_done() {
+            entity.entity.active_path_end.store(None);
+            return None;
+        }
         Some(NavigationTarget {
             position: path.get_next_entity_pos(entity.entity.width())?,
             speed_modifier: self.speed_modifier,
@@ -943,7 +997,7 @@ impl PathNavigation {
             self.path = None;
             self.path = self.create_path(entity, target.0.to_f64(), self.reach_range);
             self.time_last_recompute = world_age;
-            self.has_delayed_recomputation = false;
+            self.has_delayed_recomputation = self.publish_path(entity);
         }
     }
 
@@ -955,21 +1009,31 @@ impl PathNavigation {
             self.has_pending_path = false;
             if let Some(goal) = self.current_goal {
                 // Vanilla moveTo(Path): an equivalent route keeps the installed path and its progress.
-                match self.create_path(entity, goal.destination, 1) {
+                let changed = match self.create_path(entity, goal.destination, 1) {
                     Some(path) if path.same_as(self.path.as_ref()) => {
                         if let Some(installed) = &mut self.path {
                             installed.world_change = path.world_change;
                         }
+                        false
                     }
                     Some(path) => {
                         self.install_path(path, entity);
                         self.last_stuck_check = self.tick_count;
                         self.last_stuck_check_pos = goal.current_progress;
+                        true
                     }
-                    None => self.path = None,
-                }
-                if self.path.as_ref().is_some_and(|path| !path.is_done()) {
-                    self.trim_path(entity);
+                    None => {
+                        self.path = None;
+                        true
+                    }
+                };
+                let trimmed = self.path.as_ref().is_some_and(|path| !path.is_done())
+                    && self.trim_path_if_needed(entity);
+                if changed || trimmed {
+                    let stale = self.publish_path(entity);
+                    if changed && stale {
+                        self.recompute_path(entity);
+                    }
                 }
             }
         }
@@ -1183,6 +1247,10 @@ impl PathNavigation {
     }
 
     pub fn trim_path(&mut self, entity: &LivingEntity) {
+        self.trim_path_if_needed(entity);
+    }
+
+    fn trim_path_if_needed(&mut self, entity: &LivingEntity) -> bool {
         if self.avoid_sun {
             let pos = entity.entity.pos.load();
             let bp = BlockPos::new(
@@ -1206,9 +1274,11 @@ impl PathNavigation {
                 }
                 if let Some(idx) = cut_index {
                     path.truncate_nodes(idx);
+                    return true;
                 }
             }
         }
+        false
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2798,9 +2868,11 @@ mod tests {
         let path = Path::new(vec![Node::new(target)], target, true);
         let mut navigation = WaterBoundPathNavigation::new(false);
         navigation.move_to_path(Some(path), 1.0, &living);
+        assert!(living.entity.active_path_end.load().is_some());
         let steering_target = navigation.tick(&living);
         world.level.shutdown().await;
         assert!(steering_target.is_none());
+        assert!(living.entity.active_path_end.load().is_none());
         assert!(navigation.is_done());
         Ok(())
     }
@@ -3286,16 +3358,30 @@ mod tests {
         navigation.move_to_coords(8.0, 64.0, 0.0, 1.0, &living);
         navigation.tick(&living);
         let before = navigation.get_path_mut().ok_or("missing initial route")?;
+        // A route can stop within reach of its target. Publish the actual last node.
+        let initial_end = before.get_end_node().ok_or("missing initial end")?.pos;
         before.set_next_node_index(3);
         navigation.move_to_coords(8.0, 64.0, 0.0, 2.0, &living);
         navigation.tick(&living);
         let reused_index = navigation.get_path().map(Path::get_next_node_index);
+        let reused_end = living.entity.active_path_end.load().map(|(end, _)| end);
         navigation.move_to_coords(0.0, 64.0, 8.0, 1.0, &living);
         navigation.tick(&living);
-        let target = navigation.get_path().map(Path::get_target);
+        let replacement = navigation.get_path().ok_or("missing replacement route")?;
+        let replacement_end = replacement
+            .get_end_node()
+            .ok_or("missing replacement end")?
+            .pos;
+        let target = replacement.get_target();
         world.level.shutdown().await;
         assert_eq!(reused_index, Some(3));
-        assert_eq!(target, Some(BlockPos::new(0, 64, 8)));
+        assert_eq!(reused_end, Some(initial_end));
+        assert_ne!(initial_end, replacement_end);
+        assert_eq!(
+            living.entity.active_path_end.load().map(|(end, _)| end),
+            Some(replacement_end)
+        );
+        assert_eq!(target, BlockPos::new(0, 64, 8));
         Ok(())
     }
 

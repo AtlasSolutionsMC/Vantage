@@ -879,13 +879,6 @@ impl LivingEntity {
 
         let mut armor_changed = false;
         for (slot, stack) in equipment {
-            if *slot == EquipmentSlot::MAIN_HAND {
-                self.update_weapon_attributes(if stack.is_broken() {
-                    ItemStack::EMPTY
-                } else {
-                    stack
-                });
-            }
             if *slot == EquipmentSlot::MAIN_HAND || *slot == EquipmentSlot::OFF_HAND {
                 let window_id = if *slot == EquipmentSlot::OFF_HAND {
                     pumpkin_protocol::bedrock::server::inventory_transaction::WINDOW_ID_OFF_HAND
@@ -1026,64 +1019,6 @@ impl LivingEntity {
             legs: slot_desc(&EquipmentSlot::LEGS),
             feet: slot_desc(&EquipmentSlot::FEET),
             body: slot_desc(&EquipmentSlot::BODY),
-        }
-    }
-
-    /// Applies the held item's attack attribute modifiers to this entity's
-    /// attribute map and sends the changed attributes to clients. Without this
-    /// the client never sees the reduced attack speed and does not show the
-    /// crosshair attack indicator.
-    fn update_weapon_attributes(&self, stack: &ItemStack) {
-        let component = stack.get_data_component::<AttributeModifiersImpl>();
-
-        // Single pass over the item's modifiers, split by attribute.
-        let mut speed_modifiers: Vec<Modifier> = Vec::new();
-        let mut damage_modifiers: Vec<Modifier> = Vec::new();
-        for modifier in component
-            .into_iter()
-            .flat_map(|c| c.attribute_modifiers.iter())
-        {
-            let target = if modifier.r#type == &Attributes::ATTACK_SPEED {
-                &mut speed_modifiers
-            } else if modifier.r#type == &Attributes::ATTACK_DAMAGE {
-                &mut damage_modifiers
-            } else {
-                continue;
-            };
-            target.push(Modifier {
-                id: modifier.id.to_string(),
-                amount: modifier.amount,
-                operation: match modifier.operation {
-                    Operation::AddValue => ModifierOperation::Add,
-                    Operation::AddMultipliedBase => ModifierOperation::MultiplyBase,
-                    Operation::AddMultipliedTotal => ModifierOperation::MultiplyTotal,
-                },
-            });
-        }
-
-        let mut changed: Vec<Attributes> = Vec::new();
-        {
-            let mut attributes = self
-                .attributes
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (attribute, modifiers) in [
-                (Attributes::ATTACK_SPEED, speed_modifiers),
-                (Attributes::ATTACK_DAMAGE, damage_modifiers),
-            ] {
-                let instance = attributes
-                    .entry(attribute.id)
-                    .or_insert_with(|| AttributeInstance::new(attribute.default_value));
-                if instance.modifiers == modifiers {
-                    continue;
-                }
-                instance.modifiers = modifiers;
-                instance.mark_dirty();
-                changed.push(attribute);
-            }
-        }
-        if !changed.is_empty() {
-            crate::entity::attributes::send_attribute_updates_for_living(self, changed);
         }
     }
 
@@ -1973,6 +1908,9 @@ impl LivingEntity {
         let merged = self.merge_effect(effect);
 
         if merged.changed {
+            if effect_type == &StatusEffect::HERO_OF_THE_VILLAGE {
+                self.entity.world.load().mark_hero_of_village_active();
+            }
             // The client only blends in a newly added effect.
             self.refresh_effect(&merged.active, merged.added);
         }
@@ -2436,7 +2374,9 @@ impl LivingEntity {
             hand: 0,
         };
 
-        world.broadcast_editioned(&je_packet, &be_packet);
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(entity_id) {
+            tracked.send_to_tracking_players_and_self_editioned(&je_packet, &be_packet, &world);
+        }
     }
 
     pub fn swing_off_hand(&self) {
@@ -2452,7 +2392,9 @@ impl LivingEntity {
             hand: 1,
         };
 
-        world.broadcast_editioned(&je_packet, &be_packet);
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(entity_id) {
+            tracked.send_to_tracking_players_and_self_editioned(&je_packet, &be_packet, &world);
+        }
     }
 
     fn tick_movement(&self, caller: &dyn EntityBase) {
@@ -3579,9 +3521,7 @@ impl LivingEntity {
                 .entity_equipment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .equipment
-                .remove(slot)
-                .unwrap_or_else(|| ItemStack::EMPTY.clone());
+                .put(slot, ItemStack::EMPTY.clone());
             if item.is_empty() {
                 continue;
             }
@@ -3971,8 +3911,7 @@ impl LivingEntity {
                 self.entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .equipment
-                    .insert(slot.clone(), updated_stack.clone());
+                    .put(&slot, updated_stack.clone());
                 self.sync_equipment_mutation(&slot, updated_stack);
                 self.set_health(1.0);
             }
@@ -4121,11 +4060,13 @@ impl LivingEntity {
                     .entity_equipment
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(stack) = equipment_guard.equipment.get_mut(&slot) {
+                let mut stack = equipment_guard.get(&slot);
+                if !stack.is_empty() {
                     let break_sound = stack
                         .get_data_component::<pumpkin_data::data_component_impl::BreakSoundImpl>()
                         .map(|bs| bs.sound.clone());
-                    if stack.damage_item(durability_damage) == DamageResult::Broken {
+                    let broken = stack.damage_item(durability_damage) == DamageResult::Broken;
+                    if broken {
                         if let Some(ref sound) = break_sound {
                             world.play_sound_event(sound, SoundCategory::Neutral, &player_pos);
                         }
@@ -4134,12 +4075,14 @@ impl LivingEntity {
                             crate::entity::equipment_break_status(&slot),
                             ActorEventID::None,
                         );
-                        *stack = ItemStack::EMPTY.clone();
-                        let broken_stack = stack.clone();
+                        let broken_stack = ItemStack::EMPTY.clone();
+                        equipment_guard.put(&slot, broken_stack.clone());
                         drop(equipment_guard);
 
                         self.sync_equipment_mutation(&slot, broken_stack);
                         self.clear_active_hand();
+                    } else {
+                        equipment_guard.put(&slot, stack);
                     }
                 }
             }
@@ -4454,6 +4397,7 @@ impl LivingEntity {
 
         // Fresh damage cooldown, as on a new vanilla player
         self.hurt_cooldown.store(0, Relaxed);
+        self.entity.invulnerable_time.store(0, Relaxed);
         self.last_damage_taken.store(0f32);
 
         self.entity.portal_cooldown.store(0, Relaxed);
@@ -4524,10 +4468,6 @@ impl LivingEntity {
         // Avoid persisting a lethal fall distance when the entity is dead to prevent death loops
         if self.dead.load(Relaxed) {
             nbt.put_double("fall_distance", 0.0);
-        }
-        let invulnerable_time = self.hurt_cooldown.load(Relaxed);
-        if invulnerable_time > 0 {
-            nbt.put_int("invulnerable_time", invulnerable_time);
         }
         nbt.put("Health", NbtTag::Float(self.health.load()));
         nbt.put_short("DeathTime", i16::from(self.death_time.load(Relaxed)));
@@ -4646,11 +4586,15 @@ impl LivingEntity {
             active_effects.insert(effect.effect_type, effect);
         }
         drop(hidden_effects);
+        let has_hero = active_effects.contains_key(&StatusEffect::HERO_OF_THE_VILLAGE);
         self.entity
             .set_glowing_from_effect(active_effects.contains_key(&StatusEffect::GLOWING));
         self.entity
             .set_invisible(active_effects.contains_key(&StatusEffect::INVISIBILITY));
         drop(active_effects);
+        if has_hero {
+            self.entity.world.load().mark_hero_of_village_active();
+        }
         self.sync_effect_particles();
     }
 
@@ -4659,9 +4603,6 @@ impl LivingEntity {
         if self.dead.load(Relaxed) {
             self.entity.fall_distance.store(0.0);
         }
-        self.hurt_cooldown
-            .store(nbt.get_int("invulnerable_time").unwrap_or(0), Relaxed);
-
         self.absorption
             .store(nbt.get_numeric_float("AbsorptionAmount").unwrap_or(0.0));
 
@@ -6143,7 +6084,7 @@ impl LivingEntity {
                 }
             }
         }
-        percent.clamp(0.0, 10.0)
+        percent.clamp(0.0, f64::from(MobVisibilityImpl::MAX_VISIBILITY))
     }
 }
 

@@ -45,7 +45,7 @@ use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::{GeneratorInit, WorldGenerator};
 use pumpkin_world::level::{Level, LevelFolder};
 use pumpkin_world::world::WorldPortalExt;
-use pumpkin_world::world_info::data_files::read_world_gen_settings;
+use pumpkin_world::world_info::data_files::{read_world_gen_settings, write_saved_data};
 use tracing::{debug, error, info, warn};
 
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
@@ -496,7 +496,7 @@ impl Server {
             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
             random_sequences: std::sync::Mutex::new(
-                crate::world::random_sequences::RandomSequences::new(),
+                crate::world::random_sequences::RandomSequences::load(&world_path)?,
             ),
             advancement_manager,
             white_list,
@@ -513,7 +513,9 @@ impl Server {
             runtime: tokio::runtime::Handle::current(),
             simulation_executor,
             compute_executor,
-            scheduled_functions: Arc::new(crate::server::scheduler::ScheduledFunctionQueue::new()),
+            scheduled_functions: Arc::new(crate::server::scheduler::ScheduledFunctionQueue::load(
+                &world_path,
+            )?),
             server_guid: rand::random(),
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
@@ -1153,8 +1155,20 @@ impl Server {
             level_data.day_time = time.time_of_day;
             level_data.time = time.world_age;
         }
+        let folder = self.basic_config.get_world_path();
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(&level_data, &folder)?;
+        self.scheduled_functions.save(&folder)?;
+        let sequences = self
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        write_saved_data(
+            &folder,
+            crate::world::random_sequences::RANDOM_SEQUENCES_FILE,
+            sequences,
+        )
     }
 
     // TODO: load off this thread into new state and swap it in at once, like vanilla
@@ -2344,9 +2358,7 @@ impl Server {
                 server.plugin_manager.tick_loaders(&server);
                 // Use the same clock as /schedule so a callback requeued for 1t waits a tick.
                 let game_time = source.world().get_world_age();
-                server
-                    .scheduled_functions
-                    .tick(&server, game_time.max(0) as u64);
+                server.scheduled_functions.tick(&server, game_time.max(0));
 
                 server.sync_game_time();
             })
