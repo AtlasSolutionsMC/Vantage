@@ -14,7 +14,7 @@ const DESCRIPTION: &str = "Gets a list of plugins running on the server";
 pub(super) const PERMISSION: &str = "pumpkin:command.plugins";
 const PLUGINS_PER_LINE: usize = 10;
 
-struct PluginsExecutor;
+pub(super) struct PluginsExecutor;
 
 impl CommandExecutor for PluginsExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {

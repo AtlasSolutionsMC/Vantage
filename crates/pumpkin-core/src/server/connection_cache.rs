@@ -52,7 +52,7 @@ impl Default for CachedBranding {
 }
 
 impl CachedBranding {
-    const BRAND: &'static str = "Pumpkin";
+    const BRAND: &'static str = "Vantage";
     const BRAND_BYTES: &'static [u8] = &{
         let brand = Self::BRAND.as_bytes();
         let len = brand.len();
@@ -228,10 +228,6 @@ impl CachedStatus {
 
 impl Default for CachedStatus {
     fn default() -> Self {
-        Self::new(
-            &BasicConfiguration::default(),
-            "A blazingly fast Pumpkin server!",
-            1000,
-        )
+        Self::new(&BasicConfiguration::default(), "A Vantage server", 1000)
     }
 }

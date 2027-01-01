@@ -1,13 +1,22 @@
 use std::sync::Arc;
 
-use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+use crate::command::argument_builder::{
+    ArgumentBuilder, LiteralArgumentBuilder, argument, command, literal,
+};
 use crate::command::argument_types::entity::EntityArgumentType;
+use crate::command::argument_types::{
+    argument_type::{ArgumentType, JavaClientArgumentType},
+    time::TimeArgumentType,
+};
 use crate::command::context::command_context::CommandContext;
 use crate::command::context::command_source::CommandSource;
+use crate::command::errors::command_syntax_error::CommandSyntaxError;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::command::string_reader::StringReader;
 use crate::entity::EntityBase;
+use pumpkin_data::data_component_impl::{SwingAnimationImpl, SwingAnimationType};
 use pumpkin_data::translation;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
@@ -34,16 +43,14 @@ fn perform_swing(
     source: &CommandSource,
     targets: &[Arc<dyn EntityBase>],
     hand: HandType,
+    animation: SwingAnimationImpl,
 ) -> CommandExecutorResult {
     let mut living_count = 0;
     let mut first_living = None;
 
     for target in targets {
         if let Some(living) = target.get_living_entity() {
-            match hand {
-                HandType::MainHand => living.swing_hand(),
-                HandType::OffHand => living.swing_off_hand(),
-            }
+            living.swing_animation(matches!(hand, HandType::OffHand), animation);
             if first_living.is_none() {
                 first_living = Some(target);
             }
@@ -80,7 +87,14 @@ struct TargetsExecutor(HandType);
 impl CommandExecutor for TargetsExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let targets = EntityArgumentType::get_entities(context, ARG_TARGETS)?;
-        perform_swing(context.source.as_ref(), &targets, self.0)
+        let mut animation = SwingAnimationImpl::DEFAULT;
+        if context.arguments.contains_key("animation") {
+            animation.animation_type = *context.get_argument::<SwingAnimationType>("animation")?;
+        }
+        if context.arguments.contains_key("duration") {
+            animation.duration = TimeArgumentType::get(context, "duration")?;
+        }
+        perform_swing(context.source.as_ref(), &targets, self.0, animation)
     }
 }
 
@@ -89,8 +103,38 @@ struct SelfExecutor;
 impl CommandExecutor for SelfExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let target = context.source.entity_or_err()?;
-        perform_swing(context.source.as_ref(), &[target], HandType::MainHand)
+        perform_swing(
+            context.source.as_ref(),
+            &[target],
+            HandType::MainHand,
+            SwingAnimationImpl::DEFAULT,
+        )
     }
+}
+
+struct AnimationArgument;
+impl ArgumentType<CommandSource> for AnimationArgument {
+    type Item = SwingAnimationType;
+    fn parse(&self, reader: &mut StringReader) -> Result<Self::Item, CommandSyntaxError> {
+        const INVALID: CommandErrorType<1> = CommandErrorType::new(
+            translation::java::ARGUMENT_SWING_ANIMATION_INVALID,
+            translation::java::ARGUMENT_SWING_ANIMATION_INVALID,
+        );
+        let name = reader.read_unquoted_string();
+        SwingAnimationType::from_name(&name)
+            .ok_or_else(|| INVALID.create(reader, TextComponent::text(name)))
+    }
+    fn client_side_parser(&self) -> JavaClientArgumentType {
+        JavaClientArgumentType::SwingAnimation
+    }
+}
+
+fn hand_swing(name: &'static str, hand: HandType) -> LiteralArgumentBuilder {
+    literal(name).executes(TargetsExecutor(hand)).then(
+        argument("animation", AnimationArgument)
+            .executes(TargetsExecutor(hand))
+            .then(argument("duration", TimeArgumentType::new(1)).executes(TargetsExecutor(hand))),
+    )
 }
 
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
@@ -106,8 +150,8 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             .then(
                 argument(ARG_TARGETS, EntityArgumentType::Entities)
                     .executes(TargetsExecutor(HandType::MainHand))
-                    .then(literal("mainhand").executes(TargetsExecutor(HandType::MainHand)))
-                    .then(literal("offhand").executes(TargetsExecutor(HandType::OffHand))),
+                    .then(hand_swing("mainhand", HandType::MainHand))
+                    .then(hand_swing("offhand", HandType::OffHand)),
             )
             .executes(SelfExecutor),
     );

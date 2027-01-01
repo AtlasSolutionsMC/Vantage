@@ -15,11 +15,9 @@ use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use terminal_size::{Width, terminal_size};
 use tracing::{Level, enabled, info, warn};
 
-use crate::dedicated_server::{
-    CARGO_PKG_VERSION, DEVELOPMENT_NOTICE, DISCORD_URL, DONATE_URL, ISSUES_URL,
-};
+use crate::dedicated_server::{DEVELOPMENT_NOTICE, DISCORD_URL, DONATE_URL, ISSUES_URL};
 
-/// Truecolor half-block art, every line padded to the same width.
+/// Truecolor V mark. Each block occupies one terminal column.
 const ART: &str = include_str!("banner.ans");
 /// Columns the art takes up, including the space in front of it.
 const ART_WIDTH: usize = 31;
@@ -29,7 +27,7 @@ const INFO_WIDTH: usize = "Issues   ".len() + ISSUES_URL.len();
 const MIN_INFO_WIDTH: usize = 24;
 const MIN_GAP: usize = 2;
 const MAX_GAP: usize = 6;
-const ORANGE: RGBColor = RGBColor::new(255, 135, 20);
+const AQUA: RGBColor = RGBColor::new(65, 219, 223);
 
 /// A piece of an info line with one style. The text is ASCII, so bytes are columns.
 struct Span {
@@ -68,9 +66,8 @@ impl Span {
 pub fn try_print(config: &LoggingConfig) -> bool {
     let width = terminal_size().map_or(INFO_WIDTH + 1, |(Width(width), _)| width.into());
     // The art is unreadable without colors or when its lines wrap.
-    let show = config.enabled
-        && config.banner
-        && config.color
+    let show = config.banner
+        && matches!(pumpkin_core::LOGGER_IMPL.get(), Some(Some((_, _, settings))) if settings.color)
         && enabled!(Level::INFO)
         && colored::control::SHOULD_COLORIZE.should_colorize()
         && width >= ART_WIDTH;
@@ -197,18 +194,18 @@ fn info_lines() -> [Vec<Span>; 10] {
     [
         vec![
             Span {
-                color: Some(Color::Rgb(ORANGE)),
-                ..Span::plain("Pumpkin")
+                color: Some(Color::Rgb(AQUA)),
+                ..Span::plain("Vantage")
             },
-            Span::plain(" v"),
-            Span::colored(CARGO_PKG_VERSION, NamedColor::Green),
+            Span::plain(" "),
+            Span::colored(pumpkin_core::BUILD_LABEL, NamedColor::Green),
             Span::plain(" ("),
             Span {
                 color: Some(Color::Named(NamedColor::Blue)),
                 underlined: true,
                 ..Span::link(
                     GIT_HASH,
-                    &format!("https://github.com/Pumpkin-MC/Pumpkin/commit/{GIT_HASH_FULL}"),
+                    &format!("https://github.com/AtlasSolutionsMC/Vantage/commit/{GIT_HASH_FULL}"),
                 )
             },
             Span::plain(")"),
@@ -230,8 +227,8 @@ fn info_lines() -> [Vec<Span>; 10] {
         vec![Span::colored(DEVELOPMENT_NOTICE, NamedColor::DarkRed)],
         Vec::new(),
         link("Issues   ", NamedColor::DarkAqua, ISSUES_URL),
-        link("Discord  ", NamedColor::DarkBlue, DISCORD_URL),
-        link("Donate   ", NamedColor::DarkPurple, DONATE_URL),
+        link("Upstream Discord  ", NamedColor::DarkBlue, DISCORD_URL),
+        link("Upstream Donate   ", NamedColor::DarkPurple, DONATE_URL),
     ]
 }
 

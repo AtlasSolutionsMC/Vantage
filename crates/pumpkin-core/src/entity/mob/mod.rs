@@ -255,6 +255,34 @@ enum BrainCallbackResult {
     Superseded,
 }
 
+/// Resolve a mob's settings using its registry name in the current world.
+fn configured_mob_settings(entity: &Entity) -> Option<pumpkin_config::MobSettings> {
+    let world = entity.world.load();
+    let mobs = &world.gameplay_config().mobs;
+    if mobs.is_empty() {
+        return None;
+    }
+    let name = entity.entity_type.resource_name;
+    let namespaced = format!("minecraft:{name}");
+    mobs.get(&namespaced).or_else(|| mobs.get(name)).cloned()
+}
+
+pub(crate) fn configured_mob_ridable(entity: &Entity) -> Option<bool> {
+    configured_mob_settings(entity).and_then(|settings| settings.ridable)
+}
+
+fn apply_configured_mob_attributes(living: &LivingEntity, settings: &pumpkin_config::MobSettings) {
+    for (attribute, value) in [
+        (&Attributes::MAX_HEALTH, settings.max_health),
+        (&Attributes::ATTACK_DAMAGE, settings.attack_damage),
+        (&Attributes::MOVEMENT_SPEED, settings.movement_speed),
+    ] {
+        if let Some(value) = value {
+            living.set_attribute_base(attribute, value);
+        }
+    }
+}
+
 impl MobEntity {
     /// Vanilla `Mob.getNavigation`/`getMoveControl`: a rider steering a mob drives that mob.
     /// Only the mob's own AI step ticks its own navigator and move control directly.
@@ -369,8 +397,15 @@ impl MobEntity {
 
     #[must_use]
     pub fn new(entity: Entity) -> Self {
+        let living_entity = LivingEntity::new(entity);
+        if let Some(settings) = configured_mob_settings(&living_entity.entity) {
+            apply_configured_mob_attributes(&living_entity, &settings);
+            if settings.max_health.is_some() {
+                living_entity.health.store(living_entity.get_max_health());
+            }
+        }
         Self {
-            living_entity: LivingEntity::new(entity),
+            living_entity,
             goals_selector: GoalSelector::default(),
             target_selector: GoalSelector::default(),
             navigator: std::sync::Mutex::new(Navigator::default()),
@@ -849,6 +884,23 @@ impl MobEntity {
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         slot.as_ref().and_then(|brain| brain.get(key).cloned())
+    }
+
+    /// Read-only inspection of an already-initialized brain without mutating or drawing RNG.
+    /// Returns `None` if the brain is absent, contended, or has pending memory clears.
+    pub fn try_with_existing_brain<R>(&self, callback: impl FnOnce(&Brain) -> R) -> Option<R> {
+        if self.brain_memory_clear_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = match self.brain.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if self.brain_memory_clear_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.as_ref().map(callback)
     }
 
     pub fn with_brain<R>(&self, mob: &dyn Mob, callback: impl FnOnce(&mut Brain) -> R) -> R {
@@ -1784,62 +1836,19 @@ pub(crate) fn game_event_listener_links(
     links.extend(
         world
             .entity_index
-            .listeners(world.entities.load_full(), area)
+            .listeners(&world.entities, area)
             .map(|other| other.get_entity().entity_id),
     );
 }
 
 impl MobEntity {
-    /// What this mob can touch next tick, if its species and goals are audited.
-    pub fn audited_reach(&self, mob: &dyn Mob) -> Option<AuditedReach> {
+    /// Horizontal and vertical motion bounds for an audited mob tick.
+    pub fn audited_motion_bounds(&self, mob: &dyn Mob, speed_modifier: f64) -> (f64, f64) {
         let living = &self.living_entity;
         let entity = &living.entity;
-        // Effects, enchanted boots and attachments can act outside the audited movement path.
-        if !mob.has_audited_tick()
-            || !living
-                .active_effects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-            || !living
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&EquipmentSlot::FEET)
-                .is_empty()
-            || entity.has_vehicle()
-            || entity.has_passengers()
-            || entity.is_leashed()
-        {
-            return None;
-        }
-
-        let mut goals = GoalReach::default();
-        GoalSelector::tick_reach(&self.goals_selector, mob, &mut goals)?;
-        GoalSelector::tick_reach(&self.target_selector, mob, &mut goals)?;
-
-        let (route, path_length) = {
-            let navigator = self
-                .navigator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let route = navigator
-                .get_path()
-                .filter(|path| !path.is_done())
-                .and_then(|path| {
-                    // A stopped goal can leave its faster route active.
-                    goals.speed = goals.speed.max(navigator.get_speed_modifier());
-                    // Area checked by `shouldRecomputePath`.
-                    let end = path.get_end_node()?.pos.0.to_f64();
-                    let middle = (end + entity.pos.load()) * 0.5;
-                    let radius = (path.get_node_count() - path.get_next_node_index()) as f64 + 1.0;
-                    Some(BoundingBox::new(middle, middle).expand(radius, radius, radius))
-                });
-            (route, f64::from(navigator.max_path_length(living)))
-        };
-
         // `Mob.setSpeed` also sets the forward input to the speed.
-        let speed = living.get_attribute_value(&Attributes::MOVEMENT_SPEED) * goals.speed.max(1.0);
+        let speed =
+            living.get_attribute_value(&Attributes::MOVEMENT_SPEED) * speed_modifier.max(1.0);
         let block_friction = LivingEntity::compute_modified_friction(
             *LEAST_SLIPPERINESS,
             living.get_attribute_value(&Attributes::FRICTION_MODIFIER) as f32,
@@ -1864,6 +1873,124 @@ impl MobEntity {
             // Collision scans include the step-up box, even if no step is taken.
             + f64::from(Entity::max_up_step(mob))
             + super::COLLISION_QUERY_MARGIN;
+        (horizontal, vertical)
+    }
+
+    fn has_nearby_pickup_item(
+        &self,
+        mob: &dyn Mob,
+        world: &World,
+        horizontal: f64,
+        vertical: f64,
+    ) -> bool {
+        if !self.can_pick_up_loot() || !world.level_info.load().game_rules.mob_griefing {
+            return false;
+        }
+        let r = mob.get_pickup_reach();
+        let pickup_area = self.living_entity.entity.bounding_box.load().expand(
+            horizontal + r.x + 1.0,
+            vertical + r.y + 1.0,
+            horizontal + r.z + 1.0,
+        );
+        // Expand search to catch moving items that can travel into `pickup_area` earlier this tick.
+        let search_area = pickup_area.expand(4.0, 4.0, 4.0);
+        world
+            .entity_index
+            .query_types_pure(&world.entities, search_area, |ty| ty == &EntityType::ITEM)
+            .any(|item| {
+                let item_entity = item.get_entity();
+                let item_box = item_entity.bounding_box.load();
+                if item_box.intersects(&pickup_area) {
+                    return true;
+                }
+                let vel = item_entity.velocity.load();
+                let moved_box =
+                    item_box.expand(vel.x.abs() + 0.25, vel.y.abs() + 0.25, vel.z.abs() + 0.25);
+                moved_box.intersects(&pickup_area)
+            })
+    }
+
+    /// What this mob can touch next tick, if its species and goals are audited.
+    pub fn audited_reach(&self, mob: &dyn Mob) -> Option<AuditedReach> {
+        let living = &self.living_entity;
+        let entity = &living.entity;
+        let equipment_blocks_audit = {
+            let equipment = living
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let main_hand = equipment.get(&EquipmentSlot::MAIN_HAND);
+            !equipment.get(&EquipmentSlot::FEET).is_empty()
+                || main_hand
+                    .get_data_component::<pumpkin_data::data_component_impl::EnchantmentsImpl>()
+                    .is_some_and(|ench| !ench.enchantment.is_empty())
+                || main_hand
+                    .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
+                    .is_some()
+                || main_hand
+                    .get_data_component::<pumpkin_data::data_component_impl::AttackRangeImpl>()
+                    .is_some()
+        };
+        // Effects, enchanted/kinetic weapons, boots and attachments can act outside the audited path.
+        if !living
+            .active_effects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || equipment_blocks_audit
+            || entity.has_vehicle()
+            || entity.has_passengers()
+            || entity.is_leashed()
+        {
+            return None;
+        }
+        if let Some(custom) = mob.custom_audited_reach() {
+            return Some(custom);
+        }
+        if !mob.has_audited_tick() {
+            return None;
+        }
+
+        let mut goals = GoalReach::default();
+        GoalSelector::tick_reach(&self.goals_selector, mob, &mut goals)?;
+        GoalSelector::tick_reach(&self.target_selector, mob, &mut goals)?;
+        if goals.can_knock_back && living.get_attribute_value(&Attributes::ATTACK_KNOCKBACK) > 0.0 {
+            return None;
+        }
+        if self.can_pick_up_loot() {
+            let pickup_reach = mob.get_pickup_reach();
+            goals.entities = goals
+                .entities
+                .max(pickup_reach.x.max(pickup_reach.y).max(pickup_reach.z));
+        }
+
+        let (route, path_length) = {
+            let navigator = self
+                .navigator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let route = navigator
+                .get_path()
+                .filter(|path| !path.is_done())
+                .and_then(|path| {
+                    // A stopped goal can leave its faster route active.
+                    goals.speed = goals.speed.max(navigator.get_speed_modifier());
+                    // Area checked by `shouldRecomputePath`.
+                    let end = path.get_end_node()?.pos.0.to_f64();
+                    let middle = (end + entity.pos.load()) * 0.5;
+                    let radius = (path.get_node_count() - path.get_next_node_index()) as f64 + 1.0;
+                    Some(BoundingBox::new(middle, middle).expand(radius, radius, radius))
+                });
+            (route, f64::from(navigator.max_path_length(living)))
+        };
+
+        let (horizontal, vertical) = self.audited_motion_bounds(mob, goals.speed);
+        let world = entity.world.load();
+
+        // Pickup follows movement and can replace the equipment checked above.
+        if self.has_nearby_pickup_item(mob, &world, horizontal, vertical) {
+            return None;
+        }
 
         let mut links = entity_islands::links_of(mob);
         links.extend(goals.links);
@@ -1881,8 +2008,9 @@ impl MobEntity {
             entities: goals.entities,
             players: goals.players,
             // Searches also check the nodes next to their furthest ones.
-            block_reads: path_length + 1.0,
+            block_reads: (path_length + 1.0).max(goals.block_reads),
             route,
+            can_knock_back: goals.can_knock_back,
             changes_blocks: goals.changes_blocks,
             global: false,
             links,
@@ -1949,6 +2077,11 @@ pub trait Mob: EntityBase + Send + Sync {
     /// Whether the species' own tick code stays within the reach `MobEntity` computes.
     fn has_audited_tick(&self) -> bool {
         false
+    }
+
+    /// Custom audited reach for brain-driven mobs when safe to bound narrowly.
+    fn custom_audited_reach(&self) -> Option<AuditedReach> {
+        None
     }
 
     /// How far outside its box the species' tick code spawns entities this tick.
@@ -2203,7 +2336,7 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn is_invulnerable_to_piercing_weapon(&self) -> bool {
-        self.get_entity().invulnerable.load(Ordering::Relaxed)
+        self.get_entity().is_invulnerable()
     }
 
     fn mob_max_up_step(&self) -> Option<f32> {
@@ -2737,6 +2870,10 @@ pub trait Mob: EntityBase + Send + Sync {
     fn on_die(&self, _source: Option<&dyn EntityBase>) {}
 
     fn get_preferred_weapon_type(&self) -> Option<&'static pumpkin_data::tag::Tag> {
+        None
+    }
+
+    fn inventory_slot(&self, _slot: usize) -> Option<ItemStack> {
         None
     }
 
@@ -3386,6 +3523,26 @@ pub trait Mob: EntityBase + Send + Sync {
         self.get_mob_entity().set_target(target);
     }
 
+    /// Mount configured mobs with an empty hand, after their native interaction.
+    fn try_configured_mount(&self, player: &Arc<Player>, item_stack: &ItemStack) -> bool {
+        let entity = self.get_entity();
+        if !item_stack.is_empty()
+            || player.get_entity().is_sneaking()
+            || entity.has_passengers()
+            || configured_mob_ridable(entity) != Some(true)
+        {
+            return false;
+        }
+        let world = entity.world.load();
+        let Some(vehicle) = world.get_entity_by_id(entity.entity_id) else {
+            return false;
+        };
+        let Some(passenger) = world.get_player_by_id(player.entity_id()) else {
+            return false;
+        };
+        entity.add_passenger(vehicle, passenger as Arc<dyn EntityBase>)
+    }
+
     fn mob_interact(&self, _player: &Arc<Player>, _item_stack: &mut ItemStack) -> bool {
         false
     }
@@ -3779,6 +3936,11 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn can_add_passenger(&self, passenger: &dyn EntityBase) -> bool {
+        if passenger.get_player().is_some()
+            && configured_mob_settings(self.get_entity()).and_then(|s| s.ridable) == Some(false)
+        {
+            return false;
+        }
         self.mob_can_add_passenger(passenger)
     }
 
@@ -3787,6 +3949,18 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn on_passenger_removed(&self, passenger: &dyn EntityBase, is_last_passenger: bool) {
+        if passenger.get_player().is_some()
+            && configured_mob_ridable(self.get_entity()) == Some(true)
+        {
+            self.get_mob_entity()
+                .living_entity
+                .jumping
+                .store(false, Ordering::Relaxed);
+            self.get_mob_entity()
+                .living_entity
+                .movement_input
+                .store(Vector3::default());
+        }
         self.mob_on_passenger_removed(passenger, is_last_passenger);
     }
 
@@ -3980,7 +4154,8 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         let interacted = self.mob_interact(player, item_stack)
             || self
                 .as_ageable()
-                .is_some_and(|ageable| ageable.ageable_interact(player, item_stack));
+                .is_some_and(|ageable| ageable.ageable_interact(player, item_stack))
+            || self.try_configured_mount(player, item_stack);
         if interacted {
             emit_entity_interact(self.get_entity(), player);
         }
@@ -4028,7 +4203,8 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         {
             return Some(handled);
         }
-        let interacted = self.mob_interact_with_hand(player, item_stack, hand)?;
+        let native = self.mob_interact_with_hand(player, item_stack, hand)?;
+        let interacted = native || self.try_configured_mount(player, item_stack);
         if interacted {
             emit_entity_interact(entity, player);
         }
@@ -4131,6 +4307,16 @@ impl<T: Mob + Send + 'static> EntityBase for T {
             cube_mob::read_cube_mob_nbt(cube, nbt);
         }
         self.mob_read_nbt(nbt);
+        // Saved attributes may predate the current world's overrides.
+        let living = &self.get_mob_entity().living_entity;
+        if let Some(settings) = configured_mob_settings(&living.entity) {
+            apply_configured_mob_attributes(living, &settings);
+            if settings.max_health.is_some() {
+                living
+                    .health
+                    .store(living.health.load().min(living.get_max_health()));
+            }
+        }
     }
 
     fn remove_custom_nbt(&self, removed: &[Box<str>]) {
@@ -4154,6 +4340,12 @@ impl<T: Mob + Send + 'static> EntityBase for T {
     }
 
     fn get_controlling_passenger(&self) -> Option<Arc<dyn EntityBase>> {
+        if let Some(ridable) = configured_mob_ridable(self.get_entity())
+            && let Some(first) = self.get_mob_entity().first_passenger()
+            && first.get_player().is_some()
+        {
+            return ridable.then_some(first);
+        }
         self.mob_controlling_passenger()
     }
 

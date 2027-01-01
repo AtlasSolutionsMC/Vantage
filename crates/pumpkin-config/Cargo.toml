@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 pumpkin-util.workspace = true
 serde.workspace = true
+serde_yaml = "0.9"
 tracing.workspace = true
 uuid.workspace = true
 

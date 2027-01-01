@@ -7,6 +7,7 @@
 #[macro_use]
 extern crate pumpkin_macros;
 
+mod console_format;
 use crate::crash::CrashReport;
 use crate::data::VanillaData;
 use crate::logging::{
@@ -69,6 +70,8 @@ mod test_support;
 pub mod update_checker;
 pub mod world;
 
+pub const BUILD_LABEL: &str = env!("VANTAGE_LABEL");
+pub const BUILD_INFO: &str = env!("VANTAGE_INFO");
 pub const GIT_HASH: &str = env!("GIT_HASH");
 pub const GIT_HASH_FULL: &str = env!("GIT_HASH_FULL");
 
@@ -125,12 +128,23 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
             }
         };
 
-        let (logger, rl): (
+        let terminal = std::io::stdout().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+        let color = terminal
+            && advanced_config.logging.color
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        let (mut logger, rl): (
             ConsoleWriter,
             Option<Editor<PumpkinCommandCompleter, FileHistory>>,
-        ) = if advanced_config.commands.use_tty && stdin().is_terminal() {
+        ) = if advanced_config.commands.use_tty && terminal && stdin().is_terminal() {
             let rl_config = Config::builder()
-                .auto_add_history(true)
+                .auto_add_history(false)
+                .history_ignore_space(true)
+                .color_mode(if color {
+                    rustyline::ColorMode::Enabled
+                } else {
+                    rustyline::ColorMode::Disabled
+                })
                 .completion_type(rustyline::CompletionType::List)
                 .edit_mode(rustyline::EditMode::Emacs)
                 .build();
@@ -156,52 +170,35 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
             (ConsoleWriter::new(None), None)
         };
 
+        logger.color = color;
         let console_filter = filter_fn(|metadata| metadata.target() != FILE_ONLY_TARGET);
+        let settings = &advanced_config.logging;
+        let timer = settings.timestamp.then(|| {
+            let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+            let format = time::format_description::parse_owned::<1>(&settings.timestamp_format)
+                .unwrap_or_else(|_| {
+                    time::macros::format_description!("[hour]:[minute]:[second]").into()
+                });
+            fmt::time::OffsetTime::new(offset, format)
+        });
         let fmt_layer = fmt::layer()
+            .event_format(console_format::ConsoleFormat {
+                timer,
+                threads: settings.threads,
+                thread_ids: settings.thread_ids,
+                target: settings.target,
+            })
             .with_writer(std::sync::Mutex::new(logger))
-            .with_ansi(advanced_config.logging.color)
-            .with_ansi_sanitization(false)
-            .with_target(advanced_config.logging.target)
-            .with_thread_names(advanced_config.logging.threads)
-            .with_thread_ids(advanced_config.logging.thread_ids);
-
-        if advanced_config.logging.timestamp {
-            let local_offset =
-                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-            let format_str: &'static str = Box::leak(
-                advanced_config
-                    .logging
-                    .timestamp_format
-                    .clone()
-                    .into_boxed_str(),
-            );
-            let timer_format = time::format_description::parse(format_str).unwrap_or_else(|_| {
-                time::macros::format_description!("[hour]:[minute]:[second]").to_vec()
-            });
-            let fmt_layer =
-                fmt_layer.with_timer(fmt::time::OffsetTime::new(local_offset, timer_format));
-            let registry = tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt_layer.with_filter(console_filter));
-            if let Some(file_logger) = file_logger {
-                registry.with(file_logger).init();
-            } else {
-                registry.init();
-            }
-        } else {
-            let fmt_layer = fmt_layer.without_time();
-            let registry = tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt_layer.with_filter(console_filter));
-            if let Some(file_logger) = file_logger {
-                registry.with(file_logger).init();
-            } else {
-                registry.init();
-            }
-        }
+            .with_ansi(color)
+            .with_ansi_sanitization(false);
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(fmt_layer.with_filter(console_filter))
+            .with(file_logger)
+            .init();
 
         let logging_config = LoggingConfig {
-            color: advanced_config.logging.color,
+            color,
             threads: advanced_config.logging.threads,
             thread_ids: advanced_config.logging.thread_ids,
             target: advanced_config.logging.target,
@@ -331,12 +328,38 @@ impl PumpkinServer {
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
         standalone: bool,
     ) -> Result<Self, ServerSetupError> {
-        let server = Server::new(
-            basic_config,
-            advanced_config,
-            telemetry_config,
+        let world_defaults = advanced_config.world.clone();
+        Self::new_with_vantage(
+            pumpkin_config::PumpkinConfig {
+                basic: basic_config,
+                advanced: advanced_config,
+                telemetry: telemetry_config,
+            },
             vanilla_data,
             plugin_loaders,
+            standalone,
+            pumpkin_config::VantageSettings::default(),
+            world_defaults,
+        )
+        .await
+    }
+
+    pub async fn new_with_vantage(
+        config: pumpkin_config::PumpkinConfig,
+        vanilla_data: VanillaData,
+        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+        standalone: bool,
+        vantage_settings: pumpkin_config::VantageSettings,
+        world_defaults: pumpkin_config::world::LevelConfig,
+    ) -> Result<Self, ServerSetupError> {
+        let server = Server::new_with_vantage(
+            config.basic,
+            config.advanced,
+            config.telemetry,
+            vanilla_data,
+            plugin_loaders,
+            vantage_settings,
+            world_defaults,
         )
         .await?;
 
@@ -435,7 +458,19 @@ impl PumpkinServer {
             error!("Bedrock UDP has to be bound before NetherNet can use it for ICE");
             return None;
         };
-        let identity_key = match load_or_create_identity_key(&config.nethernet.identity_key) {
+        // Preserve the legacy default key when upgrading an existing server.
+        let configured_key = &config.nethernet.identity_key;
+        let legacy_key = std::path::Path::new("nethernet-key.der");
+        let present = |path: &std::path::Path| !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        let key_path = if configured_key == std::path::Path::new(".vantage/nethernet-key.der")
+            && !present(configured_key)
+            && present(legacy_key)
+        {
+            legacy_key
+        } else {
+            configured_key.as_path()
+        };
+        let identity_key = match load_or_create_identity_key(key_path) {
             Ok(key) => key,
             Err(err) => {
                 error!("Failed to load or create the Bedrock NetherNet identity key: {err}");
@@ -523,9 +558,7 @@ impl PumpkinServer {
                 setup_console(rl, self.server.clone());
             } else {
                 if self.server.advanced_config.commands.use_tty {
-                    warn!(
-                        "The input is not a TTY; falling back to simple logger and ignoring `use_tty` setting"
-                    );
+                    debug!("Reading console commands from standard input");
                 }
                 setup_stdin_console(&self.server);
             }
@@ -599,6 +632,7 @@ impl PumpkinServer {
             .player_data_storage
             .save_all_players(&self.server)
         {
+            self.server.cancel_restart_on_save_error();
             error!("Error saving all players during shutdown: {e}");
         }
 
@@ -608,6 +642,7 @@ impl PumpkinServer {
             .save_all_players(&self.server.get_all_players())
             .await
         {
+            self.server.cancel_restart_on_save_error();
             error!("Error saving all players advancements during shutdown: {e}");
         }
 
@@ -769,6 +804,9 @@ fn setup_stdin_console(server: &Arc<Server>) {
             if let Ok(size) = stdin().read_line(&mut line) {
                 // if no bytes were read, we may have hit EOF
                 if size == 0 {
+                    if stdin().is_terminal() {
+                        stop_server();
+                    }
                     break;
                 }
             } else {
@@ -822,16 +860,44 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
     }
 
     std::thread::spawn(move || {
+        let history = if !std::path::Path::new(".vantage/console_history").exists()
+            && std::path::Path::new(".console_history").exists()
+        {
+            std::path::Path::new(".console_history")
+        } else {
+            std::path::Path::new(".vantage/console_history")
+        };
+        if let Some(parent) = history.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            warn!("Could not create console history directory: {err}");
+        }
+        if let Err(err) = rl.load_history(history)
+            && !matches!(&err, ReadlineError::Io(e) if e.kind() == ErrorKind::NotFound)
+        {
+            warn!("Could not load console history: {err}");
+        }
         while !SHOULD_STOP.load(Ordering::Relaxed) {
-            let readline = rl.readline("$ ");
+            let readline = rl.readline("> ");
             match readline {
                 Ok(line) => {
                     // Vanilla ignores an empty console line instead of answering with an unknown-command error.
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let _ = rl.add_history_entry(line.clone());
-                    if tx.blocking_send(line).is_err() {
+                    // Persist here, before dispatch, so even "stop" is remembered.
+                    // Plugin permission prompts share the editor but never enter this path.
+                    if let Err(err) = rl.add_history_entry(line.as_str()).and_then(|added| {
+                        if added {
+                            rl.append_history(history)
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        warn!("Could not save console history: {err}");
+                    }
+                    if tx.blocking_send(line.trim_start().to_owned()).is_err() {
                         break;
                     }
 

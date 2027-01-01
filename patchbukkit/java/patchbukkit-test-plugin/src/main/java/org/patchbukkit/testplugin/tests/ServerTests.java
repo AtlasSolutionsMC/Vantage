@@ -256,6 +256,7 @@ public final class ServerTests {
 
         boolean refreshed = world.refreshChunk(0, 0);
         assertTrue(refreshed, "refreshChunk(0, 0)");
+        assertTrue(!world.refreshChunk(1800000, 1800000), "refresh must not load a missing chunk");
 
         var seeing = world.getPlayersSeeingChunk(0, 0);
         assertNotNull(seeing, "getPlayersSeeingChunk");

@@ -9,7 +9,7 @@ use crate::source::{CommandSource, DummySource, ReturnValue};
 use pumpkin_util::text::TextComponent;
 use rustc_hash::FxHashMap;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Represents the current stage of the chain.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -87,6 +87,10 @@ pub struct CommandContext<'a, S: CommandSource = DummySource> {
     /// The command stored in this context which
     /// is run to get a command result.
     pub command: Option<Command<S>>,
+
+    /// Whether this command is the continuation of `return run`.
+    pub returning: bool,
+    completion: OnceLock<Option<ReturnValue>>,
 }
 
 impl<S: CommandSource> std::ops::Deref for CommandContext<'_, S> {
@@ -111,9 +115,16 @@ impl<S: CommandSource> CommandContext<'_, S> {
             modifier: self.modifier.clone(),
             forks: self.forks,
             command: self.command.clone(),
+            returning: self.returning,
+            completion: OnceLock::new(),
             tree: self.tree,
             root: self.root,
         }
+    }
+
+    /// Override the normal integer result. Falling through a function reports no result.
+    pub fn set_completion(&self, value: Option<ReturnValue>) {
+        let _ = self.completion.set(value);
     }
 
     /// Returns the child immediately below this node.
@@ -263,20 +274,40 @@ impl<'a, S: CommandSource> ContextChain<'a, S> {
         result_consumer: &dyn ResultConsumer<S>,
         forked_mode: bool,
     ) -> Result<i32, CommandSyntaxError> {
-        let context_to_use = executable.with_source(source.clone());
+        Self::run_command(executable, source, result_consumer, forked_mode, None)
+    }
+
+    fn run_command(
+        executable: &CommandContext<'a, S>,
+        source: &Arc<S>,
+        result_consumer: &dyn ResultConsumer<S>,
+        forked_mode: bool,
+        return_to: Option<fn(&S, ReturnValue)>,
+    ) -> Result<i32, CommandSyntaxError> {
+        let mut context_to_use = executable.with_source(source.clone());
+        context_to_use.returning = return_to.is_some();
 
         let result = executable.command.as_ref().map_or_else(
             || panic!("Expected `executable` to be executable"),
             |command| command.execute(&context_to_use),
         );
 
-        // One fallible call keeps this frame small; nested functions recurse through it.
-        let reported = result
-            .as_ref()
-            .map_or(ReturnValue::Failure, |value| ReturnValue::Success(*value));
-        result_consumer.on_command_completion(&context_to_use, reported)?;
+        let reported = match &result {
+            Ok(value) => context_to_use
+                .completion
+                .get()
+                .copied()
+                .unwrap_or(Some(ReturnValue::Success(*value))),
+            Err(_) => Some(ReturnValue::Failure),
+        };
+        if let Some(value) = reported {
+            result_consumer.on_command_completion(&context_to_use, value)?;
+        }
+        if let Some(finish) = return_to {
+            finish(source, reported.unwrap_or(ReturnValue::Failure));
+        }
         if forked_mode {
-            Ok(i32::from(result.is_ok()))
+            Ok(i32::from(reported.is_some_and(ReturnValue::success_value)))
         } else {
             result
         }
@@ -293,10 +324,15 @@ impl<'a, S: CommandSource> ContextChain<'a, S> {
         }
 
         let mut forked_mode = false;
+        let mut return_to = None;
         let mut current_sources: Vec<Arc<S>> = vec![source.clone()];
 
         for modifier in &self.modifiers {
             forked_mode |= modifier.forks;
+            if let RedirectModifier::Return(finish) = modifier.modifier {
+                return_to = Some(finish);
+                continue;
+            }
 
             let mut next_sources = Vec::new();
             for source in current_sources {
@@ -306,18 +342,25 @@ impl<'a, S: CommandSource> ContextChain<'a, S> {
                 next_sources.append(&mut to_add);
             }
             if next_sources.is_empty() {
+                if let Some(finish) = return_to {
+                    finish(source, ReturnValue::Failure);
+                }
                 return Ok(0);
             }
             current_sources = next_sources;
         }
 
+        if return_to.is_some() {
+            current_sources.truncate(1);
+        }
         let mut result = 0;
         for execution_source in current_sources {
-            result += Self::run_executable(
+            result += Self::run_command(
                 &self.execute,
                 &execution_source,
                 result_consumer,
                 forked_mode,
+                return_to,
             )?;
         }
 
@@ -446,6 +489,8 @@ impl<'a, S: CommandSource> CommandContextBuilder<'a, S> {
             modifier: self.modifier,
             forks: self.forks,
             command: self.command,
+            returning: false,
+            completion: OnceLock::new(),
         }
     }
 

@@ -16,7 +16,38 @@ use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::wrap_degrees;
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::{Color, NamedColor};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub(crate) struct FunctionTrace(Mutex<String>);
+
+impl FunctionTrace {
+    pub(crate) fn line(&self, kind: &str, text: &str) {
+        use std::fmt::Write;
+        const MAX_TRACE_BYTES: usize = 4 * 1024 * 1024;
+        let mut trace = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if trace.len() >= MAX_TRACE_BYTES {
+            return;
+        }
+        if trace.len() + kind.len() + text.len() + 2 > MAX_TRACE_BYTES {
+            trace.push_str("[trace truncated]\n");
+            return;
+        }
+        let _ = writeln!(trace, "{kind} {text}");
+    }
+
+    pub(crate) fn take(&self) -> String {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
 
 pub const REQUIRES_PLAYER: CommandErrorType<0> = CommandErrorType::new(
     translation::java::PERMISSIONS_REQUIRES_PLAYER,
@@ -58,6 +89,8 @@ pub struct CommandSource {
     pub server: Option<Arc<Server>>,
     pub silent: bool,
     pub command_result_taker: ResultValueTaker,
+    pub(crate) function_return: Option<Arc<std::sync::OnceLock<ReturnValue>>>,
+    pub(crate) trace: Option<Arc<FunctionTrace>>,
     pub entity_anchor: EntityAnchor,
 }
 
@@ -73,7 +106,7 @@ impl CommandSource {
     #[must_use]
     // We use it in tests
     #[allow(dead_code)]
-    pub(crate) fn dummy() -> Self {
+    pub fn dummy() -> Self {
         Self {
             output: CommandSender::Dummy,
             world: None,
@@ -85,6 +118,8 @@ impl CommandSource {
             server: None,
             silent: false,
             command_result_taker: ResultValueTaker::new(),
+            function_return: None,
+            trace: None,
             entity_anchor: EntityAnchor::Feet,
         }
     }
@@ -112,6 +147,8 @@ impl CommandSource {
             server: Some(server),
             silent: false,
             command_result_taker: ResultValueTaker(Vec::new()),
+            function_return: None,
+            trace: None,
             entity_anchor: EntityAnchor::Feet,
         }
     }
@@ -120,19 +157,7 @@ impl CommandSource {
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_output(self, output: CommandSender) -> Self {
-        Self {
-            output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { output, ..self }
     }
 
     /// Returns a new [`CommandSource`] with the specified world and
@@ -140,17 +165,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_world(self, world: Arc<World>) -> Self {
         Self {
-            output: self.output,
             world: Some(world),
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: true,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -164,14 +180,9 @@ impl CommandSource {
             output: self.output,
             world: self.world,
             entity: Some(entity),
-            position: self.position,
-            rotation: self.rotation,
             name,
             display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -179,38 +190,14 @@ impl CommandSource {
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_position(self, position: Vector3<f64>) -> Self {
-        Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { position, ..self }
     }
 
     /// Returns a new [`CommandSource`] with the specified rotation and
     /// everything else from the `source` provided.
     #[must_use]
     pub fn with_rotation(self, rotation: Vector2<f32>) -> Self {
-        Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
-        }
+        Self { rotation, ..self }
     }
 
     /// Merges the given takers with this one, returning a new [`CommandSource`] with
@@ -226,17 +213,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_silent(self) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
             silent: true,
-            command_result_taker: self.command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -245,17 +223,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_command_result_taker(self, command_result_taker: ResultValueTaker) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: self.silent,
             command_result_taker,
-            entity_anchor: self.entity_anchor,
+            ..self
         }
     }
 
@@ -264,17 +233,8 @@ impl CommandSource {
     #[must_use]
     pub fn with_entity_anchor(self, entity_anchor: EntityAnchor) -> Self {
         Self {
-            output: self.output,
-            world: self.world,
-            entity: self.entity,
-            position: self.position,
-            rotation: self.rotation,
-            name: self.name,
-            display_name: self.display_name,
-            server: self.server,
-            silent: true,
-            command_result_taker: self.command_result_taker,
             entity_anchor,
+            ..self
         }
     }
 
@@ -385,6 +345,10 @@ impl CommandSource {
 
     /// Sends a message to this source.
     pub fn send_message(&self, message: TextComponent) {
+        if let Some(trace) = &self.trace {
+            trace.line("[M]", &message.get_text());
+            return;
+        }
         if !self.silent {
             self.output.send_message(message);
         }
@@ -402,7 +366,14 @@ impl CommandSource {
         let Some(server) = &self.server else {
             return;
         };
-        if server.level_info.load().game_rules.send_command_feedback {
+        if self
+            .world
+            .as_ref()
+            .map_or(&server.level_info, |world| &world.level_info)
+            .load()
+            .game_rules
+            .send_command_feedback
+        {
             let output_player = match &self.output {
                 CommandSender::Player(sender) => Some(sender),
                 _ => None,
@@ -419,6 +390,10 @@ impl CommandSource {
 
     /// Sends feedback to this source.
     pub fn send_feedback(&self, message: TextComponent, broadcast_to_ops: bool) {
+        if let Some(trace) = &self.trace {
+            trace.line("[M]", &message.get_text());
+            return;
+        }
         if !self.silent {
             let should_send_to_output = self.output.should_receive_feedback();
             let should_send_to_ops =
@@ -442,6 +417,10 @@ impl CommandSource {
     /// However, there are still use cases of this function to send an error
     /// without reporting command failure directly.
     pub fn send_error(&self, error: TextComponent) {
+        if let Some(trace) = &self.trace {
+            trace.line("[E]", &error.get_text());
+            return;
+        }
         if !self.silent && self.output.should_track_output() {
             self.output.send_message(
                 TextComponent::empty()
@@ -464,7 +443,23 @@ impl CommandSource {
                 self.output,
                 crate::command::CommandSender::Console | crate::command::CommandSender::Dummy
             ),
-            |server| self.output.has_permission(server, permission),
+            |server| {
+                // FunctionCommand.modifySenderForExecution caps the caller at gamemaster.
+                if self.function_return.is_some() {
+                    return match &self.output {
+                        CommandSender::Player(player) => player.has_permission_at_level(
+                            server,
+                            permission,
+                            player
+                                .permission_lvl
+                                .load()
+                                .min(pumpkin_util::PermissionLvl::Two),
+                        ),
+                        _ => CommandSender::Dummy.has_permission(server, permission),
+                    };
+                }
+                self.output.has_permission(server, permission)
+            },
         )
     }
 
@@ -493,6 +488,7 @@ impl pumpkin_command::source::CommandSource for CommandSource {
 
     fn call_result(&self, result: ReturnValue) -> Result<(), CommandSyntaxError> {
         if result.success_value()
+            && self.function_return.is_none()
             && let crate::command::CommandSender::CommandBlock(block_entity, ..) = &self.output
         {
             block_entity

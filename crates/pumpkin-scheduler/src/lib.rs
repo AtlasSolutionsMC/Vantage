@@ -30,6 +30,7 @@ mod domain;
 mod error;
 mod global;
 mod region;
+mod region_tasks;
 mod scheduler;
 mod task;
 mod world;
@@ -45,6 +46,7 @@ pub use region::{
     RegionContext, RegionInvocation, RegionInvocationGuard, RegionOwner, RegionOwnerToken,
     RegionRoute, RegionScheduler, RegionSession,
 };
+pub use region_tasks::{RegionTask, RegionTaskRegistry, RegionTaskTarget};
 pub use scheduler::{SchedulerConfig, SchedulerService, SchedulerSnapshot, SchedulerState};
 pub use task::{
     SchedulerTaskId, TaskCompletion, TaskContext, TaskFuture, TaskHandle, TaskRequest, TaskWork,

@@ -98,7 +98,7 @@ impl Default for NetherNetConfig {
             enabled: true,
             address,
             external_ip: None,
-            identity_key: "nethernet-key.der".into(),
+            identity_key: ".vantage/nethernet-key.der".into(),
             stun_servers: Vec::new(),
         }
     }
@@ -174,7 +174,7 @@ impl Default for BedrockConfig {
             view_distance,
             simulation_distance,
             compression: CompressionConfig::default(),
-            motd: "A blazingly fast Pumpkin server!".to_string(),
+            motd: "A Vantage server".to_string(),
             username_prefix: String::new(),
             replace_username_spaces: true,
             authentication: BedrockAuthenticationConfig::default(),

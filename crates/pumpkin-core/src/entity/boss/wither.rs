@@ -40,6 +40,7 @@ use crate::{
         ai::pathfinder::Navigator,
         ai::target_match::TargetMatch,
         ai::target_predicate::TargetPredicate,
+        item::ItemEntity,
         living::LivingEntity,
         mob::{Mob, MobEntity, RangedAttackMob},
         player::Player,
@@ -665,10 +666,10 @@ impl Mob for WitherEntity {
 
     fn pre_drop_death_loot(&self) {
         if Mob::should_drop_loot(self) {
-            self.get_entity().spawn_at_location_with_lifetime(
+            self.get_entity().spawn_at_location_with(
                 ItemStack::new(1, &Item::NETHER_STAR),
                 Vector3::default(),
-                true,
+                ItemEntity::set_extended_lifetime,
             );
         }
     }

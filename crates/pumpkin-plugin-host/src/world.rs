@@ -1093,6 +1093,25 @@ impl WorldHandle {
         self.0.level.is_chunk_loaded(&Vector2::new(x, z))
     }
 
+    /// Queues a loaded chunk for retransmission to players who already hold it.
+    #[must_use]
+    pub fn refresh_chunk(&self, x: i32, z: i32) -> bool {
+        let pos = Vector2::new(x, z);
+        if !self.0.level.is_chunk_loaded(&pos) {
+            return false;
+        }
+        for player in self.0.players.load().iter() {
+            let mut sender = player
+                .chunk_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sender.is_chunk_sent(&pos) {
+                sender.enqueue_chunk(pos);
+            }
+        }
+        true
+    }
+
     /// Returns whether the chunk at the specified chunk coordinates has already been generated on disk or in memory.
     pub async fn is_chunk_generated(&self, x: i32, z: i32) -> bool {
         self.0.level.is_chunk_generated(Vector2::new(x, z)).await
@@ -1377,7 +1396,7 @@ impl WorldHandle {
 
     /// Sets the shared spawn location for this world.
     pub fn set_spawn_location(&self, location: WorldSpawnLocation) {
-        let current_info = self.0.level_info.load();
+        let current_info = self.0.save_info.load();
         let mut new_info = (**current_info).clone();
         new_info.spawn_dimension = self.0.dimension.minecraft_name.to_string();
         new_info.spawn_x = location.pos.x;
@@ -1385,7 +1404,7 @@ impl WorldHandle {
         new_info.spawn_z = location.pos.z;
         new_info.spawn_yaw = location.yaw;
         new_info.spawn_pitch = location.pitch;
-        self.0.level_info.store(Arc::new(new_info));
+        self.0.save_info.store(Arc::new(new_info));
     }
 
     /// Gets the highest non-air block Y coordinate at the specified X and Z.

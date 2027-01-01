@@ -3,6 +3,7 @@ use crate::command::context::command_context::CommandContext;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
+use crate::server::Server;
 
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
@@ -18,7 +19,7 @@ struct DifficultyQueryExecutor;
 
 impl CommandExecutor for DifficultyQueryExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
-        let difficulty = context.server().get_difficulty();
+        let difficulty = context.world().level_info.load().difficulty;
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -42,10 +43,9 @@ struct DifficultySetExecutor(Difficulty);
 impl CommandExecutor for DifficultySetExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let difficulty = self.0;
-        let server = context.server();
 
         {
-            let level_info = server.level_info.load();
+            let level_info = context.world().level_info.load();
 
             if level_info.difficulty == difficulty {
                 return Err(
@@ -57,9 +57,7 @@ impl CommandExecutor for DifficultySetExecutor {
             }
         }
 
-        server.set_difficulty(difficulty, true);
-
-        let effective = server.get_difficulty();
+        let effective = Server::set_world_difficulty(context.world(), difficulty);
 
         context.source.send_feedback(
             TextComponent::translate_cross(

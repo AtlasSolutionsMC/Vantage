@@ -31,6 +31,36 @@ public final class FoliaSchedulerTests {
         this.entity = entity;
     }
 
+    // The normal suite waits inside a command, which can hold the host tick permit.
+    // Exercise native callbacks outside that command and leave a pending task for teardown.
+    public static void verifyNativeRegionCallbacks(JavaPlugin plugin) {
+        Bukkit.getRegionScheduler().execute(plugin, Bukkit.getWorlds().getFirst(), 0, 0, () -> checkCallbacks(plugin));
+    }
+
+    private static void checkCallbacks(JavaPlugin plugin) {
+        var scheduler = Bukkit.getRegionScheduler();
+        var world = Bukkit.getWorlds().getFirst();
+        var order = new java.util.ArrayList<Integer>();
+        var cancelled = scheduler.runDelayed(plugin, world, 0, 0, task -> order.add(-1), 2);
+        cancelled.cancel();
+        scheduler.run(plugin, world, 0, 0, task -> order.add(1));
+        scheduler.run(plugin, world, 0, 0, task -> order.add(2));
+        scheduler.runAtFixedRate(plugin, world, 0, 0, task -> {
+            order.add(3);
+            if (order.size() >= 4) task.cancel();
+        }, 2, 2);
+        scheduler.runDelayed(plugin, world, 0, 0, task -> {
+            if (!order.equals(java.util.List.of(1, 2, 3, 3)) || !cancelled.isCancelled()
+                    || !task.getClass().getName().equals("org.patchbukkit.bootstrap.FoliaTasks")) {
+                throw new AssertionError("Region callback order or owner: " + order + " " + task.getClass());
+            }
+            plugin.getLogger().info("Native region FIFO, cancellation and repeat passed: " + order);
+        }, 10);
+        scheduler.runDelayed(plugin, world, 0, 0, task -> {
+            throw new AssertionError("Unloaded plugin received a callback");
+        }, 72000);
+    }
+
     @ConformanceTest(name = "Folia AsyncScheduler.runNow executes task", category = TestCategory.SCHEDULER)
     public void testAsyncSchedulerRunNow() throws InterruptedException {
         AsyncScheduler async = Bukkit.getAsyncScheduler();

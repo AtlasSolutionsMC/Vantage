@@ -1,8 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        LazyLock, Mutex, MutexGuard, PoisonError,
-    },
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -115,6 +113,12 @@ pub fn ffi_native_bridge_owns_folia_target_impl(query: OwnershipQuery) -> Option
         Some(id) => scheduler::owns_entity(uuid, id),
         None => scheduler::owns_chunks(uuid, query.min_x, query.min_z, query.max_x, query.max_z),
     })
+}
+
+pub fn ffi_native_bridge_refresh_chunk_impl(query: OwnershipQuery) -> Option<bool> {
+    let uuid = uuid::Uuid::parse_str(&query.target?.value).ok()?;
+    let world = super::world::find_world_exact(uuid)?;
+    Some(world.refresh_chunk(query.min_x, query.min_z))
 }
 
 pub fn ffi_native_bridge_is_chunk_loaded_impl(query: OwnershipQuery) -> Option<bool> {
@@ -265,9 +269,22 @@ pub fn dispatch(handler: u32) -> bool {
     let Some((handler, generation)) = tasks().begin(dispatch_id) else {
         return false;
     };
-    tracing::debug!(handler, generation, dispatch_id, retired, "Entering Folia JNI dispatch");
+    tracing::debug!(
+        handler,
+        generation,
+        dispatch_id,
+        retired,
+        "Entering Folia JNI dispatch"
+    );
     let repeat = run_folia_task(handler, generation, retired);
-    tracing::debug!(handler, generation, dispatch_id, retired, repeat, "Returned from Folia JNI dispatch");
+    tracing::debug!(
+        handler,
+        generation,
+        dispatch_id,
+        retired,
+        repeat,
+        "Returned from Folia JNI dispatch"
+    );
     let mut state = tasks();
     if !repeat || retired {
         let removed = state.remove(handler, dispatch_id);
@@ -311,5 +328,53 @@ async fn run_async(handler: u32, mut deadline: Instant, period: u64) {
                 Instant::now()
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_callbacks_cannot_touch_reused_handlers() {
+        let mut tasks = Tasks::default();
+        let mut key = TaskKey {
+            handler: 7,
+            generation: 1,
+        };
+        let old = tasks.reserve(&key).unwrap();
+        assert!(tasks.reserve(&key).is_none());
+        assert_eq!(tasks.begin(old), Some((7, 1)));
+        assert!(tasks.begin(old).is_none());
+        assert!(tasks.remove(7, old).is_some());
+        key.generation = 2;
+        let new = tasks.reserve(&key).unwrap();
+        assert_ne!(old, new);
+        assert!(tasks.begin(old).is_none());
+        assert!(tasks.remove(7, old).is_none());
+        assert_eq!(tasks.begin(new), Some((7, 2)));
+    }
+
+    #[test]
+    fn shutdown_blocks_pending_and_new_callbacks() {
+        let mut tasks = Tasks::default();
+        let id = tasks
+            .reserve(&TaskKey {
+                handler: 1,
+                generation: 1,
+            })
+            .unwrap();
+        tasks.stopping = true;
+        assert!(tasks.begin(id).is_none());
+        assert!(
+            tasks
+                .reserve(&TaskKey {
+                    handler: 2,
+                    generation: 1
+                })
+                .is_none()
+        );
+        assert!(tasks.remove(1, id).is_some());
+        assert!(tasks.handlers.is_empty());
     }
 }

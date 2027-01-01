@@ -634,7 +634,8 @@ public final class VirtualChannelManager {
             writeVarInt(loginSuccess, 0); // 0 properties
             loginSuccess.writeLong(0L);   // sessionId MSB (26.2+)
             loginSuccess.writeLong(0L);   // sessionId LSB (26.2+)
-            channel.writeAndFlush(loginSuccess);
+            loginSuccess.writeByte(0);    // 26.4 login options; the virtual pipeline carries plain frames
+            channel.writeAndFlush(loginSuccess).syncUninterruptibly();
 
             // 3. Inbound LoginSuccessAck (0x03 in LOGIN -> transitions decoder to CONFIGURATION)
             ByteBuf loginAck = channel.alloc().buffer();
@@ -644,7 +645,7 @@ public final class VirtualChannelManager {
             // 4. Outbound ConfigurationEnd (0x03 in CONFIGURATION -> transitions encoder to PLAY)
             ByteBuf configEnd = channel.alloc().buffer();
             writeVarInt(configEnd, 0x03);
-            channel.writeAndFlush(configEnd);
+            channel.writeAndFlush(configEnd).syncUninterruptibly();
 
             // 5. Inbound ConfigurationEndAck (0x03 in CONFIGURATION -> transitions decoder to PLAY)
             ByteBuf configAck = channel.alloc().buffer();
@@ -652,15 +653,7 @@ public final class VirtualChannelManager {
             channel.fireInbound(configAck);
 
             // 6. Bind authentic Paper outbound encoder & terminal connection handler for PLAY state.
-            for (String handlerName : new java.util.ArrayList<>(channel.pipeline().names())) {
-                if (!PatchBukkitVirtualChannel.isDefaultHandlerName(handlerName)) {
-                    if (handlerName.contains("encoder") && channel.pipeline().get("pre-" + handlerName) == null) {
-                        channel.pipeline().addBefore(handlerName, "pre-" + handlerName, new io.netty.channel.ChannelOutboundHandlerAdapter());
-                    } else if (handlerName.contains("decoder") && channel.pipeline().get("pre-" + handlerName) == null) {
-                        channel.pipeline().addAfter(handlerName, "pre-" + handlerName, new io.netty.channel.ChannelInboundHandlerAdapter());
-                    }
-                }
-            }
+            // Plugins own their pipeline names, including optional pre-translation handlers.
             if (channel.pipeline().get("encoder") != null) {
                 channel.pipeline().replace("encoder", "encoder", new net.minecraft.network.PacketEncoder<>(outboundProtocol));
             }
@@ -700,7 +693,7 @@ public final class VirtualChannelManager {
                             dedicatedServer.usesAuthentication(),
                             dedicatedServer.enforceSecureProfile()
                     );
-            channel.writeAndFlush(loginPacket);
+            channel.writeAndFlush(loginPacket).syncUninterruptibly();
         } catch (Throwable t) {
             LOGGER.log(Level.WARNING, "[VirtualChannelManager] Failed to simulate login lifecycle for " + uuid, t);
         } finally {

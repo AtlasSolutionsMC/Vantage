@@ -30,6 +30,23 @@ pub fn parse_condition(value: &Value) -> Option<Condition> {
     parse_condition_with_predicates(value, &|_| None)
 }
 
+/// Command modifiers must reject an invalid step instead of applying a partial sequence.
+#[must_use]
+pub fn parse_item_modifier(
+    value: &Value,
+    predicates: &impl Fn(&str) -> Option<Value>,
+) -> Option<Vec<Function>> {
+    let parser = Parser { predicates };
+    for step in many(value) {
+        if let Some(conditions) = step.get("condition").or_else(|| step.get("conditions")) {
+            parser.condition(conditions, 0)?;
+        }
+    }
+    let expected = many(value).len();
+    let functions = parser.parse_functions(value);
+    (functions.len() == expected).then_some(functions)
+}
+
 /// Parses a loot table with a resolver for named predicate definitions.
 pub fn parse_loot_table_with_predicates(
     json: &str,
@@ -484,11 +501,15 @@ impl<R: Fn(&str) -> Option<Value>> Parser<'_, R> {
         all(conditions)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn functions(&self, value: &Value) -> Vec<Function> {
         let Some(functions) = value.get("modifier").or_else(|| value.get("functions")) else {
             return Vec::new();
         };
+        self.parse_functions(functions)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_functions(&self, functions: &Value) -> Vec<Function> {
         many(functions)
             .iter()
             .filter_map(|function| {

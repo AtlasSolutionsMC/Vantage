@@ -34,7 +34,7 @@ public class ProtocolPluginsLoadTest {
     @BeforeAll
     public static void setUp() throws Exception {
         TestPluginConfiguration.install(true);
-        HeadlessPaperServer.boot(root);
+        assertNotNull(HeadlessPaperServer.boot(root), "Headless Paper must be available for plugin tests");
 
         testPluginsDir = Path.of("build", "test-plugins");
         Files.createDirectories(testPluginsDir);
@@ -76,6 +76,17 @@ public class ProtocolPluginsLoadTest {
         // Test enable
         assertDoesNotThrow(() -> Bukkit.getPluginManager().enablePlugin(plugin));
         assertTrue(plugin.isEnabled(), "PacketEvents should be enabled");
+        assertPacketEventsReady(plugin, "com.github.retrooper.packetevents");
+    }
+
+    // These plugins catch initialization errors internally and can remain enabled after a failure.
+    private static void assertPacketEventsReady(Plugin plugin, String namespace) throws Exception {
+        ClassLoader loader = plugin.getClass().getClassLoader();
+        Class<?> entry = Class.forName(namespace + ".PacketEvents", true, loader);
+        Object api = entry.getMethod("getAPI").invoke(null);
+        Class<?> type = Class.forName(namespace + ".PacketEventsAPI", true, loader);
+        assertEquals(true, type.getMethod("isLoaded").invoke(api), plugin.getName());
+        assertEquals(true, type.getMethod("isInitialized").invoke(api), plugin.getName());
     }
 
     @Test
@@ -97,8 +108,12 @@ public class ProtocolPluginsLoadTest {
 
     @Test
     public void testLoadGrimAC() throws Exception {
-        File grimFile = ensurePluginJar("GrimAC.jar", "https://cdn.modrinth.com/data/LJNGWSvH/versions/nKI7MWZj/grimac-bukkit-2.3.74-f5bbe9c.jar");
+        String filename = "grimac-bukkit-2.3.76-6fa07ea.jar";
+        File grimFile = ensurePluginJar(filename, "https://cdn.modrinth.com/data/LJNGWSvH/versions/jBzOzsEO/" + filename);
         assertTrue(grimFile.exists(), "GrimAC jar must exist");
+        assertEquals("aa2f0944714178b5cbe3e4a6e02f6c48e990d845cb94abcc1f42ec88b05f191c",
+                java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(Files.readAllBytes(grimFile.toPath()))), "GrimAC release checksum must match");
 
         Plugin plugin = Bukkit.getPluginManager().loadPlugin(grimFile);
         assertNotNull(plugin, "GrimAC plugin must load successfully");
@@ -106,6 +121,7 @@ public class ProtocolPluginsLoadTest {
 
         assertDoesNotThrow(() -> Bukkit.getPluginManager().enablePlugin(plugin));
         assertTrue(plugin.isEnabled(), "GrimAC should be enabled");
+        assertPacketEventsReady(plugin, "ac.grim.grimac.shaded.packetevents");
 
         org.bukkit.entity.Player player = VirtualChannelManager.getInstance()
                 .getOrCreateServerPlayer(java.util.UUID.randomUUID(), "GrimTester", 999)

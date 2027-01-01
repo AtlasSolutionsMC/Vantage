@@ -71,7 +71,7 @@ impl EntityBase for EvokerFangsEntity {
                     if cand.get_living_entity().is_none()
                         || cand.is_spectator()
                         || !cand_ent.is_alive()
-                        || cand_ent.invulnerable.load(Ordering::Relaxed)
+                        || cand_ent.is_invulnerable()
                         || owner
                             .as_ref()
                             .is_some_and(|owner| owner.get_entity().entity_id == cand_ent.entity_id)

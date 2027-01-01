@@ -15,7 +15,9 @@ use pumpkin_world::world::BlockFlags;
 use rand::RngExt;
 
 use crate::block::blocks::fire::FireBlockBase;
+use crate::entity::living::LivingEntity;
 use crate::entity::player::Player;
+use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::entity::{Entity, EntityBase};
 use crate::server::Server;
 use crate::world::World;
@@ -32,6 +34,57 @@ pub struct LightningBoltEntity {
 }
 
 impl LightningBoltEntity {
+    fn nearby_entities(&self, radius: f64) -> Vec<Arc<dyn EntityBase>> {
+        let pos = self.entity.pos.load();
+        let area = BoundingBox::new(
+            Vector3::new(pos.x - radius, pos.y - radius, pos.z - radius),
+            Vector3::new(pos.x + radius, pos.y + 6.0 + radius, pos.z + radius),
+        );
+        let mut entities = self.entity.world.load().get_all_at_box(&area);
+        entities.retain(|target| {
+            let base = target.get_entity();
+            base.entity_id != self.entity.entity_id
+                && target
+                    .get_living_entity()
+                    .map_or_else(|| base.is_alive(), LivingEntity::is_alive)
+        });
+        entities
+    }
+
+    fn trigger_lightning_strike(&self) {
+        let pos = self.entity.pos.load();
+        let mut bystanders = self.nearby_entities(15.0);
+        let hit = self
+            .hit_entities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bystanders.retain(|target| !hit.contains(&target.get_entity().entity_id));
+        drop(hit);
+        for player in self.entity.world.load().players.load().iter() {
+            let distance = player.position().squared_distance_to_vec(&pos).sqrt();
+            if distance >= 256.0 {
+                continue;
+            }
+            let trigger = |bystander_type| {
+                player.trigger_advancement(AdvancementTrigger::LightningStrike {
+                    bystander_type,
+                    blocks_set_on_fire: self.get_blocks_set_on_fire(),
+                    distance,
+                });
+            };
+            if bystanders.is_empty() {
+                trigger(None);
+            } else {
+                for target in &bystanders {
+                    trigger(Some(format!(
+                        "minecraft:{}",
+                        target.get_entity().entity_type.resource_name
+                    )));
+                }
+            }
+        }
+    }
+
     pub fn new(entity: Entity) -> Self {
         entity.no_physics.store(true, Ordering::Relaxed);
         let seed = rand::rng().random::<i64>();
@@ -229,6 +282,7 @@ impl EntityBase for LightningBoltEntity {
         if new_life < 0 {
             let flashes = self.flashes.load(Ordering::Relaxed);
             if flashes == 0 {
+                self.trigger_lightning_strike();
                 entity.remove();
                 return;
             } else if new_life < -rand::rng().random_range(0..10) {
@@ -242,46 +296,22 @@ impl EntityBase for LightningBoltEntity {
 
         let current_life = self.life.load(Ordering::Relaxed);
         if current_life >= 0 && !self.visual_only.load(Ordering::Relaxed) {
-            let world = entity.world.load();
-            let pos = entity.pos.load();
-
-            let damage_box = BoundingBox::new(
-                Vector3::new(pos.x - 3.0, pos.y - 3.0, pos.z - 3.0),
-                Vector3::new(pos.x + 3.0, pos.y + 9.0, pos.z + 3.0),
-            );
-
-            let entities = world.get_all_at_box(&damage_box);
-            if let Ok(mut hit_guard) = self.hit_entities.lock() {
-                for hit_entity in entities {
-                    if hit_entity.get_entity().entity_id == entity.entity_id {
-                        continue;
-                    }
-                    let hit_id = hit_entity.get_entity().entity_id;
-                    if hit_guard.insert(hit_id) {
-                        hit_entity.on_lightning_strike(hit_entity.as_ref(), self);
-                        if let Some(player) = self.get_cause() {
-                            let type_name = format!(
-                                "minecraft:{}",
-                                hit_entity.get_entity().entity_type.resource_name
-                            );
-                            player.trigger_advancement(
-                                crate::entity::player::advancement::trigger::AdvancementTrigger::ChanneledLightning {
-                                    victim_type: type_name.clone(),
-                                },
-                            );
-                            let distance = (player
-                                .position()
-                                .squared_distance_to_vec(&self.entity.pos.load()))
-                            .sqrt();
-                            player.trigger_advancement(
-                                crate::entity::player::advancement::trigger::AdvancementTrigger::LightningStrike {
-                                    bystander_type: Some(type_name),
-                                    blocks_set_on_fire: self.blocks_set_on_fire.load(Ordering::Relaxed),
-                                    distance,
-                                },
-                            );
-                        }
-                    }
+            let entities = self.nearby_entities(3.0);
+            for target in &entities {
+                target.on_lightning_strike(target.as_ref(), self);
+            }
+            self.hit_entities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(entities.iter().map(|target| target.get_entity().entity_id));
+            if let Some(player) = self.get_cause() {
+                for target in &entities {
+                    player.trigger_advancement(AdvancementTrigger::ChanneledLightning {
+                        victim_type: format!(
+                            "minecraft:{}",
+                            target.get_entity().entity_type.resource_name
+                        ),
+                    });
                 }
             }
         }

@@ -33,6 +33,11 @@ pub fn load_or_create_identity_key(path: &Path) -> std::io::Result<Arc<SigningKe
                 return Ok(Arc::new(key));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
                 let key = loop {
                     let bytes = rand::random::<[u8; 48]>();
                     if let Ok(key) = SigningKey::from_slice(&bytes) {
@@ -55,7 +60,10 @@ pub fn load_or_create_identity_key(path: &Path) -> std::io::Result<Arc<SigningKe
                         file.sync_all()?;
                         return Ok(Arc::new(key));
                     }
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        // A dangling symlink must not trigger an endless retry.
+                        std::fs::metadata(path)?;
+                    }
                     Err(error) => return Err(error),
                 }
             }

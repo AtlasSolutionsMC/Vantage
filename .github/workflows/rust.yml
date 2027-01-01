@@ -458,7 +458,7 @@ jobs:
       contents: write
     needs: [build_release, build_android_release]
     runs-on: ubuntu-latest
-    if: github.repository == 'Pumpkin-MC/Pumpkin' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.repository == 'AtlasSolutionsMC/Vantage' && github.event_name == 'push' && github.ref == 'refs/heads/master'
     steps:
       - uses: actions/checkout@v7
       - name: Download prebuilt binary artifacts

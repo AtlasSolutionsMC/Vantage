@@ -1760,3 +1760,22 @@ async fn patrols_and_phantoms_can_be_enabled_during_precipitation()
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn closed_world_releases_indexed_entities() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    let world = world(&folder);
+    let cow = CowEntity::new(Entity::new(
+        world.clone(),
+        Vector3::new(0.0, 64.0, 0.0),
+        &EntityType::COW,
+    ));
+    let weak = Arc::downgrade(&cow);
+    world.add_entity_silent(cow);
+    assert_eq!(world.entities.load().len(), 1);
+    world.level.shutdown().await;
+    world.release_entity_registries();
+    assert!(world.entities.load().is_empty());
+    assert!(weak.upgrade().is_none());
+    Ok(())
+}

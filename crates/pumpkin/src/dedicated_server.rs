@@ -1,11 +1,12 @@
 use std::{
+    io::Write,
     process::exit,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
 use pumpkin::DedicatedServerOptions;
-use pumpkin_config::{LoadConfiguration, PumpkinConfig};
+use pumpkin_config::{load_configuration_bundle, migrate_config};
 use pumpkin_core::{
     PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
 };
@@ -17,11 +18,16 @@ use tracing::{debug, info, warn};
 
 use crate::banner;
 
-pub const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEVELOPMENT_NOTICE: &str = "Pumpkin is currently under heavy development!";
-pub const ISSUES_URL: &str = "https://github.com/Pumpkin-MC/Pumpkin/issues";
+pub const DEVELOPMENT_NOTICE: &str = "Vantage is under active development.";
+pub const ISSUES_URL: &str = "https://github.com/AtlasSolutionsMC/Vantage/issues";
 pub const DISCORD_URL: &str = "https://discord.gg/wT8XjrjKkf";
 pub const DONATE_URL: &str = "https://pumpkinmc.org/donate/";
+
+// Logging is initialized only after configuration validation.
+fn startup_error(message: &str, error: &dyn std::fmt::Display) -> ! {
+    let _ = writeln!(std::io::stderr().lock(), "{message}: {error}");
+    exit(1);
+}
 
 #[allow(clippy::too_many_lines)]
 pub async fn run(options: DedicatedServerOptions) {
@@ -29,10 +35,44 @@ pub async fn run(options: DedicatedServerOptions) {
 
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-    let config = PumpkinConfig::load(&exec_dir);
+    if options.migrate_config {
+        if let Err(error) = migrate_config(&exec_dir) {
+            startup_error("Configuration migration failed", &error);
+        }
+        return;
+    }
+    let config_lock = pumpkin_config::acquire_config_lock(&exec_dir).unwrap_or_else(|error| {
+        startup_error("Failed to lock configuration", &error);
+    });
+
+    let new_install = [
+        "pumpkin.toml",
+        "server.properties",
+        "vantage.yaml",
+        "config/pumpkin.yml",
+        "config/pumpkin-world-defaults.yml",
+    ]
+    .iter()
+    .all(|path| !exec_dir.join(path).exists());
+    let (config, vantage_settings) = load_configuration_bundle(&exec_dir).unwrap_or_else(|error| {
+        startup_error("Failed to load configuration", &error);
+    });
+
+    let world_defaults = pumpkin_config::world_files::load_world_defaults(
+        &exec_dir,
+        &config.advanced.world,
+        new_install,
+    )
+    .unwrap_or_else(|error| {
+        startup_error("Failed to load world defaults", &error);
+    });
 
     if options.init_settings {
         exit(0);
+    }
+
+    if let Err(error) = pumpkin_core::data::check_runtime_paths() {
+        startup_error("Runtime data", &error);
     }
 
     let vanilla_data = VanillaData::load();
@@ -83,13 +123,14 @@ pub async fn run(options: DedicatedServerOptions) {
     info!(
         "{}",
         TextComponent::text(format!(
-            "Starting {} {} Java Minecraft (Protocol {}) | {} Bedrock (Protocol {})",
-            TextComponent::text("Pumpkin")
+            "Starting {} {} for Minecraft {} (Protocol {}) | {} Bedrock (Protocol {})",
+            TextComponent::text("Vantage")
                 .color_named(NamedColor::Gold)
                 .to_pretty_console(),
-            TextComponent::text(CARGO_PKG_VERSION.to_string())
+            TextComponent::text(pumpkin_core::BUILD_LABEL.to_string())
                 .color_named(NamedColor::Green)
                 .to_pretty_console(),
+            CURRENT_MC_VERSION,
             TextComponent::text(CURRENT_MC_VERSION.protocol_version().to_string())
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console(),
@@ -116,7 +157,7 @@ pub async fn run(options: DedicatedServerOptions) {
     );
     if cfg!(debug_assertions) {
         warn!(
-            "Pumpkin is running an unoptimized debug build. Do not use this build for performance testing; run `cargo run --release` or use a release binary."
+            "Vantage is running an unoptimized debug build. Do not use this build for performance testing; run `cargo run --release` or use a release binary."
         );
     }
     if !banner_shown {
@@ -184,29 +225,30 @@ pub async fn run(options: DedicatedServerOptions) {
     let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
     let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
 
-    let pumpkin_server = PumpkinServer::new(
-        config.basic,
-        config.advanced,
-        config.telemetry,
+    let pumpkin_server = PumpkinServer::new_with_vantage(
+        config,
         vanilla_data,
         plugin_loaders,
         true,
+        vantage_settings,
+        world_defaults,
     )
     .await
     .unwrap_or_else(|error| {
         tracing::error!("{error}");
         exit(1);
     });
+    let executable = std::env::current_exe().ok();
+    if executable.is_some() {
+        pumpkin_server
+            .server
+            .restart_requested
+            .get_or_init(Default::default);
+    }
     let plugin_wait_time = pumpkin_server.init_plugins().await;
 
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
-    info!(
-        "Started server; took {}",
-        TextComponent::text(format!("{}ms", time_elapsed.as_millis()))
-            .color_named(NamedColor::Gold)
-            .to_pretty_console()
-    );
     let advanced_config = &pumpkin_server.server.advanced_config;
     info!(
         "Server is now running. Connect using port: {}{}{}",
@@ -246,6 +288,10 @@ pub async fn run(options: DedicatedServerOptions) {
         }
     );
 
+    info!(
+        "Done ({:.3}s)! For help, type \"help\"",
+        time_elapsed.as_secs_f64()
+    );
     pumpkin_server.start().await;
 
     info!(
@@ -255,7 +301,28 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
 
-    exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
+    let code = SERVER_EXIT_CODE.load(Ordering::Acquire);
+    if code == 0
+        && pumpkin_server
+            .server
+            .restart_requested
+            .get()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        && let Some(executable) = executable
+    {
+        // Release listener sockets and world handles before starting the replacement.
+        drop(pumpkin_server);
+        drop(config_lock);
+        let mut command = std::process::Command::new(executable);
+        command.args(std::env::args_os().skip(1));
+        #[cfg(unix)]
+        let error = std::os::unix::process::CommandExt::exec(&mut command);
+        #[cfg(not(unix))]
+        let Err(error) = command.spawn() else { exit(0) };
+        tracing::error!("Failed to restart Vantage: {error}");
+        exit(1);
+    }
+    exit(code);
 }
 
 fn print_support_links_and_warning() {
@@ -272,7 +339,7 @@ fn print_support_links_and_warning() {
             .to_pretty_console()
     );
     info!(
-        "Join our {} for community support: {}",
+        "Upstream Pumpkin community {}: {}",
         TextComponent::text("Discord")
             .color_named(NamedColor::DarkBlue)
             .to_pretty_console(),
@@ -281,7 +348,7 @@ fn print_support_links_and_warning() {
             .to_pretty_console()
     );
     info!(
-        "Consider {} to {}",
+        "Consider {} to upstream Pumpkin at {}",
         TextComponent::text("Donating")
             .color_named(NamedColor::DarkPurple)
             .to_pretty_console(),

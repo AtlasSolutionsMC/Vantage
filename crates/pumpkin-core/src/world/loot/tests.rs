@@ -563,7 +563,7 @@ async fn enchanted_count_uses_the_attackers_allowed_equipment_and_float_rounding
         (1150..1600).contains(&bins[1]) && (1150..1600).contains(&bins[2]),
         "{bins:?}"
     );
-    for (base, count, limit, expected) in [(0, 0.5, 0, 2), (0, 0.5, 1, 1), (-2, 1.0, 0, 3)] {
+    for (base, count, limit, expected) in [(0, 0.5, 0, 2), (0, 0.5, 1, 1), (-2i32, 1.0, 0, 3)] {
         let json = format!(
             r#"{{"pools":[{{"entries":[{{"type":"minecraft:item","name":"minecraft:diamond","modifier":[{{"type":"minecraft:set_count","count":{base}}},{{"type":"minecraft:enchanted_count_increase","enchantment":"minecraft:looting","count":{count},"limit":{limit}}}]}}]}}]}}"#
         );

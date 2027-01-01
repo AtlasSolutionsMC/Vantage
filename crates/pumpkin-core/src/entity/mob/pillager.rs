@@ -307,6 +307,15 @@ impl Mob for PillagerEntity {
         Some(&tag::Item::MINECRAFT_PILLAGER_PREFERRED_WEAPONS)
     }
 
+    fn inventory_slot(&self, slot: usize) -> Option<ItemStack> {
+        let index = slot.checked_sub(Self::INVENTORY_SLOT_OFFSET)?;
+        self.inventory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(index)
+            .cloned()
+    }
+
     fn set_inventory_slot(&self, slot: usize, mut stack: ItemStack) -> bool {
         let Some(index) = slot.checked_sub(Self::INVENTORY_SLOT_OFFSET) else {
             return false;

@@ -45,7 +45,7 @@ use pumpkin_data::data_component_impl::Operation;
 use pumpkin_data::data_component_impl::food::{ConsumableImpl, ConsumeAnimation, ConsumeEffect};
 use pumpkin_data::data_component_impl::{
     AttributeModifiersImpl, BlocksAttacksImpl, DeathProtectionImpl, EnchantmentsImpl,
-    EquipmentSlot, EquippableImpl, FoodImpl, UseRemainderImpl,
+    EquipmentSlot, EquippableImpl, FoodImpl, SwingAnimationImpl, UseRemainderImpl,
 };
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::{EntityPose, EntityStatus, EntityType};
@@ -100,6 +100,7 @@ pub struct LivingEntity {
     pub last_damage_taken: AtomicCell<f32>,
     /// The current health level of the entity.
     pub health: AtomicCell<f32>,
+    pub(crate) waypoint_icon: std::sync::Mutex<crate::world::waypoints::Icon>,
     /// The current absorption (yellow hearts) on the entity.
     pub absorption: AtomicCell<f32>,
     pub item_use_time: AtomicI32,
@@ -569,6 +570,7 @@ impl LivingEntity {
                 std::sync::RwLock::new(m)
             },
             health: AtomicCell::new(max_health), // Initial health value from attributes
+            waypoint_icon: std::sync::Mutex::default(),
             entity,
             hurt_cooldown: AtomicI32::new(0),
             arrow_count: AtomicI32::new(0),
@@ -2423,36 +2425,52 @@ impl LivingEntity {
     }
 
     pub fn swing_hand(&self) {
+        self.swing_animation(false, SwingAnimationImpl::default());
+    }
+
+    pub fn swing_off_hand(&self) {
+        self.swing_animation(true, SwingAnimationImpl::default());
+    }
+
+    pub(crate) fn swing_animation(
+        &self,
+        off_hand: bool,
+        animation: pumpkin_data::data_component_impl::SwingAnimationImpl,
+    ) {
         let world = self.entity.world.load();
         let entity_id = self.entity_id();
 
-        let je_packet =
-            pumpkin_protocol::java::client::play::CSwingArm::new(entity_id.into(), false);
+        let mut je_packet = CSwingArm::new(entity_id.into(), off_hand);
+        je_packet.animation = animation;
         let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
             action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
             target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
             data: 0.0,
             swing_source: None,
-            hand: 0,
+            hand: off_hand.into(),
         };
 
         world.broadcast_editioned(&je_packet, &be_packet);
     }
 
-    pub fn swing_off_hand(&self) {
-        let world = self.entity.world.load();
-        let entity_id = self.entity_id();
-
-        let je_packet = CSwingArm::new(entity_id.into(), true);
-        let be_packet = pumpkin_protocol::bedrock::server::animate::SAnimate {
-            action: pumpkin_protocol::bedrock::server::animate::AnimateAction::SwingArm,
-            target_actor_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(entity_id as u64),
-            data: 0.0,
-            swing_source: None,
-            hand: 1,
+    fn steer_configured_mount(&self, player: &crate::entity::player::Player) {
+        use pumpkin_protocol::java::server::play::SPlayerInput;
+        let input = player.last_input.load(Relaxed);
+        let axis = |positive: i8, negative: i8| {
+            f64::from(i8::from(input & positive != 0) - i8::from(input & negative != 0))
         };
-
-        world.broadcast_editioned(&je_packet, &be_packet);
+        let entity = player.get_entity();
+        let yaw = entity.yaw.load();
+        self.entity.set_rotation(yaw, 0.0);
+        self.entity.body_yaw.store(yaw);
+        self.entity.head_yaw.store(yaw);
+        self.movement_input.store(Vector3::new(
+            axis(SPlayerInput::LEFT, SPlayerInput::RIGHT),
+            0.0,
+            axis(SPlayerInput::FORWARD, SPlayerInput::BACKWARD),
+        ));
+        self.jumping.store(input & SPlayerInput::JUMP != 0, Relaxed);
+        self.set_speed(self.get_attribute_value(&Attributes::MOVEMENT_SPEED) as f32);
     }
 
     fn tick_movement(&self, caller: &dyn EntityBase) {
@@ -2467,10 +2485,17 @@ impl LivingEntity {
                 self.no_action_time.fetch_add(2, Relaxed);
             }
         }
-        let client_controlled = caller.get_mob().is_some()
-            && caller
-                .get_controlling_passenger()
-                .is_some_and(|rider| rider.get_player().is_some());
+        let rider = caller
+            .get_mob()
+            .and_then(|_| caller.get_controlling_passenger());
+        let player_rider = rider.as_ref().and_then(|rider| rider.get_player());
+        // Configured mounts use server-side input because clients only steer vanilla mount types.
+        let custom_rider = player_rider.is_some()
+            && crate::entity::mob::configured_mob_ridable(&self.entity) == Some(true);
+        let client_controlled = player_rider.is_some() && !custom_rider;
+        if custom_rider && let Some(player) = player_rider {
+            self.steer_configured_mount(player);
+        }
         if self.jumping_cooldown.load(Relaxed) != 0 {
             self.jumping_cooldown.fetch_sub(1, Relaxed);
         }
@@ -2494,6 +2519,7 @@ impl LivingEntity {
         } else if let Some(mob) = caller.get_mob()
             && !mob.get_mob_entity().is_no_ai()
             && !client_controlled
+            && !custom_rider
         {
             // Prepare old motion before controllers produce this tick's inputs.
             mob.get_mob_entity().server_ai_step(mob, caller);
@@ -2538,6 +2564,8 @@ impl LivingEntity {
 
         if client_controlled {
             self.entity.velocity.store(Vector3::default());
+        } else if custom_rider && !caller.is_immobile() {
+            self.travel(caller);
         } else if effective_ai && !caller.get_mob().is_some_and(|mob| mob.travel(caller)) {
             // A mob with its own travel, e.g. the allay, replaces the default one
             self.travel(caller);
@@ -4521,6 +4549,10 @@ impl LivingEntity {
 
 impl LivingEntity {
     pub fn write_living_nbt(&self, nbt: &mut NbtCompound) {
+        self.waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(nbt);
         // Avoid persisting a lethal fall distance when the entity is dead to prevent death loops
         if self.dead.load(Relaxed) {
             nbt.put_double("fall_distance", 0.0);
@@ -4655,6 +4687,11 @@ impl LivingEntity {
     }
 
     pub fn read_living_nbt_non_mut(&self, nbt: &NbtCompound) {
+        *self
+            .waypoint_icon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::world::waypoints::Icon::read(nbt);
         // A dead entity must not restore a lethal fall distance that re-kills it on spawn.
         if self.dead.load(Relaxed) {
             self.entity.fall_distance.store(0.0);
@@ -7940,7 +7977,7 @@ mod raid_omen_tests {
             let mut pois = world.portal_poi.lock().unwrap();
             assert!(pois.add_poi(home, PoiType::Home));
             assert!(pois.acquire_ticket(&home));
-        }
+        };
         let omen = |duration| Effect {
             effect_type: &StatusEffect::BAD_OMEN,
             duration,

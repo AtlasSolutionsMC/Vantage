@@ -223,6 +223,9 @@ struct AwaitingDelivery {
 pub struct ChunkSender {
     pub pending_chunks: FxHashSet<Vector2<i32>>,
     sent_chunks: FxHashSet<Vector2<i32>>,
+    /// The spawn fetch also posts a publication to the player's listener. Its first
+    /// tick may drain that notification after the centre packet was written.
+    sent_center: Option<(Vector2<i32>, Weak<ChunkData>, u64)>,
     /// Committed Bedrock chunks whose packets are still being encoded.
     awaiting_delivery: FxHashMap<Vector2<i32>, AwaitingDelivery>,
     /// Failed Bedrock encode attempts per chunk.
@@ -236,7 +239,7 @@ pub struct ChunkSender {
     batch_tick: u64,
     /// Monotonic across resets, so a superseded dispatch can never match again.
     next_delivery_token: u64,
-    /// Identity of the sender state that owns the in-flight Java batch slots.
+    /// ACKs carry no world identifier, so the slots belong to the connection.
     sender_state: Arc<()>,
     pub in_flight_batches: u16,
     pub desired_rate: f32,
@@ -250,6 +253,7 @@ impl ChunkSender {
         Self {
             pending_chunks: FxHashSet::default(),
             sent_chunks: FxHashSet::default(),
+            sent_center: None,
             awaiting_delivery: FxHashMap::default(),
             encode_failures: FxHashMap::default(),
             parked_chunks: FxHashMap::default(),
@@ -267,12 +271,11 @@ impl ChunkSender {
     pub fn reset(&mut self) {
         self.pending_chunks.clear();
         self.sent_chunks.clear();
+        self.sent_center = None;
         self.awaiting_delivery.clear();
         self.encode_failures.clear();
         self.parked_chunks.clear();
         self.park_queue.clear();
-        self.sender_state = Arc::new(());
-        self.in_flight_batches = 0;
         self.send_quota = 0.0;
     }
 
@@ -430,6 +433,60 @@ impl ChunkSender {
         self.sent_chunks.insert(pos);
     }
 
+    pub(crate) fn begin_center(&mut self, chunk: &SyncChunk) -> Option<u64> {
+        let pos = Vector2::new(chunk.x, chunk.z);
+        if self.awaiting_delivery.contains_key(&pos) {
+            return None;
+        }
+        self.pending_chunks.remove(&pos);
+        self.parked_chunks.remove(&pos);
+        self.sent_center = Some((pos, Arc::downgrade(chunk), chunk.section.block_revision()));
+        Some(self.begin_delivery(pos))
+    }
+
+    pub(crate) fn center_is_current(&self, pos: Vector2<i32>, token: u64) -> bool {
+        self.awaiting_delivery
+            .get(&pos)
+            .is_some_and(|entry| entry.token == token)
+    }
+
+    pub(crate) fn settle_center(
+        &mut self,
+        pos: Vector2<i32>,
+        token: u64,
+        outcome: &ChunkSendOutcome,
+    ) {
+        if outcome.sent.contains(&pos) {
+            self.mark_delivered(&[(pos, token)]);
+        } else {
+            if self.center_is_current(pos, token)
+                && self
+                    .sent_center
+                    .as_ref()
+                    .is_some_and(|(center, ..)| *center == pos)
+            {
+                self.sent_center = None;
+            }
+            self.fail_delivery(&[(pos, token, outcome.failure(pos))]);
+        }
+    }
+
+    pub(crate) fn enqueue_publication(&mut self, pos: Vector2<i32>, chunk: &Weak<ChunkData>) {
+        if let Some((center, sent, revision)) = &self.sent_center
+            && *center == pos
+        {
+            if sent.ptr_eq(chunk)
+                && chunk
+                    .upgrade()
+                    .is_some_and(|data| data.section.block_revision() == *revision)
+            {
+                return;
+            }
+            self.sent_center = None;
+        }
+        self.enqueue_chunk(pos);
+    }
+
     pub const fn on_batch_acknowledged(&mut self, client_requested_rate: f32) -> bool {
         if self.in_flight_batches == 0 {
             return false;
@@ -458,6 +515,13 @@ impl ChunkSender {
     }
 
     pub fn unload_chunk(&mut self, client: &ClientPlatform, pos: Vector2<i32>) {
+        if self
+            .sent_center
+            .as_ref()
+            .is_some_and(|(center, ..)| *center == pos)
+        {
+            self.sent_center = None;
+        }
         self.pending_chunks.remove(&pos);
         self.awaiting_delivery.remove(&pos);
         self.encode_failures.remove(&pos);
@@ -645,9 +709,7 @@ impl ChunkSender {
         }
     }
 
-    /// Java chunks a `PacketSentEvent` handler can still cancel on the writer settle like
-    /// Bedrock ones, through [`Self::mark_delivered`] / [`Self::fail_delivery`]; the rest
-    /// are ready once queued.
+    /// Java delivery is settled from the writer receipts, including on direct connections.
     pub fn commit_batch(
         &mut self,
         batch: &PreparedBatch,
@@ -726,7 +788,7 @@ impl ChunkSender {
         commit
     }
 
-    fn record_batch_end(&mut self, enqueued: Enqueued) -> Option<JavaBatchEnd> {
+    pub(super) fn record_batch_end(&mut self, enqueued: Enqueued) -> Option<JavaBatchEnd> {
         let batch_end = match enqueued {
             Enqueued::Dropped => return None,
             Enqueued::Queued => None,
@@ -1061,7 +1123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_java_batch_end_cannot_release_a_slot_after_reset() {
+    async fn a_world_change_preserves_the_connections_outstanding_batches() {
         let mut sender = ChunkSender::new();
         let (old_writer, old_written) = tokio::sync::oneshot::channel();
         let old_end = sender
@@ -1073,6 +1135,7 @@ mod tests {
         let new_end = sender
             .record_batch_end(Enqueued::Tracked(new_written))
             .unwrap();
+        assert_eq!(sender.in_flight_batches, 2);
 
         old_writer.send(false).unwrap();
         sender.release_unsent_batch(&old_end.wait_for_unsent().await.unwrap());
@@ -1081,6 +1144,31 @@ mod tests {
         new_writer.send(false).unwrap();
         sender.release_unsent_batch(&new_end.wait_for_unsent().await.unwrap());
         assert_eq!(sender.in_flight_batches, 0);
+
+        sender.record_batch_end(Enqueued::Queued);
+        sender.reset();
+        sender.record_batch_end(Enqueued::Queued);
+        assert!(sender.on_batch_acknowledged(4.0));
+        assert_eq!(sender.in_flight_batches, 1);
+        assert!(sender.on_batch_acknowledged(4.0));
+    }
+
+    #[test]
+    fn a_replacement_published_during_the_center_write_stays_pending() {
+        let mut sender = ChunkSender::new();
+        let pos = Vector2::new(0, 0);
+        let chunk = ChunkData::empty_sync(0, 0);
+        sender.enqueue_chunk(pos);
+        let token = sender.begin_center(&chunk).unwrap();
+        sender.enqueue_publication(pos, &Arc::downgrade(&chunk));
+        assert!(!sender.pending_chunks.contains(&pos));
+        assert!(!sender.is_chunk_ready(&pos));
+        let replacement = ChunkData::empty_sync(0, 0);
+        sender.enqueue_publication(pos, &Arc::downgrade(&replacement));
+        let mut outcome = ChunkSendOutcome::default();
+        outcome.sent.push(pos);
+        sender.settle_center(pos, token, &outcome);
+        assert!(sender.pending_chunks.contains(&pos));
     }
 
     #[test]

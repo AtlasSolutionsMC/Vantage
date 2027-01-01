@@ -48,6 +48,7 @@ mod kill;
 mod list;
 mod locate;
 mod loot;
+mod loot_argument;
 mod me;
 mod msg;
 mod op;
@@ -98,6 +99,7 @@ mod title;
 mod tps;
 mod transfer;
 mod trigger;
+mod vantage;
 mod version;
 mod waypoint;
 mod weather;
@@ -168,6 +170,7 @@ pub fn default_dispatcher(
     clear::register(&mut dispatcher, registry);
     pumpkin::register(&mut dispatcher, registry);
     version::register(&mut dispatcher, registry);
+    vantage::register(&mut dispatcher, registry);
     me::register(&mut dispatcher, registry);
     msg::register(&mut dispatcher, registry);
     tps::register(&mut dispatcher, registry);
@@ -217,18 +220,25 @@ pub fn default_dispatcher(
 
 fn register_namespaces(dispatcher: &mut CommandDispatcher) {
     for id in dispatcher.tree.get_root_children() {
-        let name = &dispatcher.tree[id].meta.literal_lowercase;
+        let name = dispatcher.tree[id].meta.literal_lowercase.clone();
         if name.contains(':') {
             continue;
         }
-        let primary = dispatcher.primary_command_name(name);
+        let primary = dispatcher.primary_command_name(&name);
         let namespace = match primary.as_str() {
             "help" | "version" | "plugins" => "bukkit",
             "tps" | "mspt" => "paper",
             "plugin" | "pumpkin" => "pumpkin",
+            "vantage" | "profiler" | "restart" => "vantage",
             _ => "minecraft",
         };
         if let Some(target) = dispatcher.tree.get(&primary) {
+            if matches!(
+                primary.as_str(),
+                "tps" | "mspt" | "plugin" | "plugins" | "version" | "help"
+            ) {
+                dispatcher.register_alias(target, &format!("vantage:{name}"));
+            }
             dispatcher.register_alias(target, &format!("{namespace}:{name}"));
         }
     }
@@ -321,10 +331,13 @@ fn resolve_permission_node(
     name: &str,
 ) -> Option<String> {
     let name = dispatcher.primary_command_name(name);
+    if name == "version" {
+        return Some(version::PERMISSION.to_owned());
+    }
     let name = name.strip_prefix("minecraft:").unwrap_or(&name);
     // Older permission nodes such as banip and pardonip omit the hyphen.
     for spelling in [name, &name.replace('-', "")] {
-        for namespace in ["minecraft", "pumpkin"] {
+        for namespace in ["minecraft", "pumpkin", "vantage"] {
             let candidate = format!("{namespace}:command.{spelling}");
             if registry.get_permission(&candidate).is_some() {
                 return Some(candidate);
@@ -514,6 +527,8 @@ mod override_tests {
             "about",
             "bukkit:version",
             "bukkit:ver",
+            "vantage:version",
+            "vantage:ver",
             "minecraft:version",
         ] {
             assert!(dispatcher.is_disabled(name));
@@ -543,7 +558,7 @@ async fn time_and_weather_commands_fail_during_world_unload() {
         "time add 1",
         "time pause",
         "time resume",
-        "time rate 1",
+        "time rate 2",
         "weather clear",
     ];
     for command in commands {

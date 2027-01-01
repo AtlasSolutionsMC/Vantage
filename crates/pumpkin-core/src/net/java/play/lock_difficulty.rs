@@ -5,12 +5,12 @@ use pumpkin_protocol::java::server::play::SLockDifficulty;
 impl JavaClient {
     pub fn handle_lock_difficulty(
         &self,
-        server: &Server,
+        _server: &Server,
         player: &Player,
         packet: &SLockDifficulty,
     ) {
         if player.permission_lvl.load() >= PermissionLvl::Two {
-            server.set_difficulty_locked(packet.locked);
+            Server::set_world_difficulty_locked(&player.world(), packet.locked);
             info!(
                 "Player {} locked difficulty: {}",
                 player.gameprofile.name, packet.locked

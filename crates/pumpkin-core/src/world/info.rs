@@ -1,14 +1,94 @@
 //! World settings and metadata: generator type, name, spawn, difficulty and game rules.
 
 use crate::entity::player::Player;
-use crate::world::World;
+use crate::server::scheduler::ScheduledFunctionQueue;
+use crate::world::{LevelData, World};
 use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::game_rules::{GameRule, GameRuleValue};
+use pumpkin_nbt::{NbtCompound, tag::NbtTag};
 use pumpkin_util::{Difficulty, math::position::BlockPos};
 use pumpkin_world::generation::generator::WorldGenerator;
+use pumpkin_world::world_info::data_files::{
+    game_rules_from_nbt, game_rules_to_nbt, read_saved_data, write_saved_data,
+};
+use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
+
+// Leave vanilla's level.dat and Paper's existing data files intact. Worlds without
+// an override inherit the root settings on the first load.
+const DIMENSION_SETTINGS: &str = "vantage_settings.dat";
+
+pub(super) fn load_dimension_settings(
+    folder: &Path,
+    info: Option<&mut LevelData>,
+) -> Option<ScheduledFunctionQueue> {
+    let data = match read_saved_data(folder, DIMENSION_SETTINGS) {
+        Ok(None) => return Some(ScheduledFunctionQueue::new()),
+        Ok(Some(data)) => data,
+        Err(error) => {
+            warn!("Failed to read settings in {}: {error}", folder.display());
+            return None;
+        }
+    };
+    let scheduled = match data.get("events") {
+        None if info.is_some() => ScheduledFunctionQueue::new(),
+        value => {
+            let Some(queue) = value
+                .and_then(NbtTag::extract_list)
+                .and_then(ScheduledFunctionQueue::from_events)
+            else {
+                warn!("Invalid scheduled functions in {}", folder.display());
+                return None;
+            };
+            queue
+        }
+    };
+    let Some(info) = info else {
+        return Some(scheduled);
+    };
+    let Some(rules) = data
+        .get_compound("game_rules")
+        .filter(|r| r.get_compound("data").is_some())
+    else {
+        warn!("Invalid dimension settings in {}", folder.display());
+        return None;
+    };
+    info.game_rules = game_rules_from_nbt(rules);
+    if let Some(difficulty) = data
+        .get_numeric_int("difficulty")
+        .and_then(|v| u8::try_from(v).ok())
+        .and_then(|id| Difficulty::try_from(id).ok())
+    {
+        info.difficulty = if info.hardcore {
+            Difficulty::Hard
+        } else {
+            difficulty
+        };
+    }
+    if let Some(locked) = data.get_bool("difficulty_locked") {
+        info.difficulty_locked = locked;
+    }
+    Some(scheduled)
+}
+
+pub(super) fn save_dimension_settings(
+    folder: &Path,
+    info: Option<&LevelData>,
+    events: Vec<NbtTag>,
+) -> Result<(), String> {
+    let mut data = NbtCompound::new();
+    // Overworld rules and difficulty already live in the save's root metadata.
+    if let Some(info) = info {
+        data.put_compound("game_rules", game_rules_to_nbt(info, info.data_version));
+        data.put_byte("difficulty", info.difficulty as i8);
+        data.put_bool("difficulty_locked", info.difficulty_locked);
+    }
+    data.put_list("events", events);
+    write_saved_data(folder, DIMENSION_SETTINGS, data)
+        .map_err(|err| format!("Failed to save dimension settings: {err}"))
+}
 
 impl World {
     #[must_use]
@@ -38,11 +118,8 @@ impl World {
             .is_some_and(|dimension| dimension.generator.generator_type == "minecraft:flat")
     }
 
-    pub fn get_lighting_config(&self) -> LightingEngineConfig {
-        self.server
-            .upgrade()
-            .map(|s| s.advanced_config.world.lighting)
-            .unwrap_or_default()
+    pub const fn get_lighting_config(&self) -> LightingEngineConfig {
+        self.level_config.lighting
     }
 
     /// Get the world folder name (e.g., `world`, `world_nether`, `world_the_end`).
@@ -59,7 +136,7 @@ impl World {
     /// Returns the configured shared world spawn block position and rotation.
     #[must_use]
     pub fn get_spawn_location(&self) -> (BlockPos, f32, f32) {
-        let level_info = self.level_info.load();
+        let level_info = self.save_info.load();
         (
             BlockPos::new(level_info.spawn_x, level_info.spawn_y, level_info.spawn_z),
             level_info.spawn_yaw,
@@ -69,7 +146,7 @@ impl World {
 
     #[must_use]
     pub fn is_in_spawn_protection(&self, player: &Player, position: &BlockPos) -> bool {
-        let level_info = self.level_info.load();
+        let level_info = self.save_info.load();
         if level_info.spawn_dimension != self.dimension.minecraft_name {
             return false;
         }

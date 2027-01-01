@@ -885,13 +885,13 @@ mod tests {
             recipes::{CookingRecipeType, RECIPES_COOKING},
         };
 
-        let CookingRecipeType::Smelting(recipe) = RECIPES_COOKING
+        let recipe = RECIPES_COOKING
             .iter()
-            .find(|r| matches!(r, CookingRecipeType::Smelting(_)))
-            .unwrap()
-        else {
-            unreachable!()
-        };
+            .find_map(|r| match r {
+                CookingRecipeType::Smelting(recipe) => Some(recipe),
+                _ => None,
+            })
+            .expect("a smelting recipe");
         let mut recipe = recipe.clone();
         recipe.result.id = "minecraft:diamond";
         recipe.result.count = 2;

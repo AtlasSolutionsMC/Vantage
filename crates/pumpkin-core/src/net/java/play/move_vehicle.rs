@@ -47,6 +47,13 @@ impl JavaClient {
             return;
         };
 
+        // Configured mounts are driven from player input on the server.
+        if vehicle.get_mob().is_some()
+            && crate::entity::mob::configured_mob_ridable(vehicle.get_entity()) == Some(true)
+        {
+            return;
+        }
+
         if vehicle
             .get_controlling_passenger()
             .map(|p| p.get_entity().entity_id)

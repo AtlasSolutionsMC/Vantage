@@ -1,6 +1,7 @@
 use crate::ClientPacket;
 use crate::VarInt;
 use crate::ser::NetworkWriteExt;
+use pumpkin_data::data_component_impl::{SwingAnimationImpl, SwingAnimationType};
 use pumpkin_data::packet::clientbound::play::{ANIMATE, SWING_ANIMATION};
 use pumpkin_macros::java_packet;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -58,6 +59,7 @@ impl ClientPacket for CEntityAnimation {
 pub struct CSwingArm {
     pub entity_id: VarInt,
     pub off_hand: bool,
+    pub animation: SwingAnimationImpl,
 }
 
 impl CSwingArm {
@@ -66,6 +68,7 @@ impl CSwingArm {
         Self {
             entity_id,
             off_hand,
+            animation: SwingAnimationImpl::DEFAULT,
         }
     }
 }
@@ -89,9 +92,14 @@ impl ClientPacket for CSwingArm {
         write.write_var_int(&self.entity_id)?;
         if *version >= JavaMinecraftVersion::V_26_3 {
             write.write_var_int(&VarInt(i32::from(self.off_hand)))?;
-            // The swing animation of the held item, whacking for 6 ticks is the default one
-            write.write_var_int(&VarInt(1))?;
-            write.write_var_int(&VarInt(6))?;
+            // SwingAnimationType uses explicit network IDs, not the Rust discriminants.
+            let id = match self.animation.animation_type {
+                SwingAnimationType::None => 0,
+                SwingAnimationType::Whack => 1,
+                SwingAnimationType::Stab => 2,
+            };
+            write.write_var_int(&VarInt(id))?;
+            write.write_var_int(&VarInt(self.animation.duration))?;
         } else if self.off_hand {
             write.write_u8(Animation::SwingOffhand as u8)?;
         } else {
@@ -99,6 +107,20 @@ impl ClientPacket for CSwingArm {
         }
         Ok(())
     }
+}
+
+#[test]
+fn swing_custom_duration_uses_time_and_animation_wire_ids() {
+    let mut swing = CSwingArm::new(1.into(), true);
+    swing.animation = SwingAnimationImpl {
+        animation_type: SwingAnimationType::Stab,
+        duration: 130,
+    };
+    let mut out = Vec::new();
+    swing
+        .write_packet_data(&mut out, &pumpkin_data::packet::CURRENT_MC_VERSION)
+        .unwrap();
+    assert_eq!(out, [1, 1, 2, 0x82, 1]);
 }
 
 #[derive(Debug)]

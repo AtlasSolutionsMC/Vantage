@@ -1,16 +1,7 @@
 //! Region-scoped task queues for Folia-native plugin scheduling.
 //!
-//! Plugins schedule work through the Folia `RegionScheduler` /
-//! `EntityScheduler` APIs. Instead of letting headless Paper run those
-//! tasks on its single main-thread heartbeat, PatchBukkit records them
-//! here keyed by world region. Vantage's island tick then drains the
-//! queues that intersect each island, so region-confined plugin code
-//! executes on the island's rayon worker thread — the native equivalent
-//! of Folia's region threads.
-//!
-//! This module is intentionally free of JNI/WIT dependencies: it is the
-//! pure data structure. The FFI surface and the island-tick drain hook
-//! are layered on top in later phases.
+//! Standalone queue primitives. Native Folia dispatch uses the owned-task
+//! scheduler in java::native_callbacks::scheduler, not a second tick queue.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -31,20 +22,17 @@ pub struct RegionTask {
     pub run_at_tick: u64,
     /// Repeating period in ticks; `None`/`0` means one-shot.
     pub period_ticks: Option<u64>,
-    /// Owning plugin name (for logging / confinement checks).
-    pub plugin: String,
+    /// Opaque callback in the Java registry, which owns plugin lifecycle checks.
+    pub handler: i32,
     /// Region the task is confined to.
     pub region: RegionKey,
-    /// Opaque payload interpreted by the Java bridge (e.g. serialized
-    /// task handle). The Rust side never executes it directly.
-    pub payload: Vec<u8>,
+    pub chunk: (i32, i32),
 }
 
 /// Identifies one region of one world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegionKey {
-    /// Stable hash of the world/dimension identifier.
-    pub world: u64,
+    pub world: u128,
     pub rx: i32,
     pub rz: i32,
 }
@@ -52,7 +40,7 @@ pub struct RegionKey {
 impl RegionKey {
     /// Maps a block position (chunk coordinates) to its region.
     #[must_use]
-    pub fn from_chunk(world: u64, chunk_x: i32, chunk_z: i32) -> Self {
+    pub fn from_chunk(world: u128, chunk_x: i32, chunk_z: i32) -> Self {
         Self {
             world,
             rx: chunk_x.div_euclid(REGION_CHUNKS),
@@ -63,9 +51,21 @@ impl RegionKey {
     /// All regions intersecting an axis-aligned box of chunk coords
     /// `(min_x, min_z)..=(max_x, max_z)`.
     #[must_use]
-    pub fn regions_in_aabb(world: u64, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> Vec<Self> {
-        let (rx0, rz0) = (min_x.div_euclid(REGION_CHUNKS), min_z.div_euclid(REGION_CHUNKS));
-        let (rx1, rz1) = (max_x.div_euclid(REGION_CHUNKS), max_z.div_euclid(REGION_CHUNKS));
+    pub fn regions_in_aabb(
+        world: u128,
+        min_x: i32,
+        min_z: i32,
+        max_x: i32,
+        max_z: i32,
+    ) -> Vec<Self> {
+        let (rx0, rz0) = (
+            min_x.div_euclid(REGION_CHUNKS),
+            min_z.div_euclid(REGION_CHUNKS),
+        );
+        let (rx1, rz1) = (
+            max_x.div_euclid(REGION_CHUNKS),
+            max_z.div_euclid(REGION_CHUNKS),
+        );
         let mut out = Vec::with_capacity(((rx1 - rx0 + 1) * (rz1 - rz0 + 1)) as usize);
         for rx in rx0..=rx1 {
             for rz in rz0..=rz1 {
@@ -90,11 +90,11 @@ struct RegionQueue {
 #[derive(Default)]
 pub struct RegionTaskRegistry {
     inner: Mutex<RegistryInner>,
-    next_id: Mutex<u64>,
 }
 
 #[derive(Default)]
 struct RegistryInner {
+    next_id: u64,
     /// region -> pending tasks (sorted by run_at_tick via insertion order
     /// maintained by `schedule`; VecDeque front is earliest).
     queues: BTreeMap<RegionKey, RegionQueue>,
@@ -111,13 +111,12 @@ impl RegionTaskRegistry {
     /// Registers a task to run at `run_at_tick` in `region`.
     /// Returns the assigned task id.
     pub fn schedule(&self, mut task: RegionTask) -> u64 {
-        let id = {
-            let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
-            *next += 1;
-            *next
-        };
-        task.id = id;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = inner.next_id.checked_add(1) else {
+            return 0;
+        };
+        inner.next_id = id;
+        task.id = id;
         inner.ids.insert(id, task.region);
         let queue = inner.queues.entry(task.region).or_default();
         // Keep the deque sorted by run_at_tick (schedules are roughly
@@ -164,21 +163,24 @@ impl RegionTaskRegistry {
                 continue;
             };
             while queue.tasks.front().is_some_and(|t| t.run_at_tick <= tick) {
-                let task = queue.tasks.pop_front().expect("front checked");
+                let Some(task) = queue.tasks.pop_front() else {
+                    break;
+                };
                 inner.ids.remove(&task.id);
-                if let Some(period) = task.period_ticks {
-                    if period > 0 {
-                        // Execute now AND queue the next occurrence.
-                        let mut next = task.clone();
-                        next.run_at_tick = tick + period;
-                        inner.ids.insert(next.id, next.region);
-                        let pos = queue
-                            .tasks
-                            .iter()
-                            .position(|t| t.run_at_tick > next.run_at_tick)
-                            .unwrap_or(queue.tasks.len());
-                        queue.tasks.insert(pos, next);
-                    }
+                if let Some(period) = task.period_ticks
+                    && period > 0
+                    && let Some(next_tick) = tick.checked_add(period)
+                {
+                    // Execute now AND queue the next occurrence.
+                    let mut next = task.clone();
+                    next.run_at_tick = next_tick;
+                    inner.ids.insert(next.id, next.region);
+                    let pos = queue
+                        .tasks
+                        .iter()
+                        .position(|t| t.run_at_tick > next.run_at_tick)
+                        .unwrap_or(queue.tasks.len());
+                    queue.tasks.insert(pos, next);
                 }
                 due.push(task);
             }
@@ -210,9 +212,9 @@ mod tests {
             id: 0,
             run_at_tick: run_at,
             period_ticks: None,
-            plugin: "test".into(),
+            handler: 1,
             region,
-            payload: vec![],
+            chunk: (0, 0),
         }
     }
 

@@ -39,5 +39,8 @@ public final class PatchBukkitTestPlugin extends JavaPlugin {
         }
 
         getLogger().info("PatchBukkit Test Plugin loaded. Run /pbtest [category|all] to execute tests.");
+        if (Boolean.getBoolean("patchbukkit.folia-native-region-tasks")) {
+            FoliaSchedulerTests.verifyNativeRegionCallbacks(this);
+        }
     }
 }

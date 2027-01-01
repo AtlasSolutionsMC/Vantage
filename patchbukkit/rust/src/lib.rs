@@ -194,34 +194,31 @@ pub fn on_unload_wit(_context: WitContext) -> Result<(), String> {
         return Ok(());
     };
 
-    {
+    // Always quiesce native callbacks before stopping the JVM, even if the
+    // Java disable hook failed or its response channel was dropped.
+    let disabled = (|| {
         let (tx, rx) = oneshot::channel();
         plugin
             .command_tx
             .blocking_send(JvmCommand::DisableAllPlugins { respond_to: tx })
-            .map_err(|e| format!("Failed to send command to disable all plugins: {e}"))?;
-        let disabled = rx
-            .blocking_recv()
-            .map_err(|e| format!("Unable to receive response from disable all plugins: {e}"))?
-            .map_err(|e| format!("Failed to disable all plugins: {e}"));
-        plugin
-            .runtime
-            .block_on(crate::java::native_callbacks::scheduler::drain_async_tasks());
-        disabled?;
-    }
-
-    {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .blocking_send(JvmCommand::Shutdown { respond_to: tx })
-            .map_err(|e| format!("Failed to send command to shutdown: {e}"))?;
+            .map_err(|e| format!("Failed to request plugin disable: {e}"))?;
         rx.blocking_recv()
-            .map_err(|e| format!("Unable to receive response from shutdown: {e}"))?
-            .map_err(|e| format!("Failed to shutdown: {e}"))?;
-    }
+            .map_err(|e| format!("Missing plugin disable response: {e}"))?
+            .map_err(|e| format!("Failed to disable plugins: {e}"))
+    })();
+    plugin
+        .runtime
+        .block_on(crate::java::native_callbacks::scheduler::drain_async_tasks());
 
-    Ok(())
+    let (tx, rx) = oneshot::channel();
+    plugin
+        .command_tx
+        .blocking_send(JvmCommand::Shutdown { respond_to: tx })
+        .map_err(|e| format!("Failed to request JVM shutdown: {e}"))?;
+    rx.blocking_recv()
+        .map_err(|e| format!("Missing JVM shutdown response: {e}"))?
+        .map_err(|e| format!("Failed to shut down JVM: {e}"))?;
+    disabled
 }
 
 pub struct PatchBukkitPlugin {

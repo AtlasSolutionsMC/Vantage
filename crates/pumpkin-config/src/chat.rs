@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 /// Configuration for in-game chat behaviour.
 ///
 /// Controls chat formatting, display, and anti-spam protection.
-#[derive(Deserialize, Serialize, toml_spanner::Toml)]
-#[serde(default)]
+#[derive(Clone, Deserialize, Serialize, toml_spanner::Toml)]
+#[serde(default, deny_unknown_fields)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct ChatConfig {
     /// The custom chat format.
@@ -26,8 +26,8 @@ impl Default for ChatConfig {
 }
 
 /// Configuration for chat and command anti-spam protection.
-#[derive(Deserialize, Serialize, toml_spanner::Toml)]
-#[serde(default)]
+#[derive(Clone, Deserialize, Serialize, toml_spanner::Toml)]
+#[serde(default, deny_unknown_fields)]
 #[toml(ignore_unknown_fields, recoverable)]
 pub struct AntiSpamConfig {
     /// Whether anti-spam protection is enabled.

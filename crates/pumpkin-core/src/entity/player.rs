@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU8, AtomicU32, Or
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::enchantment::EnchantmentHelper;
 use crate::entity::ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag};
 use crate::entity::passive::abstract_horse::player_jump_pending_scale;
 use crate::plugin::api::events::enchantment::{EnchantItemEvent, PrepareItemEnchantEvent};
@@ -297,7 +298,7 @@ use pumpkin_data::HorizontalFacingExt;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageScaling;
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::data_component_impl::{AttributeModifiersImpl, EnchantmentsImpl, Operation};
+use pumpkin_data::data_component_impl::EnchantmentsImpl;
 use pumpkin_data::data_component_impl::{
     EquipmentSlot, EquippableImpl, GliderImpl, ToolImpl, WeaponImpl,
 };
@@ -708,6 +709,69 @@ struct DeferredBlockAck {
     resync_count: usize,
 }
 
+/// Tracked watched-chunk region that keeps the world's watcher index current on write.
+pub struct WatchedSection {
+    value: AtomicCell<Cylindrical>,
+    index: std::sync::RwLock<std::sync::Weak<crate::world::EntityIndex>>,
+    entity_id: i32,
+}
+
+impl WatchedSection {
+    fn new(world: &World, entity_id: i32, initial: Cylindrical) -> Self {
+        Self {
+            value: AtomicCell::new(initial),
+            index: std::sync::RwLock::new(Arc::downgrade(&world.entity_index)),
+            entity_id,
+        }
+    }
+
+    #[must_use]
+    pub fn load(&self) -> Cylindrical {
+        self.value.load()
+    }
+
+    pub fn store(&self, value: Cylindrical) {
+        if self.value.load() == value {
+            return;
+        }
+        let owner = self
+            .index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = owner.upgrade() {
+            index.set_player_watched_section(self.entity_id, &self.value, value);
+        } else {
+            self.value.store(value);
+        }
+    }
+
+    pub fn swap(&self, value: Cylindrical) -> Cylindrical {
+        let owner = self
+            .index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.value.load();
+        if prev == value {
+            return prev;
+        }
+        if let Some(index) = owner.upgrade() {
+            index.set_player_watched_section(self.entity_id, &self.value, value);
+        } else {
+            self.value.store(value);
+        }
+        prev
+    }
+
+    pub(crate) fn set_index(&self, index: &Arc<crate::world::EntityIndex>) {
+        let mut owner = self
+            .index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *owner = Arc::downgrade(index);
+        index.set_player_watched_section(self.entity_id, &self.value, self.value.load());
+    }
+}
+
 #[repr(C)]
 pub struct Player {
     /// The underlying living entity object that represents the player.
@@ -796,7 +860,7 @@ pub struct Player {
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
     /// The coordinates of the chunk section the player is currently watching.
-    pub watched_section: AtomicCell<Cylindrical>,
+    pub watched_section: WatchedSection,
     /// The last time the player performed an action (for idle timeout).
     pub last_action_time: AtomicCell<Instant>,
     /// The ping in millis.
@@ -867,6 +931,8 @@ pub struct Player {
     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
+    pub(crate) tracked_waypoints:
+        Mutex<std::collections::HashMap<Uuid, crate::world::waypoints::Tracked>>,
     pub advancements: Arc<Mutex<PlayerAdvancement>>,
     pub recipe_book: Mutex<recipe_book::PlayerRecipeBook>,
     pending_kills: tokio::sync::RwLock<PendingKills>,
@@ -1102,6 +1168,15 @@ impl Player {
             ClientPlatform::SimulatedPlayer(_) => false,
         };
         let initially_loaded = !supports_player_loaded;
+        let watched_section = WatchedSection::new(
+            &living_entity.entity.world.load(),
+            living_entity.entity.entity_id,
+            Cylindrical::new(
+                Vector2::new(0, 0),
+                // Since 1 is not possible in vanilla it is used as uninit
+                NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
+            ),
+        );
 
         Self {
             living_entity,
@@ -1165,11 +1240,7 @@ impl Player {
             // We want this to be an impossible watched section so that `chunker::update_position`
             // will mark chunks as watched for a new join rather than a respawn.
             // (We left shift by one so we can search around that chunk)
-            watched_section: AtomicCell::new(Cylindrical::new(
-                Vector2::new(0, 0),
-                // Since 1 is not possible in vanilla it is used as uninit
-                NonZero::new(1).unwrap_or(NonZero::<u8>::MIN),
-            )),
+            watched_section,
             last_action_time: AtomicCell::new(std::time::Instant::now()),
             ping: AtomicU32::new(0),
             last_attacked_ticks: AtomicU32::new(0),
@@ -1236,6 +1307,7 @@ impl Player {
             compass_target: AtomicCell::new(None),
             respawn_location: AtomicCell::new(None),
             hidden_players: Mutex::new(std::collections::HashSet::new()),
+            tracked_waypoints: Mutex::default(),
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
@@ -1547,7 +1619,11 @@ impl Player {
     }
 
     // ASYNC: Pair chunks in order without holding up later receipts or the batch end.
-    async fn settle_java_batch(world: &Arc<World>, player_id: i32, commit: crate::net::JavaCommit) {
+    async fn settle_java_batch(
+        world: &Arc<World>,
+        owner: &Arc<Self>,
+        commit: crate::net::JavaCommit,
+    ) {
         // At most one message per chunk in this batch.
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let receipts = async move {
@@ -1567,10 +1643,10 @@ impl Player {
                 }
                 // Settle ready chunks together before waiting on another handler.
                 if pending.peek().is_none_or(|next| next.written.is_empty()) {
-                    if let Some(player) = world.get_player_by_id(player_id) {
-                        let ready = player.settle_chunk_delivery(&deliveries, &dropped);
+                    if Arc::ptr_eq(world, &owner.world()) {
+                        let ready = owner.settle_chunk_delivery(&deliveries, &dropped);
                         if !ready.is_empty() {
-                            let _ = send.send((player, ready));
+                            let _ = send.send((owner.clone(), ready));
                         }
                     }
                     deliveries.clear();
@@ -1579,9 +1655,8 @@ impl Player {
             }
             if let Some(end) = commit.batch_end
                 && let Some(sender_state) = end.wait_for_unsent().await
-                && let Some(player) = world.get_player_by_id(player_id)
             {
-                player
+                owner
                     .chunk_sender
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1778,6 +1853,7 @@ impl Player {
     pub(crate) async fn save_on_disconnect(self: &Arc<Self>, server: &Arc<Server>) {
         let pending = std::mem::take(&mut *self.pending_kills.write().await);
         if let Err(error) = self.save_with_kills(server, pending).await {
+            server.cancel_restart_on_save_error();
             tracing::error!("Failed to save player on disconnect: {error}");
         }
     }
@@ -1933,6 +2009,11 @@ impl Player {
         crate::world::chunker::update_position(self);
     }
 
+    pub(crate) fn chunk_source_matches(&self, world: &World, epoch: u32) -> bool {
+        self.chunk_send_epoch.load(Ordering::Acquire) == epoch
+            && std::ptr::eq(world, self.world().as_ref())
+    }
+
     pub fn change_world_chunks(
         &self,
         old_level: &Arc<pumpkin_world::level::Level>,
@@ -1943,14 +2024,15 @@ impl Player {
         if let Ok(mut listener) = self.chunk_listener.lock() {
             *listener = new_world.level.chunk_listener.add_global_chunk_listener();
         }
-        self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
         let mut sender = self
             .chunk_sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.chunk_send_epoch.fetch_add(1, Ordering::Release);
         sender.reset();
         // A Bedrock spawn of the old world may have marked the player loaded meanwhile
         self.set_client_loaded(false);
+        self.watched_section.set_index(&new_world.entity_index);
     }
 
     /// Hitting a fireball or wind charge sends it where the player looks.
@@ -2016,44 +2098,20 @@ impl Player {
             self.living_entity
                 .get_attribute_value(&Attributes::ATTACK_DAMAGE)
         };
-        let base_attack_speed = 4.0;
-
-        let mut damage_multiplier = 1.0;
-        let mut add_speed = 0.0;
+        let attack_speed = self
+            .living_entity
+            .get_attribute_value(&Attributes::ATTACK_SPEED);
+        let knockback_level = EnchantmentHelper::modify_melee_knockback(&item_stack, 0.0) as u32;
         let mut extra_ench_damage = 0.0;
-        let mut knockback_level = 0u32;
-
-        {
-            let stack = &item_stack;
-            if stack.is_empty() {
-                // Vanilla fist: base_attack_speed = -2.4
-                add_speed = -2.4;
-            } else if let Some(modifiers) = stack.get_data_component::<AttributeModifiersImpl>() {
-                // Only attack speed is read from the item here.
-                // Attack damage is already  part of `base_damage` via the held item's live
-                // ATTACK_DAMAGE modifier, re-adding it here would double it.
-                for item_mod in modifiers.attribute_modifiers.iter() {
-                    if item_mod.operation == Operation::AddValue
-                        && item_mod.id == "minecraft:base_attack_speed"
-                    {
-                        add_speed = item_mod.amount;
-                    }
-                }
-            }
-            knockback_level +=
-                crate::enchantment::EnchantmentHelper::modify_melee_knockback(stack, 0.0) as u32;
-            if let Some(enchantments) = stack.get_data_component::<EnchantmentsImpl>() {
-                for (enchantment, level) in enchantments.enchantment.iter() {
-                    enchantment.modify_damage_against(
-                        *level,
-                        &mut extra_ench_damage,
-                        Some(victim_entity.entity_type),
-                    );
-                }
+        if let Some(enchantments) = item_stack.get_data_component::<EnchantmentsImpl>() {
+            for (enchantment, level) in enchantments.enchantment.iter() {
+                enchantment.modify_damage_against(
+                    *level,
+                    &mut extra_ench_damage,
+                    Some(victim_entity.entity_type),
+                );
             }
         }
-
-        let attack_speed = base_attack_speed + add_speed;
 
         let is_bedrock = matches!(self.client.as_ref(), ClientPlatform::Bedrock(_));
         if !is_bedrock
@@ -2061,20 +2119,14 @@ impl Player {
                 .get_data_component::<pumpkin_data::data_component_impl::MinimumAttackChargeImpl>(
             )
             && min_charge.charge > 0.0
+            && self.get_attack_cooldown_progress(5.0, attack_speed) < min_charge.charge
         {
-            let charge_progress = self.get_attack_cooldown_progress(
-                f64::from(server.basic_config.tps),
-                5.0,
-                attack_speed,
-            );
-            if (charge_progress as f32) < min_charge.charge {
-                return;
-            }
+            return;
         }
-        let attack_cooldown_progress = if is_bedrock {
+        let charge = if is_bedrock {
             1.0
         } else {
-            self.get_attack_cooldown_progress(f64::from(server.basic_config.tps), 0.5, attack_speed)
+            self.get_attack_cooldown_progress(0.5, attack_speed)
         };
         self.last_attacked_ticks.store(0, Ordering::Relaxed);
 
@@ -2082,31 +2134,15 @@ impl Player {
             return;
         }
 
-        // Only reduce attack damage if in cooldown
-        // TODO: Enchantments are reduced in the same way, just without the square.
-        if attack_cooldown_progress < 1.0 {
-            damage_multiplier = attack_cooldown_progress.powi(2).mul_add(0.8, 0.2);
+        let mut damage = base_damage as f32 * (0.2 + charge * charge * 0.8);
+        let magic_boost = extra_ench_damage as f32 * charge;
+        if damage <= 0.0 && magic_boost <= 0.0 {
+            EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
+            return;
         }
-
-        // Modify the added damage based on the multiplier.
-        let mut damage = base_damage * damage_multiplier;
-
-        if let Some(strength) = self
-            .living_entity
-            .get_effect(&pumpkin_data::effect::StatusEffect::STRENGTH)
-        {
-            damage += 3.0 * (f64::from(strength.amplifier) + 1.0);
-        }
-        if let Some(weakness) = self
-            .living_entity
-            .get_effect(&pumpkin_data::effect::StatusEffect::WEAKNESS)
-        {
-            damage -= 4.0 * (f64::from(weakness.amplifier) + 1.0);
-        }
-        damage = damage.max(0.0);
 
         let pos = victim_entity.pos.load();
-        let attack_type = AttackType::new(self, attack_cooldown_progress as f32);
+        let attack_type = AttackType::new(self, victim.as_ref(), charge);
 
         let is_mace_smash = item_stack.item.id == pumpkin_data::item::Item::MACE.id
             && can_smash_attack(&self.living_entity);
@@ -2119,16 +2155,16 @@ impl Player {
                     enchantment.modify_fall_based_damage(*level, &mut smash_bonus_per_block);
                 }
             }
-            damage += smash_bonus_per_block
-                .mul_add(fall_distance, mace_smash_damage_bonus(fall_distance));
+            damage += (mace_smash_damage_bonus(fall_distance)
+                + smash_bonus_per_block * fall_distance) as f32;
         }
 
         if matches!(attack_type, AttackType::Critical) {
             damage *= 1.5;
         }
 
-        let magic_boost = extra_ench_damage * attack_cooldown_progress;
-        damage = (damage + magic_boost).max(0.0);
+        let base_damage = damage;
+        let damage = damage + magic_boost;
 
         let old_movement = victim_entity.velocity.load();
         let damage_type = if is_mace_smash {
@@ -2140,7 +2176,7 @@ impl Player {
         };
         if !victim.damage_with_context(
             victim.as_ref(),
-            damage as f32,
+            damage,
             damage_type,
             None,
             Some(self),
@@ -2151,10 +2187,7 @@ impl Player {
                 SoundCategory::Players,
                 &self.living_entity.entity.pos.load(),
             );
-            crate::enchantment::EnchantmentHelper::on_post_piercing_attack(
-                self,
-                &self.living_entity,
-            );
+            EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
             return;
         }
 
@@ -2192,12 +2225,7 @@ impl Player {
             mace_smash_knockback(&world, self, hurt_target);
         }
 
-        crate::enchantment::EnchantmentHelper::on_post_attack(
-            self,
-            victim.as_ref(),
-            &item_stack,
-            damage_type,
-        );
+        EnchantmentHelper::on_post_attack(self, victim.as_ref(), &item_stack, damage_type);
 
         if is_mace_smash_living {
             self.living_entity.entity.fall_distance.store(0.0);
@@ -2247,7 +2275,7 @@ impl Player {
                     attacker_entity,
                     victim.as_ref(),
                     knockback_strength,
-                    damage as f32,
+                    damage,
                 );
             } else {
                 let strength = knockback_strength / 2.0;
@@ -2271,10 +2299,10 @@ impl Player {
             combat::sweep_attack(
                 self,
                 victim.as_ref(),
-                damage - extra_ench_damage * attack_cooldown_progress,
+                f64::from(base_damage),
                 &item_stack,
                 damage_type,
-                attack_cooldown_progress as f32,
+                charge,
                 config.knockback,
             );
         }
@@ -2309,7 +2337,7 @@ impl Player {
         // case returned early above.
         self.add_exhaustion(0.1);
 
-        crate::enchantment::EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
+        EnchantmentHelper::on_post_piercing_attack(self, &self.living_entity);
         if config.swing {}
     }
 
@@ -3958,16 +3986,16 @@ impl Player {
             && let Ok(mut sender) = self.chunk_sender.try_lock()
         {
             let watched = self.watched_section.load();
-            while let Ok((pos, _)) = listener.try_recv() {
+            while let Ok((pos, published)) = listener.try_recv() {
                 if watched.is_within_distance(pos.x, pos.y) {
-                    sender.enqueue_chunk(pos);
+                    sender.enqueue_publication(pos, &published);
                 }
             }
         }
 
+        let epoch = self.chunk_send_epoch.load(Ordering::Acquire);
         let world = self.world();
         let player_chunk = self.get_entity().chunk_pos.load();
-        let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
         let version = match self.client.as_ref() {
             ClientPlatform::Java(java_client) => java_client.version.load(),
             ClientPlatform::Bedrock(_) => JavaMinecraftVersion::V_1_20_2,
@@ -3979,13 +4007,18 @@ impl Player {
             None
         } else {
             self.chunk_sender.try_lock().ok().and_then(|mut sender| {
+                if !self.chunk_source_matches(&world, epoch) {
+                    return None;
+                }
                 sender.prepare_batch(&world.level, player_chunk, view_distance, epoch, version)
             })
         };
 
-        if let Some(batch) = prepared_batch {
+        if let Some(batch) = prepared_batch
+            && self.chunk_source_matches(&world, epoch)
+        {
             match self.client.as_ref() {
-                ClientPlatform::Java(_) => {
+                ClientPlatform::Java(client) => {
                     let mut batch = batch;
                     world.encoded_chunk_cache.limit_batch(&mut batch);
                     let cancelled = match world.server.upgrade() {
@@ -3998,29 +4031,39 @@ impl Player {
                         &batch,
                         &world.encoded_chunk_cache.chunks,
                     );
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let commit = self.chunk_sender.try_lock().map_or_else(
                         |_| crate::net::JavaCommit::default(),
                         |mut sender| {
+                            if !self.chunk_source_matches(&world, epoch) {
+                                return crate::net::JavaCommit::default();
+                            }
+                            let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                             sender.cancel_pending(&batch, current_epoch, &cancelled);
                             sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
                     self.pair_entities_in_chunks(&world, &commit.sent);
-                    if !commit.awaiting.is_empty() || commit.batch_end.is_some() {
-                        // A `PacketSentEvent` handler can still cancel these on the writer.
+                    if (!commit.awaiting.is_empty() || commit.batch_end.is_some())
+                        && let Some(owner) = client.player.load().as_ref().clone()
+                    {
                         let world = world.clone();
-                        let player_id = self.entity_id();
                         self.spawn_task(async move {
-                            Self::settle_java_batch(&world, player_id, commit).await;
+                            Self::settle_java_batch(&world, &owner, commit).await;
                         });
                     }
                 }
                 ClientPlatform::Bedrock(bedrock) => {
-                    let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let chunks = self.chunk_sender.try_lock().map_or_else(
                         |_| Vec::new(),
-                        |mut sender| sender.commit_bedrock_batch(&batch, current_epoch),
+                        |mut sender| {
+                            if !self.chunk_source_matches(&world, epoch) {
+                                return Vec::new();
+                            }
+                            sender.commit_bedrock_batch(
+                                &batch,
+                                self.chunk_send_epoch.load(Ordering::Relaxed),
+                            )
+                        },
                     );
                     if !chunks.is_empty() {
                         let bedrock = bedrock.clone();
@@ -4031,7 +4074,7 @@ impl Player {
                                 .into_iter()
                                 .map(|c| ((c.position, c.delivery_token), c.chunk))
                                 .unzip();
-                            let outcome = bedrock.send_chunks(&chunks, Some(current_epoch)).await;
+                            let outcome = bedrock.send_chunks(&chunks, Some(epoch)).await;
                             let (deliveries, dropped): (Vec<_>, Vec<_>) = deliveries
                                 .into_iter()
                                 .partition(|(pos, _)| outcome.sent.contains(pos));
@@ -4052,10 +4095,7 @@ impl Player {
 
         self.try_bedrock_spawn();
         self.tick_counter.fetch_add(1, Ordering::Relaxed);
-        self.living_entity
-            .entity
-            .tick_count
-            .fetch_add(1, Ordering::Relaxed);
+        self.living_entity.entity.common_tick();
         if let Some(sleeping_since) = self.sleeping_since.load() {
             if self.is_sleeping() {
                 self.sleeping_since.store(Some(
@@ -4661,12 +4701,10 @@ impl Player {
         }
     }
 
-    pub fn get_attack_cooldown_progress(&self, tps: f64, base_time: f64, attack_speed: f64) -> f64 {
-        let x = f64::from(self.last_attacked_ticks.load(Ordering::Acquire)) + base_time;
-
-        let progress_per_tick = tps / attack_speed;
-        let progress = x / progress_per_tick;
-        progress.clamp(0.0, 1.0)
+    pub fn get_attack_cooldown_progress(&self, base_time: f32, attack_speed: f64) -> f32 {
+        let ticks = self.last_attacked_ticks.load(Ordering::Acquire) as f32 + base_time;
+        let delay = (1.0 / attack_speed * 20.0) as f32;
+        (ticks / delay).clamp(0.0, 1.0)
     }
 
     pub async fn fire_packet_sent<P: Send + Sync + std::any::Any>(
@@ -5760,7 +5798,7 @@ impl Player {
         yaw: Option<f32>,
         pitch: Option<f32>,
     ) {
-        let level_info = new_world.level_info.load();
+        let level_info = new_world.save_info.load();
         let yaw = yaw.unwrap_or(level_info.spawn_yaw);
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
@@ -6072,10 +6110,7 @@ impl Player {
             {
                 return false;
             }
-            let regional = source
-                .server
-                .upgrade()
-                .is_some_and(|server| server.advanced_config.world.region_tick_scheduler);
+            let regional = source.level_config.region_tick_scheduler;
             if !regional {
                 let prepared = self.prepare_world_change(&transition, cause).await;
                 break (source, prepared);
@@ -6298,7 +6333,7 @@ impl Player {
         let source = current_world.clone();
         let target = new_world.clone();
         let block_pos = pumpkin_util::math::position::BlockPos::floored_v(position);
-        let regional = server.advanced_config.world.region_tick_scheduler;
+        let regional = current_world.level_config.region_tick_scheduler;
         let mut committed = false;
         let transfer = || async {
             if !self.can_finish_world_change()
@@ -6478,7 +6513,7 @@ impl Player {
 
             new_world.send_world_info(&player);
             // Regional transfers leave the center chunk to the regular sender.
-            if !regional
+            if !new_world.level_config.region_tick_scheduler
                 && !new_world.send_center_chunk(&player).await
                 && (self.client.closed() || !Arc::ptr_eq(&self.world(), &new_world))
             {
@@ -7793,7 +7828,7 @@ impl Player {
                         &mut *main_inv,
                         std::array::from_fn(|_| ItemStack::EMPTY.clone()),
                     ),
-                    std::mem::take(&mut equipment.equipment),
+                    equipment.take_all(),
                 )
             };
             for stack in main_inv.into_iter().chain(equipment.into_values()) {
@@ -10396,7 +10431,7 @@ impl EntityBase for Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invulnerable
-            && !self.get_entity().invulnerable.load(Ordering::Relaxed)
+            && !self.get_entity().is_invulnerable()
             && self.can_be_seen_by_anyone()
     }
 
@@ -11863,21 +11898,28 @@ mod tests {
             java::{JavaClient, pending::PendingConnection},
         },
         plugin::{
-            BoxFuture, EventPriority, EventRwHandler, player::player_transfer::PlayerTransferEvent,
+            BoxFuture, EventPriority, EventRwHandler,
+            api::events::entity::entity_death::PlayerDeathEvent,
+            player::player_transfer::PlayerTransferEvent,
         },
         server::Server,
+        world::World,
     };
     use std::{
         sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicI32, Ordering},
         },
         time::Duration,
     };
 
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
-    use pumpkin_data::{Block, packet::CURRENT_MC_VERSION, screen::WindowType};
+    use pumpkin_data::{
+        Block, damage::DamageType, dimension::Dimension, enchantment::Enchantment, item::Item,
+        item_stack::ItemStack, packet::CURRENT_MC_VERSION, screen::WindowType,
+    };
+    use pumpkin_inventory::Inventory;
     use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
     use pumpkin_protocol::{
         ConnectionState,
@@ -11952,11 +11994,7 @@ mod tests {
             .region_at(position)
             .ok_or("missing region")?;
         let held = world.regions().owner(route)?.begin(route).await?;
-        let mut pairing = std::pin::pin!(Player::settle_java_batch(
-            &world,
-            player.entity_id(),
-            commit,
-        ));
+        let mut pairing = std::pin::pin!(Player::settle_java_batch(&world, &player, commit,));
         let ready = |pos| {
             player
                 .chunk_sender
@@ -12134,39 +12172,153 @@ mod tests {
         Ok(())
     }
 
+    struct DeathInventoryHandler {
+        mode: AtomicI32,
+        defaults: Mutex<Vec<bool>>,
+    }
+
+    impl EventRwHandler<PlayerDeathEvent> for DeathInventoryHandler {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Arc<Server>,
+            event: &'a mut PlayerDeathEvent,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.defaults.lock().unwrap().push(event.keep_inventory);
+                match self.mode.load(Ordering::Relaxed) {
+                    1 => event.keep_inventory = true,
+                    2 => event.keep_inventory = false,
+                    _ => {}
+                }
+            })
+        }
+    }
+
+    fn set_keep_inventory(world: &World, keep: bool) {
+        world.level_info.rcu(|info| {
+            let mut next = (**info).clone();
+            next.game_rules.keep_inventory = keep;
+            next
+        });
+    }
+
+    fn death_inventory_drops(world: &World) -> Vec<(u16, u8)> {
+        let mut stacks: Vec<_> = world
+            .entities
+            .load()
+            .iter()
+            .filter_map(|entity| {
+                let item = entity.get_item_entity()?;
+                let stack = item.get_item_stack().lock().unwrap();
+                Some((stack.item.id, stack.item_count))
+            })
+            .collect();
+        stacks.sort_unstable();
+        stacks
+    }
+
+    async fn death_inventory_player(
+        server: &Arc<Server>,
+        world: &Arc<World>,
+        name: &str,
+        mode: GameMode,
+    ) -> Result<Arc<super::simulated_player::SimulatedPlayer>, String> {
+        server
+            .spawn_simulated_player(world, name, Vector3::new(0.5, 64.0, 0.5), mode)
+            .await
+    }
+
+    async fn assert_default_death_inventory(
+        server: &Arc<Server>,
+        world: &Arc<World>,
+        expected: &mut Vec<(u16, u8)>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::experience_orb::ExperienceOrbEntity;
+
+        let experience_dropped = || {
+            world
+                .entities
+                .load()
+                .iter()
+                .filter_map(|entity| {
+                    entity
+                        .cast_any()
+                        .downcast_ref::<ExperienceOrbEntity>()
+                        .map(ExperienceOrbEntity::experience_amount)
+                })
+                .sum::<u32>()
+        };
+        set_keep_inventory(world, true);
+        let default_keep =
+            death_inventory_player(server, world, "DefaultKeep", GameMode::Survival).await?;
+        let default_keep = default_keep.player();
+        default_keep.set_experience(5, 0.0, 0);
+        default_keep
+            .inventory()
+            .set_stack(0, ItemStack::new(4, &Item::STONE));
+        default_keep.living_entity.set_health(0.0);
+        default_keep
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert_eq!(experience_dropped(), 0);
+        set_keep_inventory(world, false);
+        world.respawn_player(default_keep, false).await;
+        assert_eq!(default_keep.get_experience_level(), 5);
+        assert_eq!(default_keep.inventory().get_stack(0).item_count, 4);
+
+        set_keep_inventory(world, false);
+        let default_drop =
+            death_inventory_player(server, world, "DefaultDrop", GameMode::Survival).await?;
+        let default_drop = default_drop.player();
+        let mut cursed_helmet = ItemStack::new(1, &Item::IRON_HELMET);
+        cursed_helmet.enchant(&Enchantment::VANISHING_CURSE, 1);
+        default_drop.set_experience(5, 0.0, 0);
+        default_drop.inventory().set_stack(39, cursed_helmet);
+        default_drop
+            .inventory()
+            .set_stack(40, ItemStack::new(2, &Item::ARROW));
+        default_drop.living_entity.set_health(0.0);
+        default_drop
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert!(default_drop.inventory().get_stack(39).is_empty());
+        assert!(default_drop.inventory().get_stack(40).is_empty());
+        expected.push((Item::ARROW.id, 2));
+        expected.sort_unstable();
+        assert_eq!(death_inventory_drops(world), *expected);
+        assert_eq!(experience_dropped(), 35);
+        set_keep_inventory(world, true);
+        world.respawn_player(default_drop, false).await;
+        assert_eq!(default_drop.get_experience_level(), 0);
+        Ok(())
+    }
+
+    async fn assert_spectator_keeps_death_inventory(
+        server: &Arc<Server>,
+        world: &Arc<World>,
+        expected: &[(u16, u8)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let spectator =
+            death_inventory_player(server, world, "Spectator", GameMode::Spectator).await?;
+        let spectator = spectator.player();
+        spectator
+            .inventory()
+            .set_stack(0, ItemStack::new(7, &Item::STONE));
+        spectator.living_entity.set_health(0.0);
+        spectator
+            .living_entity
+            .on_death(DamageType::GENERIC, None, None);
+        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+        world.respawn_player(spectator, false).await;
+        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
+        assert_eq!(death_inventory_drops(world), expected);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn death_inventory_respects_rules_events_and_respawn()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{
-            entity::ai::test_support, plugin::api::events::entity::entity_death::PlayerDeathEvent,
-        };
-        use pumpkin_data::{
-            damage::DamageType, dimension::Dimension, enchantment::Enchantment, item::Item,
-            item_stack::ItemStack,
-        };
-        use pumpkin_inventory::Inventory;
-        use std::sync::{Mutex, atomic::AtomicI32};
-
-        struct DeathInventoryHandler {
-            mode: AtomicI32,
-            defaults: Mutex<Vec<bool>>,
-        }
-        impl EventRwHandler<PlayerDeathEvent> for DeathInventoryHandler {
-            fn handle<'a>(
-                &'a self,
-                _: &'a Arc<Server>,
-                event: &'a mut PlayerDeathEvent,
-            ) -> BoxFuture<'a, ()> {
-                Box::pin(async move {
-                    self.defaults.lock().unwrap().push(event.keep_inventory);
-                    match self.mode.load(Ordering::Relaxed) {
-                        1 => event.keep_inventory = true,
-                        2 => event.keep_inventory = false,
-                        _ => {}
-                    }
-                })
-            }
-        }
+        use crate::entity::ai::test_support;
 
         let folder = tempfile::tempdir()?;
         let server = test_support::server(&folder).await?;
@@ -12178,39 +12330,9 @@ mod tests {
         server
             .plugin_manager
             .register_blocking(handler.clone(), EventPriority::Normal, None);
-        let set_keep_inventory = |keep| {
-            world.level_info.rcu(|info| {
-                let mut next = (**info).clone();
-                next.game_rules.keep_inventory = keep;
-                next
-            });
-        };
-        let drops = || {
-            let mut stacks: Vec<_> = world
-                .entities
-                .load()
-                .iter()
-                .filter_map(|entity| {
-                    let item = entity.get_item_entity()?;
-                    let stack = item.get_item_stack().lock().unwrap();
-                    Some((stack.item.id, stack.item_count))
-                })
-                .collect();
-            stacks.sort_unstable();
-            stacks
-        };
-        let make_player = |name, mode| {
-            let server = server.clone();
-            let world = world.clone();
-            async move {
-                server
-                    .spawn_simulated_player(&world, name, Vector3::new(0.5, 64.0, 0.5), mode)
-                    .await
-            }
-        };
-
-        set_keep_inventory(false);
-        let retained = make_player("Retained", GameMode::Survival).await?;
+        set_keep_inventory(&world, false);
+        let retained =
+            death_inventory_player(&server, &world, "Retained", GameMode::Survival).await?;
         let retained = retained.player();
         let mut cursed = ItemStack::new(1, &Item::DIAMOND_SWORD);
         cursed.enchant(&Enchantment::VANISHING_CURSE, 1);
@@ -12225,7 +12347,7 @@ mod tests {
         retained
             .living_entity
             .on_death(DamageType::GENERIC, None, None);
-        assert!(drops().is_empty());
+        assert!(death_inventory_drops(&world).is_empty());
         assert_eq!(retained.inventory().get_stack(0).item_count, 12);
         assert!(retained.inventory().get_stack(1).are_equal(&cursed));
         assert_eq!(
@@ -12244,9 +12366,10 @@ mod tests {
             Item::IRON_HELMET.id
         );
 
-        set_keep_inventory(true);
+        set_keep_inventory(&world, true);
         handler.mode.store(2, Ordering::Relaxed);
-        let dropped = make_player("Dropped", GameMode::Survival).await?;
+        let dropped =
+            death_inventory_player(&server, &world, "Dropped", GameMode::Survival).await?;
         let dropped = dropped.player();
         dropped
             .inventory()
@@ -12271,83 +12394,19 @@ mod tests {
             (Item::ARROW.id, 5),
         ];
         expected.sort_unstable();
-        assert_eq!(drops(), expected);
+        assert_eq!(death_inventory_drops(&world), expected);
         dropped
             .inventory()
             .set_stack(2, ItemStack::new(3, &Item::ARROW));
-        set_keep_inventory(false);
+        set_keep_inventory(&world, false);
         world.respawn_player(dropped, false).await;
         assert_eq!(dropped.inventory().get_stack(2).item_count, 3);
-        assert_eq!(drops(), expected);
+        assert_eq!(death_inventory_drops(&world), expected);
 
         handler.mode.store(0, Ordering::Relaxed);
-        let spectator = make_player("Spectator", GameMode::Spectator).await?;
-        let spectator = spectator.player();
-        spectator
-            .inventory()
-            .set_stack(0, ItemStack::new(7, &Item::STONE));
-        spectator.living_entity.set_health(0.0);
-        spectator
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
-        world.respawn_player(spectator, false).await;
-        assert_eq!(spectator.inventory().get_stack(0).item_count, 7);
-        assert_eq!(drops(), expected);
+        assert_spectator_keeps_death_inventory(&server, &world, &expected).await?;
 
-        let experience_dropped = || {
-            world
-                .entities
-                .load()
-                .iter()
-                .filter_map(|entity| {
-                    entity
-                        .cast_any()
-                        .downcast_ref::<crate::entity::experience_orb::ExperienceOrbEntity>()
-                        .map(|orb| orb.experience_amount())
-                })
-                .sum::<u32>()
-        };
-        set_keep_inventory(true);
-        let default_keep = make_player("DefaultKeep", GameMode::Survival).await?;
-        let default_keep = default_keep.player();
-        default_keep.set_experience(5, 0.0, 0);
-        default_keep
-            .inventory()
-            .set_stack(0, ItemStack::new(4, &Item::STONE));
-        default_keep.living_entity.set_health(0.0);
-        default_keep
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert_eq!(experience_dropped(), 0);
-        set_keep_inventory(false);
-        world.respawn_player(default_keep, false).await;
-        assert_eq!(default_keep.get_experience_level(), 5);
-        assert_eq!(default_keep.inventory().get_stack(0).item_count, 4);
-
-        set_keep_inventory(false);
-        let default_drop = make_player("DefaultDrop", GameMode::Survival).await?;
-        let default_drop = default_drop.player();
-        let mut cursed_helmet = ItemStack::new(1, &Item::IRON_HELMET);
-        cursed_helmet.enchant(&Enchantment::VANISHING_CURSE, 1);
-        default_drop.set_experience(5, 0.0, 0);
-        default_drop.inventory().set_stack(39, cursed_helmet);
-        default_drop
-            .inventory()
-            .set_stack(40, ItemStack::new(2, &Item::ARROW));
-        default_drop.living_entity.set_health(0.0);
-        default_drop
-            .living_entity
-            .on_death(DamageType::GENERIC, None, None);
-        assert!(default_drop.inventory().get_stack(39).is_empty());
-        assert!(default_drop.inventory().get_stack(40).is_empty());
-        expected.push((Item::ARROW.id, 2));
-        expected.sort_unstable();
-        assert_eq!(drops(), expected);
-        assert_eq!(experience_dropped(), 35);
-        set_keep_inventory(true);
-        world.respawn_player(default_drop, false).await;
-        assert_eq!(default_drop.get_experience_level(), 0);
+        assert_default_death_inventory(&server, &world, &mut expected).await?;
         assert_eq!(
             *handler.defaults.lock().unwrap(),
             vec![false, true, true, true, false]

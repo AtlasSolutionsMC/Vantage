@@ -30,7 +30,12 @@ public class VirtualChannelPipelineTest {
     @BeforeAll
     public static void setUp() throws Exception {
         TestPluginConfiguration.install(true);
-        HeadlessPaperServer.boot(root);
+        assertNotNull(HeadlessPaperServer.boot(root));
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void shutdown() {
+        assertTrue(HeadlessPaperServer.disablePlugins());
     }
 
     @Test

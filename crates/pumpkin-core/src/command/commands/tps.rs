@@ -15,7 +15,7 @@ use crate::server::tick_history::RegionReport;
 use crate::world::World;
 
 const DESCRIPTION: &str = "Gets the current ticks per second for the server";
-const PERMISSION: &str = "pumpkin:command.tps";
+pub(super) const PERMISSION: &str = "pumpkin:command.tps";
 const MEMORY_PERMISSION: &str = "pumpkin:command.tpsmemory";
 const REGION_COUNT: &str = "count";
 const DEFAULT_REGION_COUNT: usize = 3;
@@ -84,23 +84,33 @@ fn region_line(
     message
 }
 
+fn shared_tick_info(context: &CommandContext) -> String {
+    let server = context.server();
+    let history = server
+        .tick_history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let [tps, ..] = history.tps(f64::from(server.tick_rate_manager.tickrate()));
+    let [_, _, [mspt, ..]] = history.mspt();
+    format!("Server (1m): {mspt:.2} MSPT, {tps:.2} TPS. No independent region samples yet.")
+}
+
 fn current_region(context: &CommandContext) {
     let source = &context.source;
-    let Some(entity) = &source.entity else {
-        source.send_message(
-            TextComponent::text("Cannot see current region information as console")
-                .color_named(NamedColor::Red),
-        );
-        return;
-    };
     let world = context.world();
     let directory = world.regions();
     let Some(region) = directory
-        .published_region_for_member(entity.get_entity().region_member())
+        .region_at(
+            pumpkin_util::math::position::BlockPos::floored_v(source.position).chunk_position(),
+        )
         .and_then(|route| directory.snapshots().into_iter().find(|r| r.route == route))
     else {
         source.send_message(
-            TextComponent::text("You are not in a region currently").color_named(NamedColor::Red),
+            TextComponent::text(format!(
+                "No loaded region at this position. {}",
+                shared_tick_info(context)
+            ))
+            .color_named(NamedColor::Yellow),
         );
         return;
     };
@@ -108,12 +118,12 @@ fn current_region(context: &CommandContext) {
         [Some(short), Some(long)] => {
             format!("15s: {}\n1m: {}", region_info(short), region_info(long))
         }
-        _ => "No independent region tick samples available.".to_owned(),
+        _ => shared_tick_info(context),
     };
     source.send_message(region_line(world, &region, &info, false));
 }
 
-fn server_health(context: &CommandContext, count: usize) {
+pub(super) fn server_health(context: &CommandContext, count: usize) {
     let server = context.server();
     let worlds = server.worlds.load_full();
     let now = Instant::now();
@@ -132,7 +142,8 @@ fn server_health(context: &CommandContext, count: usize) {
         server.get_all_players().len()
     );
     if reports.is_empty() {
-        header.push_str("\nNo independent region tick samples available.");
+        header.push('\n');
+        header.push_str(&shared_tick_info(context));
     } else {
         let mut rates: Vec<_> = reports.iter().map(|(_, _, report)| report.tps).collect();
         rates.sort_unstable_by(f64::total_cmp);

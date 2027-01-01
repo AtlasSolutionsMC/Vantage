@@ -166,3 +166,14 @@ minecraft-sources*/
 gametestserver/
 report.xml
 !/patchbukkit/
+
+# Vantage runtime state and configuration
+/.vantage/
+/.pumpkin/
+/telemetry_key.bin
+/vantage.yaml
+*.json.bak
+
+.vantage-config.lock
+.vantage-config-migration
+.vantage-config-backup-*

@@ -256,11 +256,7 @@ impl World {
     where
         F: Fn(&Arc<Self>, Arc<Player>) + Send + Sync + 'static,
     {
-        if self
-            .server
-            .upgrade()
-            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler)
-        {
+        if self.level_config.region_tick_scheduler {
             return self
                 .run_player_turns(players, false, move |world, turn, _| {
                     work(world, turn.player.clone());
@@ -353,7 +349,7 @@ impl World {
         players: Vec<Arc<Player>>,
     ) -> Result<(), RegionAccessError> {
         let server = server.clone();
-        if !server.advanced_config.world.region_tick_scheduler {
+        if !self.level_config.region_tick_scheduler {
             return self
                 .run_player_batches(players, move |world, player| {
                     if !player.client.closed() {

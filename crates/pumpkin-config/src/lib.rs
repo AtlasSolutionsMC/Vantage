@@ -16,6 +16,23 @@ use std::path::PathBuf;
 use std::{fs, num::NonZero, path::Path};
 use tracing::{debug, warn};
 
+/// Configuration file loading and migration.
+mod configuration_files;
+mod properties;
+/// Optional unsupported mechanics.
+pub mod unsupported_settings;
+/// Vantage gameplay configuration.
+mod vantage;
+pub use configuration_files::{
+    ConfigLock, acquire_config_lock, load_configuration_bundle, load_server_config,
+    load_vantage_settings, migrate_config,
+};
+pub use unsupported_settings::UnsupportedSettings;
+pub use vantage::{
+    BlockGameplayConfig, GameplaySettings, MobSettings, PistonSettings, RedstoneSettings,
+    SilkTouchSettings, VantageSettings, WorldGameplayConfig, WorldSettings,
+};
+
 /// Fun and experimental configuration options.
 pub mod fun;
 /// Server logging configuration options.
@@ -70,6 +87,8 @@ mod toml_adapters;
 pub mod whitelist;
 /// World generation and dimension configuration options.
 pub mod world;
+/// System configuration defaults and per-dimension overrides.
+pub mod world_files;
 
 use advancement::AdvancementConfig;
 use networking::NetworkingConfig;

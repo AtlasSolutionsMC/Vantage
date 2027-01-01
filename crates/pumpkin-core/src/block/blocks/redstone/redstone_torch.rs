@@ -329,7 +329,8 @@ impl BlockBehaviour for RedstoneTorchBlock {
         }
     }
 
-    fn placed(&self, args: PlacedArgs<'_>) {
+    // Changing LIT also updates the signal conducted by the block above.
+    fn on_state_placed(&self, args: PlacedArgs<'_>) {
         update_neighbors(args.world, args.position, args.block);
     }
 

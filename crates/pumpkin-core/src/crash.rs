@@ -108,7 +108,7 @@ impl CrashReport {
 
         error!(
             "{}",
-            TextComponent::text("Pumpkin has encountered a panic!")
+            TextComponent::text("Vantage has encountered a panic!")
                 .color(RED)
                 .bold()
                 .to_pretty_console()
@@ -170,7 +170,7 @@ impl CrashReport {
     pub fn generate_file_content(&self) -> String {
         let mut output = String::new();
 
-        writeln_output!(&mut output, "====== Pumpkin Crash Report ======");
+        writeln_output!(&mut output, "====== Vantage Crash Report ======");
         writeln_output!(&mut output);
         writeln_output!(&mut output, "Time: {}", self.utc_time);
         writeln_output!(
@@ -196,7 +196,7 @@ impl CrashReport {
 
         writeln_output!(
             &mut output,
-            "Pumpkin Version: {}",
+            "Vantage Build: {}",
             Self::get_pumpkin_version()
         );
         writeln_output!(&mut output, "Minecraft Version: {}", CURRENT_MC_VERSION);
@@ -287,7 +287,7 @@ impl CrashReport {
         };
         format!(
             "{} (Commit: {}/{})",
-            env!("CARGO_PKG_VERSION"),
+            crate::BUILD_LABEL,
             env!("GIT_HASH"),
             profile
         )

@@ -678,6 +678,8 @@ interface %world {
         get-loaded-chunk-count: func() -> u32;
         /// Returns whether the chunk at the specified chunk coordinates is currently loaded.
         is-chunk-loaded: func(x: s32, z: s32) -> bool;
+        /// Queues a loaded chunk for retransmission to players who already hold it.
+        refresh-chunk: func(x: s32, z: s32) -> bool;
         /// Returns whether the chunk at the specified chunk coordinates has already been generated on disk or in memory.
         is-chunk-generated: async func(x: s32, z: s32) -> bool;
         /// Asynchronously loads the chunk at the specified coordinates from disk, or generates it if `generate` is true.

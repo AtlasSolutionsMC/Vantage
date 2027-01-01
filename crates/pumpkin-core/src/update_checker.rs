@@ -13,13 +13,54 @@ use crate::server::Server;
 
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/Pumpkin-MC/Pumpkin/releases/latest";
+    "https://api.github.com/repos/AtlasSolutionsMC/Vantage/releases/latest";
 
 /// Metadata for a GitHub release returned by the GitHub REST API.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRelease {
     pub tag_name: String,
     pub html_url: String,
+}
+
+const GITHUB_NIGHTLY_RELEASE_URL: &str =
+    "https://api.github.com/repos/AtlasSolutionsMC/Vantage/releases/tags/nightly";
+const CURRENT_BUILD_ID: &str = env!("VANTAGE_BUILD_ID");
+
+// Release titles carry the build number even when a custom tag is used.
+#[derive(Deserialize)]
+struct ReleaseResponse {
+    #[serde(flatten)]
+    release: GitHubRelease,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn parse_build_id(id: &str) -> Option<(char, u64)> {
+    let (prefix, digits) = id.split_at_checked(1)?;
+    if !matches!(prefix, "b" | "n") || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<u64>().ok()?;
+    (number > 0).then_some((char::from(prefix.as_bytes()[0]), number))
+}
+
+fn release_build_id(response: &ReleaseResponse) -> Option<(char, u64)> {
+    if let Some(name) = response.name.as_deref() {
+        for (prefix, channel) in [("Vantage Build #", 'b'), ("Vantage Nightly #", 'n')] {
+            if let Some(number) = name.strip_prefix(prefix)
+                && let Ok(number) = number.trim().parse::<u64>()
+                && number > 0
+            {
+                return Some((channel, number));
+            }
+        }
+    }
+    response
+        .release
+        .tag_name
+        .strip_prefix("vantage-")
+        .and_then(|tag| tag.rsplit_once('-'))
+        .and_then(|(_, id)| parse_build_id(id))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,33 +161,47 @@ pub async fn check_for_updates_from_url(
     connect_timeout_ms: u32,
     read_timeout_ms: u32,
 ) -> Result<Option<GitHubRelease>, reqwest::Error> {
-    let user_agent = format!("Pumpkin-Server/{CARGO_PKG_VERSION}");
+    let user_agent = format!("Vantage-Server/{CARGO_PKG_VERSION}");
     let client = pumpkin_auth::client_builder()
         .connect_timeout(Duration::from_millis(u64::from(connect_timeout_ms)))
         .timeout(Duration::from_millis(u64::from(read_timeout_ms)))
         .user_agent(&user_agent)
         .build()?;
 
-    let release = client
+    let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
-        .await?
-        .error_for_status()?
-        .json::<GitHubRelease>()
         .await?;
-
-    if is_newer_version(current_version, &release.tag_name) {
-        Ok(Some(release))
-    } else {
-        Ok(None)
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        warn!("No Vantage release is available at {url}.");
+        return Ok(None);
     }
+    let response = response
+        .error_for_status()?
+        .json::<ReleaseResponse>()
+        .await?;
+    let newer = if let Some((channel, number)) = parse_build_id(current_version) {
+        release_build_id(&response).map_or_else(
+            || {
+                warn!(
+                    "Release tag {} has no recognizable Vantage build ID.",
+                    response.release.tag_name
+                );
+                false
+            },
+            |(other_channel, other_number)| channel == other_channel && other_number > number,
+        )
+    } else {
+        is_newer_version(current_version, &response.release.tag_name)
+    };
+    Ok(newer.then_some(response.release))
 }
 
-/// Builds the chat message sent to operators when a new Pumpkin update is available.
+/// Builds the chat message sent to operators when a new Vantage update is available.
 #[must_use]
 pub fn build_update_notification_message(release: &GitHubRelease) -> TextComponent {
-    TextComponent::text("[Pumpkin] ")
+    TextComponent::text("[Vantage] ")
         .color_named(NamedColor::Gold)
         .bold()
         .add_child(
@@ -158,7 +213,7 @@ pub fn build_update_notification_message(release: &GitHubRelease) -> TextCompone
                 .bold(),
         )
         .add_child(
-            TextComponent::text(format!(" (current: {CARGO_PKG_VERSION}) "))
+            TextComponent::text(format!(" (current: {CURRENT_BUILD_ID}) "))
                 .color_named(NamedColor::Gray),
         )
         .add_child(
@@ -190,7 +245,7 @@ pub fn notify_update_if_op(server: &Server, player: &Player) {
     }
 }
 
-/// Starts a background task to check for new Pumpkin updates on startup if enabled in configuration.
+/// Starts a background task to check for new Vantage updates on startup if enabled in configuration.
 pub fn start_update_checker(server: &Arc<Server>) {
     let config = &server.advanced_config.update_checker;
     if !config.enabled {
@@ -198,6 +253,14 @@ pub fn start_update_checker(server: &Arc<Server>) {
         return;
     }
 
+    let url = match parse_build_id(CURRENT_BUILD_ID) {
+        Some(('b', _)) => GITHUB_LATEST_RELEASE_URL,
+        Some(('n', _)) => GITHUB_NIGHTLY_RELEASE_URL,
+        _ => {
+            debug!("Update checks are unavailable for local Vantage builds.");
+            return;
+        }
+    };
     let connect_timeout = config.connect_timeout;
     let read_timeout = config.read_timeout;
     let notify_ops = config.notify_ops_on_join;
@@ -206,8 +269,8 @@ pub fn start_update_checker(server: &Arc<Server>) {
     server.spawn_task(async move {
         let result = tokio::select! {
             res = check_for_updates_from_url(
-                GITHUB_LATEST_RELEASE_URL,
-                CARGO_PKG_VERSION,
+                url,
+                CURRENT_BUILD_ID,
                 connect_timeout,
                 read_timeout,
             ) => res,
@@ -217,11 +280,11 @@ pub fn start_update_checker(server: &Arc<Server>) {
         match result {
             Ok(Some(release)) => {
                 warn!(
-                    "A new version of Pumpkin is available: {} (current: {}). Download it at {}",
+                    "A new Vantage build is available: {} (current: {}). Download it at {}",
                     TextComponent::text(release.tag_name.clone())
                         .color_named(NamedColor::Green)
                         .to_pretty_console(),
-                    TextComponent::text(CARGO_PKG_VERSION.to_string())
+                    TextComponent::text(CURRENT_BUILD_ID.to_string())
                         .color_named(NamedColor::Red)
                         .to_pretty_console(),
                     TextComponent::text(release.html_url.clone())
@@ -241,10 +304,10 @@ pub fn start_update_checker(server: &Arc<Server>) {
                 let _ = server_task.available_update.set(release);
             }
             Ok(None) => {
-                debug!("Pumpkin is up to date ({CARGO_PKG_VERSION}).");
+                debug!("No newer Vantage build found for {CURRENT_BUILD_ID}.");
             }
             Err(err) => {
-                debug!("Failed to check for Pumpkin updates: {err}");
+                debug!("Failed to check for Vantage updates: {err}");
             }
         }
     });
@@ -254,6 +317,26 @@ pub fn start_update_checker(server: &Arc<Server>) {
 mod tests {
     use super::*;
     use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+
+    #[test]
+    fn build_channels_and_custom_tags() {
+        assert_eq!(parse_build_id("b10"), Some(('b', 10)));
+        assert_eq!(parse_build_id("n9"), Some(('n', 9)));
+        for invalid in ["b0", "dev", "v1", "b-2", "\u{1f980}"] {
+            assert_eq!(parse_build_id(invalid), None);
+        }
+        let mut response = ReleaseResponse {
+            release: GitHubRelease {
+                tag_name: "vantage-26.4.1-b10".into(),
+                html_url: String::new(),
+            },
+            name: None,
+        };
+        assert_eq!(release_build_id(&response), Some(('b', 10)));
+        response.release.tag_name = "nightly".into();
+        response.name = Some("Vantage Nightly #12".into());
+        assert_eq!(release_build_id(&response), Some(('n', 12)));
+    }
 
     #[test]
     fn version_comparison() {

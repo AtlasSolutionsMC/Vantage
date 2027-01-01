@@ -574,6 +574,11 @@ pub(crate) fn roll_loot(
     block: &Block,
     params: &LootContextParameters,
 ) -> Vec<ItemStack> {
+    if block == &Block::SPAWNER
+        && blocks::spawner::SpawnerBlock::silk_drop_enabled(world, params.tool.as_ref())
+    {
+        return vec![blocks::spawner::SpawnerBlock::silk_drop()];
+    }
     let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
         return Vec::new();
     };
@@ -620,6 +625,15 @@ pub(crate) fn finish_loot_with_entity(
         for stack in &mut items {
             if block_entity.is_loot_item(block, stack) {
                 block_entity.collect_loot_components(stack, tool);
+                if block == &Block::SPAWNER
+                    && blocks::spawner::SpawnerBlock::silk_drop_enabled(world, tool)
+                    && let Some(spawner) = block_entity
+                        .as_any()
+                        .downcast_ref::<entities::mob_spawner::MobSpawnerBlockEntity>(
+                    )
+                {
+                    spawner.collect_silk_drop(stack);
+                }
             }
         }
     }
@@ -667,12 +681,31 @@ pub(crate) fn drop_rolled_loot(
     params: &LootContextParameters,
     items: Vec<ItemStack>,
 ) {
-    for stack in finish_loot(world, block, pos, params.tool.as_ref(), items) {
+    drop_rolled_loot_with_entity(world, block, pos, experience, params, items, None);
+}
+
+pub(crate) fn drop_rolled_loot_with_entity(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    experience: bool,
+    params: &LootContextParameters,
+    items: Vec<ItemStack>,
+    entity: Option<&dyn entities::BlockEntity>,
+) {
+    let items = if entity.is_some() {
+        finish_loot_with_entity(world, block, pos, params.tool.as_ref(), items, entity)
+    } else {
+        finish_loot(world, block, pos, params.tool.as_ref(), items)
+    };
+    for stack in items {
         world.drop_stack(pos, stack);
     }
 
     if experience && block == &Block::SPAWNER {
-        blocks::spawner::SpawnerBlock::spawn_after_break(world, pos);
+        if !blocks::spawner::SpawnerBlock::silk_drop_enabled(world, params.tool.as_ref()) {
+            blocks::spawner::SpawnerBlock::spawn_after_break(world, pos);
+        }
         return;
     }
 

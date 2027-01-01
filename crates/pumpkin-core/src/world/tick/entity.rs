@@ -245,6 +245,8 @@ impl EntityTicks {
     ) -> Result<Vec<usize>, SchedulerError> {
         let directory = world.regions();
         let revision = directory.revision();
+        let planned_high_visibility =
+            pumpkin_inventory::entity_equipment::has_high_mob_visibility_equipped();
         let islands = island_schedule
             .filter(|_| {
                 self.should_split(indices.len())
@@ -258,7 +260,7 @@ impl EntityTicks {
                 let local: Vec<_> = indices.iter().map(|&i| self.tickable[i]).collect();
                 world.plan_entity_islands(
                     &server.plugin_manager,
-                    &server.advanced_config.world.entity_islands,
+                    &world.level_config.entity_islands,
                     &world.players.load(),
                     &self.entities,
                     &local,
@@ -331,7 +333,11 @@ impl EntityTicks {
             .islands
             .par_iter()
             .with_max_len(1)
-            .map(|island| run(island))
+            .map(|island| {
+                let _vis_cap = (!planned_high_visibility)
+                    .then(crate::entity::ai::target_predicate::ParallelVisibilityCapGuard::enter);
+                run(island)
+            })
             .try_reduce(Vec::new, |mut left, right| {
                 left.extend(right);
                 Ok(left)
@@ -669,7 +675,7 @@ impl World {
         &self,
         plan: &EntityTicks,
         entity: &dyn EntityBase,
-        server: &Server,
+        _server: &Server,
         routes: &mut Vec<RegionRoute>,
         local: Option<RegionRoute>,
     ) -> Option<()> {
@@ -680,7 +686,7 @@ impl World {
             return None;
         }
         let directory = self.regions();
-        let config = &server.advanced_config.world.entity_islands;
+        let config = &self.level_config.entity_islands;
         let reach = entity_islands::EntityReach::of(entity, config).regional(config)?;
         let mut area = reach
             .body

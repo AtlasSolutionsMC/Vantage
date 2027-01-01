@@ -148,7 +148,7 @@ mod tests {
             let mut pois = world.portal_poi.lock().unwrap();
             pois.add_poi(bed, PoiType::Home);
             assert!(pois.acquire_ticket(&bed));
-        }
+        };
         let sleeper = VillagerEntity::new(Entity::new(
             world.clone(),
             bed.to_f64(),
@@ -194,10 +194,11 @@ mod tests {
         let mut stale_brain = home_brain(bed);
         stale_brain.tick(&world, awake.as_ref(), 11);
         assert!(stale_brain.get(types::HOME).is_none());
-        let mut pois = world.portal_poi.lock().unwrap();
-        assert!(pois.acquire_ticket(&bed));
-        assert!(!pois.acquire_ticket(&bed));
-        drop(pois);
+        {
+            let mut pois = world.portal_poi.lock().unwrap();
+            assert!(pois.acquire_ticket(&bed));
+            assert!(!pois.acquire_ticket(&bed));
+        };
         world.level.shutdown().await;
     }
 

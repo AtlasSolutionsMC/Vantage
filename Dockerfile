@@ -3,6 +3,7 @@ FROM ubuntu:26.04
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG PUMPKIN_TAG=nightly
+ARG PUMPKIN_REPOSITORY=AtlasSolutionsMC/Vantage
 ARG USE_X64_V3=auto
 
 RUN apt-get -o Acquire::Retries=3 update && \
@@ -11,7 +12,8 @@ RUN apt-get -o Acquire::Retries=3 update && \
         "amd64") \
             if [ "${TARGETVARIANT}" = "v3" ] || [ "${USE_X64_V3}" = "true" ]; then \
                 BIN_ARCH="X64-v3"; \
-            elif [ "${USE_X64_V3}" = "auto" ] && /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q "x86-64-v3 (supported"; then \
+            elif [ "${USE_X64_V3}" = "auto" ] && [ "${PUMPKIN_TAG}" != "canary" ] && \
+                /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q "x86-64-v3 (supported"; then \
                 BIN_ARCH="X64-v3"; \
             else \
                 BIN_ARCH="X64"; \
@@ -21,9 +23,9 @@ RUN apt-get -o Acquire::Retries=3 update && \
         *) echo "Unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
     esac && \
     if [ "${PUMPKIN_TAG}" = "latest" ]; then \
-        DOWNLOAD_URL="https://github.com/Pumpkin-MC/Pumpkin/releases/latest/download/pumpkin-${BIN_ARCH}-Linux"; \
+        DOWNLOAD_URL="https://github.com/${PUMPKIN_REPOSITORY}/releases/latest/download/pumpkin-${BIN_ARCH}-Linux"; \
     else \
-        DOWNLOAD_URL="https://github.com/Pumpkin-MC/Pumpkin/releases/download/${PUMPKIN_TAG}/pumpkin-${BIN_ARCH}-Linux"; \
+        DOWNLOAD_URL="https://github.com/${PUMPKIN_REPOSITORY}/releases/download/${PUMPKIN_TAG}/pumpkin-${BIN_ARCH}-Linux"; \
     fi && \
     curl -fsSL --retry 3 "${DOWNLOAD_URL}" -o /usr/local/bin/pumpkin && \
     chmod +x /usr/local/bin/pumpkin && \

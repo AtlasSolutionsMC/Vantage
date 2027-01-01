@@ -16,6 +16,7 @@ convertable = "convertable"
 [default.extend-identifiers]
 # Byte Buddy's method matcher for type initializers.
 invokable = "invokable"
+AltasAC = "AltasAC"
 # Vanilla method names
 areMergable = "areMergable"
 isMergable = "isMergable"

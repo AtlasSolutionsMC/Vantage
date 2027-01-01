@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use pumpkin_data::{Enchantment, item::Item, item_stack::ItemStack};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 
@@ -12,6 +13,15 @@ use crate::{
 pub struct SpawnerBlock;
 
 impl SpawnerBlock {
+    pub(crate) fn silk_drop_enabled(world: &World, tool: Option<&ItemStack>) -> bool {
+        world.gameplay_config().blocks.silk_touch.spawners
+            && tool.is_some_and(|stack| stack.get_enchantment_level(&Enchantment::SILK_TOUCH) > 0)
+    }
+
+    pub(crate) fn silk_drop() -> ItemStack {
+        ItemStack::new(1, &Item::SPAWNER)
+    }
+
     pub(crate) fn spawn_after_break(world: &Arc<World>, position: &BlockPos) {
         if world.level_info.load().game_rules.block_drops {
             let xp_count = 15 + rand::random_range(0..15) + rand::random_range(0..15);

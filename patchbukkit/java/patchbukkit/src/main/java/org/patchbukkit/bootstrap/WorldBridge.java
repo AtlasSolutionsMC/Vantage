@@ -943,8 +943,11 @@ public final class WorldBridge {
             @Argument(0) int x,
             @Argument(1) int z
         ) {
-            if (NativeFastPathFfi.isInitialized()) throw new UnsupportedOperationException("Rust chunk resending is not bridged");
-            return world != null && isChunkLoaded(world, x, z);
+            if (world == null || world.getHandle() == null) return false;
+            if (!NativeFastPathFfi.isInitialized()) return isChunkLoaded(world, x, z);
+            var result = NativeBridgeFfi.refreshChunk(patchbukkit.scheduler.OwnershipQuery.newBuilder()
+                .setTarget(BridgeUtils.convertUuid(world.getUID())).setMinX(x).setMinZ(z).build());
+            return result != null && result.getValue();
         }
 
         @RuntimeType

@@ -198,5 +198,6 @@ service NativeBridge {
   rpc CancelFoliaTask(patchbukkit.scheduler.TaskKey) returns (google.protobuf.BoolValue);
   rpc OwnsFoliaTarget(patchbukkit.scheduler.OwnershipQuery) returns (google.protobuf.BoolValue);
   rpc IsChunkLoaded(patchbukkit.scheduler.OwnershipQuery) returns (google.protobuf.BoolValue);
+  rpc RefreshChunk(patchbukkit.scheduler.OwnershipQuery) returns (google.protobuf.BoolValue);
 }
 

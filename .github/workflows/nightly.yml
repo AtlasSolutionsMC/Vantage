@@ -10,6 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  VANTAGE_BUILD: n${{ github.run_number }}
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUSTFLAGS: "-Dwarnings"
@@ -19,7 +20,7 @@ env:
 jobs:
   check:
     name: Check for new commits
-    if: github.repository == 'Pumpkin-MC/Pumpkin'
+    if: github.repository == 'AtlasSolutionsMC/Vantage'
     runs-on: ubuntu-slim
     outputs:
       changed: ${{ steps.check.outputs.changed }}
@@ -135,6 +136,17 @@ jobs:
           pattern: "pumpkin-*"
           path: dist/
           merge-multiple: true
+
+      - name: Package Vantage builds
+        id: package
+        run: python3 .github/scripts/vantage_assets.py
+      # Keep numbered snapshots in Actions instead of growing the rolling nightly release.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/vantage-*
+          if-no-files-found: error
+          retention-days: 14
       - name: Generate release notes
         run: |
           tree dist/
@@ -150,7 +162,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           prerelease: true
-          files: dist/pumpkin*
+          files: |
+            dist/pumpkin*
+            start.sh
+            start.bat
           tag_name: nightly
-          name: Nightly Build
+          name: "Vantage Nightly #${{ github.run_number }}"
           body_path: dist/RELEASE.md

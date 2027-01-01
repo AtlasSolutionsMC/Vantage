@@ -45,7 +45,7 @@ use pumpkin_util::text::color::NamedColor;
 use pumpkin_world::generation::generator::{GeneratorInit, WorldGenerator};
 use pumpkin_world::level::{Level, LevelFolder};
 use pumpkin_world::world::WorldPortalExt;
-use pumpkin_world::world_info::data_files::read_world_gen_settings;
+use pumpkin_world::world_info::data_files::{read_world_gen_settings, write_saved_data};
 use tracing::{debug, error, info, warn};
 
 use pumpkin_protocol::java::client::login::CEncryptionRequest;
@@ -151,6 +151,8 @@ impl Drop for PacketFlushGuard {
 /// caller advance the server without imposing a regional deadline.
 #[repr(C)]
 pub struct Server {
+    pub vantage_settings: pumpkin_config::VantageSettings,
+    pub world_defaults: pumpkin_config::world::LevelConfig,
     pub basic_config: BasicConfiguration,
     pub advanced_config: AdvancedConfiguration,
     pub telemetry_config: TelemetryConfig,
@@ -219,6 +221,8 @@ pub struct Server {
         std::sync::Mutex<std::collections::HashMap<String, pumpkin_nbt::compound::NbtCompound>>,
     /// Global server stopwatches
     pub stopwatches: std::sync::Mutex<crate::world::stopwatches::Stopwatches>,
+    /// Vanilla stores one function timer queue for the entire save.
+    pub scheduled_functions: scheduler::ScheduledFunctionQueue,
     /// Global server random sequences
     pub random_sequences: std::sync::Mutex<crate::world::random_sequences::RandomSequences>,
     // Manages player advancement
@@ -242,8 +246,6 @@ pub struct Server {
     pub server_guid: u64,
     /// Player idle timeout in minutes (0 = disabled)
     pub player_idle_timeout: AtomicI32,
-    /// Datapack functions waiting for the tick requested by `/schedule`.
-    pub scheduled_functions: Arc<crate::server::scheduler::ScheduledFunctionQueue>,
     tasks: TaskTracker,
     pub runtime: tokio::runtime::Handle,
     /// Runs world and entity simulation on the simulation worker pool.
@@ -255,6 +257,8 @@ pub struct Server {
     /// process-wide stop reaches it, while an integrated server can stop without ending the
     /// process.
     pub stop_token: CancellationToken,
+    /// Only the dedicated binary can relaunch itself after a clean shutdown.
+    pub restart_requested: std::sync::OnceLock<AtomicBool>,
     /// Set once shutdown closes admission, so the shutdown kick pass sees every admitted player.
     admission_closed: std::sync::RwLock<bool>,
     /// Stores the latest available Pumpkin release if the startup update checker found a newer version.
@@ -305,13 +309,35 @@ impl Drop for PendingWorldUnload<'_> {
 }
 
 impl Server {
-    #[expect(clippy::too_many_lines)]
     pub async fn new(
         basic_config: BasicConfiguration,
         advanced_config: AdvancedConfiguration,
         telemetry_config: TelemetryConfig,
         vanilla_data: VanillaData,
         plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+    ) -> Result<Arc<Self>, WorldInfoError> {
+        let world_defaults = advanced_config.world.clone();
+        Self::new_with_vantage(
+            basic_config,
+            advanced_config,
+            telemetry_config,
+            vanilla_data,
+            plugin_loaders,
+            pumpkin_config::VantageSettings::default(),
+            world_defaults,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub async fn new_with_vantage(
+        basic_config: BasicConfiguration,
+        advanced_config: AdvancedConfiguration,
+        telemetry_config: TelemetryConfig,
+        vanilla_data: VanillaData,
+        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+        vantage_settings: pumpkin_config::VantageSettings,
+        world_defaults: pumpkin_config::world::LevelConfig,
     ) -> Result<Arc<Self>, WorldInfoError> {
         let permission_manager = Arc::new(PermissionManager::new());
         // First register the default commands. After that, plugins can put in their own.
@@ -458,6 +484,8 @@ impl Server {
         let tracked_criteria = scoreboard.track_criteria();
 
         let server = Self {
+            vantage_settings,
+            world_defaults,
             basic_config,
             advanced_config,
             telemetry_config,
@@ -495,8 +523,9 @@ impl Server {
             player_data_storage,
             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
+            scheduled_functions: scheduler::ScheduledFunctionQueue::load(&world_path)?,
             random_sequences: std::sync::Mutex::new(
-                crate::world::random_sequences::RandomSequences::new(),
+                crate::world::random_sequences::RandomSequences::load(&world_path)?,
             ),
             advancement_manager,
             white_list,
@@ -509,11 +538,11 @@ impl Server {
             perf_profiler: perf_profiler::PerfProfiler::default(),
             tasks: TaskTracker::new(),
             stop_token: crate::STOP_INTERRUPT.child_token(),
+            restart_requested: std::sync::OnceLock::new(),
             admission_closed: std::sync::RwLock::new(false),
             runtime: tokio::runtime::Handle::current(),
             simulation_executor,
             compute_executor,
-            scheduled_functions: Arc::new(crate::server::scheduler::ScheduledFunctionQueue::new()),
             server_guid: rand::random(),
             player_idle_timeout: AtomicI32::new(0),
             mojang_public_keys: ArcSwap::from_pointee(Vec::new()),
@@ -608,7 +637,12 @@ impl Server {
                     .color_named(NamedColor::DarkGreen)
                     .to_pretty_console()
             );
-            let config = Arc::new(server.advanced_config.world.clone());
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &world_path,
+                dim.minecraft_name,
+                &server.world_defaults,
+            )
+            .map_err(WorldInfoError::DeserializationError)?;
             let dim = server
                 .datapack_manager
                 .with_dimension_type_attributes(dim.clone());
@@ -633,12 +667,13 @@ impl Server {
                 }
                 other => WorldInfoError::DeserializationError(other.to_string()),
             })?;
-            let world = World::load(
+            let world = World::load_with_config(
                 level,
                 server.level_info.clone(),
                 dim,
                 block_registry.clone(),
                 Arc::downgrade(&server),
+                config,
             );
             worlds_vec.push(Self::prepare_world(world));
         }
@@ -794,10 +829,14 @@ impl Server {
             let dimension = self
                 .datapack_manager
                 .with_dimension_type_attributes(dimension);
-            let level =
-                Level::from_root_folder(&self.advanced_config.world, path, seed, dimension.clone())
-                    .map_err(|err| format!("failed to open world storage: {err}"))?;
-            self.publish_world(level, dimension, info)
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &path,
+                dimension.minecraft_name,
+                &self.world_defaults,
+            )?;
+            let level = Level::from_root_folder(&config, path, seed, dimension.clone())
+                .map_err(|err| format!("failed to open world storage: {err}"))?;
+            self.publish_world(level, dimension, info, config)
         };
         self.fire_world_init(&world);
         Ok(world)
@@ -858,7 +897,12 @@ impl Server {
             let initialize = existing.is_none()
                 && (!path.exists()
                     || std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()));
-            let folder = LevelFolder::open(path, &dimension, &self.advanced_config.world.chunk)
+            let config = pumpkin_config::world_files::load_dimension_config(
+                &path,
+                dimension.minecraft_name,
+                &self.world_defaults,
+            )?;
+            let folder = LevelFolder::open(path, &dimension, &config.chunk)
                 .map_err(|err| format!("failed to open world storage: {err}"))?;
             let info = if let Some(info) = existing {
                 if changing_seed {
@@ -886,12 +930,8 @@ impl Server {
                 }
                 Arc::new(ArcSwap::from_pointee(info))
             };
-            let level = Level::from_folder_with_world_generator(
-                &self.advanced_config.world,
-                folder,
-                world_gen,
-            );
-            self.publish_world(level, dimension, info)
+            let level = Level::from_folder_with_world_generator(&config, folder, world_gen);
+            self.publish_world(level, dimension, info, config)
         };
         self.fire_world_init(&world);
         Ok(world)
@@ -911,7 +951,7 @@ impl Server {
             .iter()
             .find(|world| same_folder(&world.level.level_folder.root_folder, path))
         {
-            return Ok(Some(world.level_info.clone()));
+            return Ok(Some(world.save_info.clone()));
         }
         let info = match AnvilLevelInfo.read_world_info(path) {
             Ok(info) => info,
@@ -965,15 +1005,16 @@ impl Server {
         level: Arc<Level>,
         dimension: Dimension,
         l_info: Arc<ArcSwap<LevelData>>,
+        config: pumpkin_config::world::LevelConfig,
     ) -> Arc<World> {
         let registry = self.block_registry.clone();
         let weak = Arc::downgrade(self);
-        let mut world = World::load(level, l_info, dimension, registry, weak);
+        let mut world = World::load_with_config(level, l_info, dimension, registry, weak, config);
         if let Some(sibling) = self
             .worlds
             .load()
             .iter()
-            .find(|other| Arc::ptr_eq(&other.level_info, &world.level_info))
+            .find(|other| Arc::ptr_eq(&other.save_info, &world.save_info))
         {
             world.metadata_save = sibling.metadata_save.clone();
             // A dimension loaded later shares the running clock, not the startup snapshot.
@@ -1091,7 +1132,7 @@ impl Server {
         world_to_unload.unload().await;
         // Unload handlers can reopen regions after shutdown flushed them.
         world_to_unload.level.flush_all_regions().await;
-        if !Arc::ptr_eq(&world_to_unload.level_info, &self.level_info)
+        if !Arc::ptr_eq(&world_to_unload.save_info, &self.level_info)
             && let Err(err) = self.save_world_spawn(&world_to_unload)
         {
             error!(
@@ -1112,14 +1153,14 @@ impl Server {
     }
 
     pub(crate) fn save_world_spawn(&self, world: &World) -> Result<(), WorldInfoError> {
-        if Arc::ptr_eq(&world.level_info, &self.level_info) {
+        if Arc::ptr_eq(&world.save_info, &self.level_info) {
             return self.save_world_info();
         }
         let _save = world
             .metadata_save
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut info = (**world.level_info.load()).clone();
+        let mut info = (**world.save_info.load()).clone();
         info.time = world.get_world_age();
         AnvilLevelInfo::write_spawn(&info, &world.level.level_folder.root_folder)
     }
@@ -1129,7 +1170,7 @@ impl Server {
         let mut saved = std::collections::HashSet::new();
         saved.insert(Arc::as_ptr(&self.level_info));
         for world in self.worlds.load().iter() {
-            if saved.insert(Arc::as_ptr(&world.level_info)) {
+            if saved.insert(Arc::as_ptr(&world.save_info)) {
                 result = result.and(self.save_world_spawn(world));
             }
         }
@@ -1153,8 +1194,20 @@ impl Server {
             level_data.day_time = time.time_of_day;
             level_data.time = time.world_age;
         }
+        let folder = self.basic_config.get_world_path();
         self.world_info_writer
-            .write_world_info(&level_data, &self.basic_config.get_world_path())
+            .write_world_info(&level_data, &folder)?;
+        self.scheduled_functions.save(&folder)?;
+        let sequences = self
+            .random_sequences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        write_saved_data(
+            &folder,
+            crate::world::random_sequences::RANDOM_SEQUENCES_FILE,
+            sequences,
+        )
     }
 
     // TODO: load off this thread into new state and swap it in at once, like vanilla
@@ -1714,6 +1767,15 @@ impl Server {
         self.stop_token.cancel();
     }
 
+    pub(crate) fn cancel_restart_on_save_error(&self) {
+        if let Some(requested) = self.restart_requested.get()
+            && requested.swap(false, Ordering::AcqRel)
+        {
+            error!("Restart cancelled because the server could not save all data");
+            crate::SERVER_EXIT_CODE.store(1, Ordering::Release);
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.stop();
         self.management_hub.broadcast_server_stopping();
@@ -1756,17 +1818,25 @@ impl Server {
         info!("Starting worlds");
         for world in self.worlds.load().iter() {
             if let Err(err) = world.shutdown().await {
+                self.cancel_restart_on_save_error();
                 error!("Failed to save dimension during shutdown: {err}");
             }
         }
         let map_manager = self.map_manager.clone();
         match tokio::task::spawn_blocking(move || map_manager.save_all()).await {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => error!("Failed to save maps during shutdown: {err}"),
-            Err(err) => error!("Failed to join map save task during shutdown: {err}"),
+            Ok(Err(err)) => {
+                self.cancel_restart_on_save_error();
+                error!("Failed to save maps during shutdown: {err}");
+            }
+            Err(err) => {
+                self.cancel_restart_on_save_error();
+                error!("Failed to join map save task during shutdown: {err}");
+            }
         }
         if let Err(err) = self.save_all_world_info() {
-            error!("Failed to save level.dat: {err}");
+            self.cancel_restart_on_save_error();
+            error!("Failed to save world metadata: {err}");
         }
         info!("Completed worlds");
     }
@@ -1871,6 +1941,36 @@ impl Server {
         self.level_info.load().difficulty
     }
 
+    pub(crate) fn set_world_difficulty(target: &World, requested: Difficulty) -> Difficulty {
+        let difficulty = if target.level_info.load().hardcore {
+            Difficulty::Hard
+        } else {
+            requested
+        };
+        target.set_difficulty(difficulty);
+        Self::broadcast_world_difficulty(target);
+        difficulty
+    }
+
+    pub(crate) fn set_world_difficulty_locked(target: &World, locked: bool) {
+        target.level_info.rcu(|current| {
+            let mut info = (**current).clone();
+            info.difficulty_locked = locked;
+            info
+        });
+        Self::broadcast_world_difficulty(target);
+    }
+
+    fn broadcast_world_difficulty(target: &World) {
+        let info = target.level_info.load_full();
+        target.broadcast_editioned(
+            &CChangeDifficulty::new(info.difficulty as u8, info.difficulty_locked),
+            &pumpkin_protocol::bedrock::client::CSetDifficulty {
+                difficulty: (info.difficulty as u32).into(),
+            },
+        );
+    }
+
     /// Sets the difficulty of the server.
     ///
     /// This function updates the difficulty level of the server and broadcasts the change to all players.
@@ -1887,49 +1987,17 @@ impl Server {
     ///
     /// This function does not handle the actual mob spawn options update, which is a TODO item for future implementation.
     pub fn set_difficulty(&self, difficulty: Difficulty, force_update: bool) {
-        let current_info = self.level_info.load();
-        if current_info.difficulty_locked && !force_update {
-            return;
-        }
-
-        let new_difficulty = if self.basic_config.hardcore {
-            Difficulty::Hard
-        } else {
-            difficulty
-        };
-
-        let mut new_info = (**current_info).clone();
-
-        new_info.difficulty = new_difficulty;
-        let locked = new_info.difficulty_locked;
-        self.level_info.store(Arc::new(new_info));
-
-        for world in self.worlds.load().iter() {
-            world.set_difficulty(new_difficulty);
-            world.broadcast_editioned(
-                &CChangeDifficulty::new(new_difficulty as u8, locked),
-                &pumpkin_protocol::bedrock::client::CSetDifficulty {
-                    difficulty: (new_difficulty as u32).into(),
-                },
-            );
+        for world in self.worlds.load_full().iter() {
+            if force_update || !world.level_info.load().difficulty_locked {
+                Self::set_world_difficulty(world, difficulty);
+            }
         }
     }
 
     /// Sets the difficulty lock status of the server and broadcasts the update to all players.
     pub fn set_difficulty_locked(&self, locked: bool) {
-        let current_info = self.level_info.load();
-        let mut new_info = (**current_info).clone();
-        new_info.difficulty_locked = locked;
-        let difficulty = new_info.difficulty;
-        self.level_info.store(Arc::new(new_info));
-
-        for world in self.worlds.load().iter() {
-            world.broadcast_editioned(
-                &CChangeDifficulty::new(difficulty as u8, locked),
-                &pumpkin_protocol::bedrock::client::CSetDifficulty {
-                    difficulty: (difficulty as u32).into(),
-                },
-            );
+        for world in self.worlds.load_full().iter() {
+            Self::set_world_difficulty_locked(world, locked);
         }
     }
 
@@ -2342,11 +2410,6 @@ impl Server {
                         .execute_function(&server, &source, "#minecraft:tick");
 
                 server.plugin_manager.tick_loaders(&server);
-                server.scheduled_functions.tick(
-                    &server,
-                    server.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                );
-
                 server.sync_game_time();
             })
             .await?;
@@ -2358,7 +2421,21 @@ impl Server {
         }
         let server = self.clone();
         self.simulation_executor
-            .run(move || server.player_data_storage.tick(&server))
+            .run(move || {
+                // Run callbacks after the clocks advance. A callback scheduling itself for
+                // 1t must see the new age, and must not be drained again on this turn.
+                for world in worlds.iter() {
+                    let age = world.get_world_age();
+                    if world.dimension == Dimension::OVERWORLD
+                        && Arc::ptr_eq(&world.level_info, &server.level_info)
+                    {
+                        server.scheduled_functions.tick(&server, world, age);
+                    }
+                    // Finish pending callbacks from older Vantage dimension saves in their original world.
+                    world.scheduled_functions.tick(&server, world, age);
+                }
+                server.player_data_storage.tick(&server);
+            })
             .await?;
         Ok(())
     }
@@ -2747,6 +2824,7 @@ mod worldgen_tests {
     async fn worker_world_has_its_own_saved_seed_and_spawn()
     -> Result<(), Box<dyn std::error::Error>> {
         use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::Difficulty;
         use pumpkin_util::math::position::BlockPos;
         use pumpkin_world::generation::generator::{CustomChunkGenerator, WorldGenerator};
         use pumpkin_world::world_info::{
@@ -2801,7 +2879,11 @@ mod worldgen_tests {
             move || server.create_world("worker".into(), Dimension::OVERWORLD)
         })
         .await?;
-        assert!(Arc::ptr_eq(&overworld.level_info, &world.level_info));
+        assert!(Arc::ptr_eq(&overworld.save_info, &world.save_info));
+        assert!(!Arc::ptr_eq(&overworld.level_info, &world.level_info));
+        world.set_difficulty(Difficulty::Hard);
+        overworld.set_difficulty(Difficulty::Easy);
+        assert_eq!(world.level_info.load().difficulty, Difficulty::Hard);
         assert_eq!(overworld.get_world_age(), 1);
         let conflict = server.create_world_with_generator(
             "worker".into(),
@@ -2820,18 +2902,18 @@ mod worldgen_tests {
                 .seed,
             1234
         );
-        let mut changed = (*world.level_info.load_full()).clone();
+        let mut changed = (*world.save_info.load_full()).clone();
         changed.spawn_x = 100;
         changed.game_rules.mob_griefing = false;
-        world.level_info.store(Arc::new(changed));
+        world.save_info.store(Arc::new(changed));
         server.save_all_world_info()?;
         let saved = AnvilLevelInfo.read_world_info(&path)?;
         assert_eq!(saved.spawn_x, 100);
         assert_eq!(saved.time, 1);
-        let mut changed = (*world.level_info.load_full()).clone();
+        let mut changed = (*world.save_info.load_full()).clone();
         changed.spawn_x = 101;
         changed.spawn_dimension = Dimension::OVERWORLD.minecraft_name.to_string();
-        world.level_info.store(Arc::new(changed));
+        world.save_info.store(Arc::new(changed));
         server.unload_world("worker").await?;
         let saved = AnvilLevelInfo.read_world_info(&path)?;
         assert_eq!(saved.spawn_x, 101);

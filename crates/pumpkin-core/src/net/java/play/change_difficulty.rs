@@ -5,7 +5,7 @@ use pumpkin_protocol::java::server::play::SChangeDifficulty;
 impl JavaClient {
     pub fn handle_change_difficulty(
         &self,
-        server: &Server,
+        _server: &Server,
         player: &Player,
         packet: &SChangeDifficulty,
     ) {
@@ -17,8 +17,8 @@ impl JavaClient {
             return;
         }
 
-        let current_info = server.level_info.load();
-        if current_info.difficulty_locked {
+        let world = player.world();
+        if world.level_info.load().difficulty_locked {
             warn!(
                 "Player {} tried to change difficulty while difficulty is locked",
                 player.gameprofile.name
@@ -26,7 +26,7 @@ impl JavaClient {
             return;
         }
 
-        server.set_difficulty(packet.difficulty, false);
+        Server::set_world_difficulty(&world, packet.difficulty);
 
         info!(
             "Player {} changed difficulty to {:?}",

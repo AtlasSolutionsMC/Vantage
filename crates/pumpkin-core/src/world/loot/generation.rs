@@ -211,6 +211,44 @@ struct Stack {
     patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
 }
 
+pub fn modify_item(
+    mut item: ItemStack,
+    functions: &[DynamicLootFunction],
+    params: &LootContextParameters<'_>,
+    rng: &mut impl RandomImpl,
+) -> ItemStack {
+    if item.is_empty() || functions.is_empty() {
+        return item;
+    }
+    let mut generator = Generator {
+        params,
+        rng,
+        visited: HashSet::new(),
+        has_silk_touch: false,
+        has_shears: false,
+    };
+    let mut output = Vec::with_capacity(1);
+    generator.emit(
+        Stack {
+            item: item.item,
+            count: i32::from(item.item_count),
+            patch: item.patch,
+        },
+        &[Functions::Dynamic(functions)],
+        &mut output,
+    );
+    let Some(stack) = output.pop() else {
+        return ItemStack::EMPTY.clone();
+    };
+    if stack.count <= 0 {
+        return ItemStack::EMPTY.clone();
+    }
+    item.item = stack.item;
+    item.patch = stack.patch;
+    item.item_count = stack.count.min(i32::from(item.get_max_stack_size())) as u8;
+    item
+}
+
 pub(super) fn generate(
     table: Table<'_>,
     seed: i64,
